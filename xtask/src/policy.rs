@@ -108,6 +108,27 @@ pub fn functions_using(disasm: &str, class: Forbidden) -> BTreeSet<String> {
     found
 }
 
+/// The exception-return paths, which must mask all of DAIF before they
+/// load ELR and SPSR: an interrupt taken after that would overwrite them
+/// (Linux's `local_daif_mask` before returning, `entry-common.c:58`,
+/// `:124`). A handler in safe code may have unmasked.
+pub const EXCEPTION_RETURNS: &[&str] = &["ret_to_kernel", "ret_to_user"];
+
+/// The first instruction after the label `<symbol>:` in `disasm` (the same
+/// format as [`functions_using`]), as `(mnemonic, operands)`.
+pub fn first_instruction<'a>(disasm: &'a str, symbol: &str) -> Option<(&'a str, &'a str)> {
+    let label = format!("<{symbol}>:");
+    let mut lines = disasm.lines().skip_while(|l| !l.trim_end().ends_with(&label)).skip(1);
+    let line = lines.find(|l| l.contains('\t'))?;
+    let mut fields = line.split('\t').skip(1);
+    Some((fields.next()?.trim(), fields.next().unwrap_or("").trim()))
+}
+
+/// Whether an instruction masks all four DAIF bits (`msr daifset, #0xf`).
+pub fn masks_daif(mnemonic: &str, operands: &str) -> bool {
+    mnemonic == "msr" && operands.replace(' ', "").eq_ignore_ascii_case("daifset,#0xf")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +185,31 @@ Disassembly of section .text:
         for m in ["ldar", "stlr", "ldr", "str", "ldapr", "stp", "ldp", "casx"] {
             assert_eq!(classify(m, "w0, [x2]"), None, "{m}");
         }
+    }
+
+    const RETURNS: &str = "\
+0000000040082000 <ret_to_kernel>:
+40082000:      \tmsr\tDAIFSet, #0xf
+40082004:      \tldp\tx21, x22, [sp, #0x100]
+
+0000000040082100 <ret_to_user>:
+40082100:      \tldp\tx21, x22, [sp, #0x100]
+";
+
+    #[test]
+    fn first_instruction_of_a_symbol() {
+        assert_eq!(first_instruction(RETURNS, "ret_to_kernel"), Some(("msr", "DAIFSet, #0xf")));
+        assert_eq!(first_instruction(RETURNS, "ret_to_user"), Some(("ldp", "x21, x22, [sp, #0x100]")));
+        assert_eq!(first_instruction(RETURNS, "ret_to"), None);
+    }
+
+    #[test]
+    fn only_msr_daifset_0xf_masks_all_of_daif() {
+        assert!(masks_daif("msr", "DAIFSet, #0xf"));
+        assert!(masks_daif("msr", "daifset, #0xf"));
+        assert!(!masks_daif("msr", "DAIFSet, #0x3"));
+        assert!(!masks_daif("msr", "DAIFClr, #0xf"));
+        assert!(!masks_daif("ldp", "x21, x22, [sp, #0x100]"));
     }
 
     #[test]

@@ -212,6 +212,16 @@ fn check_mmu_off_instructions() -> Result<(), String> {
         return Err(format!("`dc zva` (faults with the MMU off) in: {zva:?}"));
     }
     println!("xtask: policy: no read-modify-write outside SpinLock, no dc zva");
+    for symbol in policy::EXCEPTION_RETURNS {
+        match policy::first_instruction(&disasm, symbol) {
+            Some((m, o)) if policy::masks_daif(m, o) => {}
+            Some((m, o)) => {
+                return Err(format!("{symbol} must mask DAIF first (msr daifset, #0xf), but starts with `{m} {o}`"));
+            }
+            None => return Err(format!("{symbol} not found in the kernel's disassembly")),
+        }
+    }
+    println!("xtask: policy: exception returns mask DAIF first");
     Ok(())
 }
 

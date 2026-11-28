@@ -90,12 +90,14 @@ global_asm!(
     //
     // `kernel_exit el` (`entry.S:335-457`): load ELR and SPSR (and, back to
     // EL0, the user sp) from the frame, reload x0–x30, free the frame, eret.
-    // DAIF must be masked here, as the exception left it: no handler
-    // unmasks (Linux masks again in C before it returns,
-    // `entry-common.c:58`, `:124`).
+    // First mask all of DAIF, as Linux's `local_daif_mask` does before it
+    // returns (`entry-common.c:58`, `:124`): a handler in safe code may have
+    // unmasked, and an interrupt taken after the `msr elr_el1` below would
+    // overwrite ELR and SPSR. `cargo xtask test` checks this instruction.
     // `dsb nsh; isb` after `eret` is Linux's `sb` fallback
     // (`assembler.h:100-108`): cortex-a72 has no FEAT_SB.
     ".macro kernel_exit el",
+    "    msr     daifset, #0xf",
     "    ldp     x21, x22, [sp, #{S_PC}]",
     "    .if \\el == 0",
     "    ldr     x23, [sp, #{S_SP}]",
