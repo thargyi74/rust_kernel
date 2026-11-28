@@ -8,6 +8,7 @@ use crate::mm::memblock::memblock_init;
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
 use crate::mm::selftest::{heap_selftest, page_alloc_selftest};
 use crate::pr_info;
+use crate::time::tick_common::{tick_selftest, time_init};
 use core::ops::Range;
 use foundation::boot::BootInfo;
 use foundation::mm::paging_init;
@@ -83,6 +84,10 @@ pub fn start_kernel(info: BootInfo) -> ! {
     // Linux: `init_IRQ`, after `mm_core_init` (`init/main.c:1049`, `:1094`).
     foundation::irq::init(&mmu).unwrap_or_else(|e| panic!("init_IRQ: {:?}", e));
     irq_selftest();
+    time_init(&fdt);
+    // As in Linux (`init/main.c:1117-1118`), interrupts stay on from here.
+    foundation::irq::local_irq_enable();
+    tick_selftest();
 
     pr_info!("rust_kernel: boot OK, powering off");
     foundation::power::power_off()

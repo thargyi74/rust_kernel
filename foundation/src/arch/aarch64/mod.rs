@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! ARM64 (AArch64). Linux counterpart: `arch/arm64/`.
 
+mod arch_timer;
 mod boot;
 mod entry;
 mod head;
@@ -12,6 +13,7 @@ mod traps;
 
 use core::arch::asm;
 
+pub(crate) use arch_timer::{read_cntfrq, read_cntv_ctl, read_cntvct, write_cntv_ctl, write_cntv_cval};
 pub(crate) use irqflags::{
     irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wfi,
 };

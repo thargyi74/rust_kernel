@@ -17,5 +17,6 @@ pub mod irq;
 pub mod mm;
 pub mod power;
 pub mod sync;
+pub mod time;
 #[cfg(feature = "test-hooks")]
 pub mod testing;

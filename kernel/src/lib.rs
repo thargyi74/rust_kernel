@@ -16,3 +16,4 @@ pub mod kernel;
 #[path = "lib/mod.rs"]
 pub mod lib;
 pub mod mm;
+pub mod time;

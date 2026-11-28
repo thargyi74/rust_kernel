@@ -38,6 +38,10 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: page allocator self-test OK",
                 "rust_kernel: heap self-test OK",
                 "rust_kernel: irq self-test OK (SGI 15)",
+                // The frequency is not pinned: QEMU picks it.
+                "arch_timer: cp15 timer running at ",
+                "MHz (virt).",
+                "rust_kernel: tick self-test OK (HZ=250, 25 jiffies in ",
                 "rust_kernel: boot OK, powering off",
             ],
             must_not_contain: &[

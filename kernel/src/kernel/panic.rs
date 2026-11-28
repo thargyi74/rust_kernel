@@ -18,6 +18,9 @@ static PANICKING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    // First, as `vpanic` does (`kernel/panic.c:600`): once the tick runs, an
+    // interrupt must not run in the middle of the report.
+    foundation::irq::local_irq_disable();
     if PANICKING.load(Relaxed) {
         foundation::console::write_str("rust_kernel: recursive panic, powering off\n");
         foundation::power::power_off();
