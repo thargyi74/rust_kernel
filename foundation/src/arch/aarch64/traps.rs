@@ -15,7 +15,7 @@ use crate::power;
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
-use klib::arch::aarch64::esr::{EC_SYS64, Exception, MemAbortInfo, class_str, decode, kernel_fault_msg};
+use klib::arch::aarch64::esr::{EC_SYS64, Exception, KernelFault, MemAbortInfo, class_str, decode, kernel_fault};
 
 /// How deep we are in fatal exception paths. A fault while reporting (a
 /// broken console, say) enters again; without this it would recurse until
@@ -74,9 +74,18 @@ pub(crate) fn die(s: &str, regs: &PtRegs, esr: u64) -> ! {
     panic!("{s}: Fatal exception")
 }
 
-/// `die_kernel_fault` (`fault.c:345-360`): a kernel abort with no fix-up.
-fn die_kernel_fault(far: u64, esr: u64, regs: &PtRegs) -> ! {
-    let msg = kernel_fault_msg(esr, far);
+/// A kernel abort with no fix-up (`do_mem_abort`, `fault.c:984-1001`): a bus
+/// error dies with its name, as `do_sea` does; anything else is
+/// `die_kernel_fault` (`fault.c:345-360`).
+fn kernel_abort(far: u64, esr: u64, regs: &PtRegs) -> ! {
+    match kernel_fault(esr, far) {
+        KernelFault::Die { name } => die(name, regs, esr),
+        KernelFault::Oops { msg } => die_kernel_fault(msg, far, esr, regs),
+    }
+}
+
+/// `die_kernel_fault` (`fault.c:345-360`).
+fn die_kernel_fault(msg: &str, far: u64, esr: u64, regs: &PtRegs) -> ! {
     let _ = writeln!(Console, "Unable to handle kernel {msg} at virtual address {far:016x}");
     let _ = writeln!(Console, "{}", MemAbortInfo(esr));
     die("Oops", regs, esr)
@@ -98,7 +107,7 @@ extern "C" fn el1h_64_sync_handler(regs: &mut PtRegs) {
     fatal_enter();
     let esr = read_esr();
     match decode(esr, read_far()) {
-        Exception::DataAbort { far, .. } | Exception::InstrAbort { far, .. } => die_kernel_fault(far, esr, regs),
+        Exception::DataAbort { far, .. } | Exception::InstrAbort { far, .. } => kernel_abort(far, esr, regs),
         // `el1_brk64` → `do_el1_brk64` (`debug-monitors.c:261-267`).
         Exception::Breakpoint { .. } => die("Oops - BRK", regs, esr),
         // `el1_undef` → `do_el1_undef` (`entry-common.c:478-480`,

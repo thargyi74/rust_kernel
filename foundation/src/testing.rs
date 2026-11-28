@@ -23,3 +23,11 @@ pub fn read_unmapped() -> u64 {
     // a value; the fault report panics and powers off. It writes nothing.
     unsafe { (0xffff_ff00_0000_0000_usize as *const u64).read_volatile() }
 }
+
+/// Reads physical address 4 GiB with the MMU off. QEMU `virt` with 512 MiB
+/// of RAM has nothing there, so the read takes a synchronous external abort.
+pub fn read_bus_error() -> u64 {
+    // SAFETY: the read faults, so it never completes and never returns a
+    // value; the report panics and powers off. It writes nothing.
+    unsafe { (0x1_0000_0000_usize as *const u64).read_volatile() }
+}

@@ -238,6 +238,33 @@ pub fn kernel_fault_msg(esr: u64, far: u64) -> &'static str {
     }
 }
 
+/// What Linux's `do_mem_abort` (`fault.c:984-1001`) makes of a kernel abort,
+/// chosen by the `fault_info` row's handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelFault {
+    /// `die_kernel_fault(msg, …)`: `Unable to handle kernel {msg} at virtual
+    /// address …`, the ESR decode, then `die("Oops", …)`.
+    Oops { msg: &'static str },
+    /// `do_sea` → `arm64_notify_die(inf->name, …)` → `die(name, …)`
+    /// (`fault.c:896`, `traps.c:302`): no "Unable to handle kernel" line.
+    Die { name: &'static str },
+}
+
+/// Sorts a kernel abort by its `fault_info` handler:
+/// - `do_sea` rows (FSC 0x10, 0x13–0x18, 0x1b–0x1f) die with the row's name;
+/// - `do_bad` rows return 1, so `do_mem_abort` calls `die_kernel_fault` with
+///   the row's name (`fault.c:993`);
+/// - translation, access-flag, permission, tag-check and alignment rows reach
+///   `__do_kernel_fault`, whose message is [`kernel_fault_msg`].
+pub fn kernel_fault(esr: u64, far: u64) -> KernelFault {
+    let name = fault_info(esr).name;
+    match fsc(esr) {
+        0x10 | 0x13..=0x18 | 0x1b..=0x1f => KernelFault::Die { name },
+        0x04..=0x11 | 0x21 | 0x2b => KernelFault::Oops { msg: kernel_fault_msg(esr, far) },
+        _ => KernelFault::Oops { msg: name },
+    }
+}
+
 /// Linux's `mem_abort_decode` and, for a data abort, `data_abort_decode`
 /// (`arch/arm64/mm/fault.c:65-118`): one line per `pr_alert`, joined with
 /// `\n`, with no trailing newline.
@@ -348,6 +375,21 @@ Data abort info:
         let text = MemAbortInfo(0x9300_0047).to_string();
         assert!(text.contains("  Access size = 1 byte(s)"), "{text}");
         assert!(!text.contains("ISV = 0"), "{text}");
+    }
+
+    #[test]
+    fn kernel_faults_follow_do_mem_abort() {
+        // `do_sea`: `die(inf->name)`, with no "Unable to handle kernel" line.
+        assert_eq!(kernel_fault(0x9600_0010, 0x1_0000_0000), KernelFault::Die { name: "synchronous external abort" });
+        assert_eq!(kernel_fault(0x9600_0015, 0), KernelFault::Die { name: "level 1 (translation table walk)" });
+        // `do_bad`: `die_kernel_fault(inf->name)`.
+        assert_eq!(kernel_fault(0x9600_0000, 0x1000), KernelFault::Oops { msg: "ttbr address size fault" });
+        assert_eq!(kernel_fault(0x9600_0030, 0x1000), KernelFault::Oops { msg: "TLB conflict abort" });
+        // Translation, access flag, permission and alignment faults reach
+        // `__do_kernel_fault`.
+        assert_eq!(kernel_fault(0x9600_0004, 0xffff_ff00_0000_0000), KernelFault::Oops { msg: "paging request" });
+        assert_eq!(kernel_fault(0x9600_0021, 0x8), KernelFault::Oops { msg: "NULL pointer dereference" });
+        assert_eq!(kernel_fault(0x8600_000f, 0x8), KernelFault::Oops { msg: "execute from non-executable memory" });
     }
 
     #[test]

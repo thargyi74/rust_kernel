@@ -180,4 +180,21 @@ pub const SCENARIOS: &[Scenario] = &[
         },
         timeout: Duration::from_secs(10),
     },
+    Scenario {
+        // A read where nothing answers (4 GiB, with the MMU off) takes a
+        // synchronous external abort. Linux's `do_sea` dies with the fault
+        // name and prints no "Unable to handle kernel" line.
+        name: "sea",
+        features: &["test-sea"],
+        machine: "virt",
+        expect: Expect {
+            must_contain: &[
+                "psci: probing for conduit method from DT.",
+                "Internal error: synchronous external abort: 00000000",
+                "Kernel panic - not syncing: synchronous external abort: Fatal exception",
+            ],
+            must_not_contain: &["Unable to handle kernel", "boot OK"],
+        },
+        timeout: Duration::from_secs(10),
+    },
 ];

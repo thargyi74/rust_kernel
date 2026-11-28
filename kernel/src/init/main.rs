@@ -40,6 +40,8 @@ pub fn start_kernel(info: BootInfo) -> ! {
     }
     #[cfg(feature = "test-fault")]
     foundation::testing::breakpoint();
+    #[cfg(feature = "test-sea")]
+    core::hint::black_box(foundation::testing::read_bus_error());
     #[cfg(feature = "test-nested-fault")]
     {
         foundation::testing::break_console();
