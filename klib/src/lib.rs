@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 pub mod arch;
+pub mod drivers;
 pub mod fdt;
 pub mod mm;
 pub mod prandom;
+pub mod time;
 pub mod uapi;
