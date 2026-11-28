@@ -16,9 +16,10 @@ pub fn break_console() {
 
 /// Reads the virtual address `0xffff_ff00_0000_0000`. No table maps it: it
 /// is in the `TTBR1` half but above the linear map. So the read takes a
-/// translation fault, which the early vectors report before powering off.
+/// translation fault, which the kernel fault report turns into an oops and
+/// a panic.
 pub fn read_unmapped() -> u64 {
     // SAFETY: the read faults, so it never completes and never returns
-    // a value; the fault report powers the machine off. It writes nothing.
+    // a value; the fault report panics and powers off. It writes nothing.
     unsafe { (0xffff_ff00_0000_0000_usize as *const u64).read_volatile() }
 }

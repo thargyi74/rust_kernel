@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The Rust side of exception entry: the handlers that the stubs in
+//! `entry.rs` call, the kernel fault report, `die` and the panic for an
+//! unexpected vector. Linux counterpart: `arch/arm64/kernel/entry-common.c`
+//! (`el1h_64_sync_handler`, `__panic_unhandled`), `arch/arm64/kernel/traps.c`
+//! (`die`, `__die`) and `die_kernel_fault` in `arch/arm64/mm/fault.c`.
+//!
+//! Every fatal path may run with the MMU off (the `fault` and `nested-fault`
+//! scenarios), so it uses no read-modify-write atomics, no locks and no
+//! heap. It prints through [`Console`], which takes no lock.
+
+use super::entry::PtRegs;
+use crate::console::Console;
+use crate::power;
+use core::arch::asm;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
+use klib::arch::aarch64::esr::{EC_SYS64, Exception, MemAbortInfo, class_str, decode, kernel_fault_msg};
+
+/// How deep we are in fatal exception paths. A fault while reporting (a
+/// broken console, say) enters again; without this it would recurse until
+/// the stack ran out. Plain load and store only: this runs with the MMU off.
+static FATAL: AtomicU8 = AtomicU8::new(0);
+
+/// Linux's `die_counter` (`traps.c:178`): the `[#n]` of `Internal error`.
+static DIE_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// The start of every fatal path. Returns only on the first entry. The
+/// second entry powers off at once, and the third (powering off faulted)
+/// halts. It prints nothing: the report that failed may be the console.
+pub(crate) fn fatal_enter() {
+    match FATAL.load(Relaxed) {
+        0 => FATAL.store(1, Relaxed),
+        1 => {
+            FATAL.store(2, Relaxed);
+            power::power_off()
+        }
+        _ => super::halt(),
+    }
+}
+
+fn read_esr() -> u64 {
+    let esr: u64;
+    // SAFETY: reading ESR_EL1 has no side effects and touches no memory.
+    unsafe { asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack, preserves_flags)) };
+    esr
+}
+
+fn read_far() -> u64 {
+    let far: u64;
+    // SAFETY: reading FAR_EL1 has no side effects and touches no memory.
+    unsafe { asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack, preserves_flags)) };
+    far
+}
+
+/// Linux's `__show_regs` (`process.c:226-230`), cut down to `pc`, `lr` and
+/// `sp`, all in hex: we have no symbols. It does not touch [`FATAL`], so a
+/// user-fault report can use it too.
+pub(crate) fn show_regs(regs: &PtRegs) {
+    // The console cannot fail, so the fmt::Result carries no information.
+    let _ = writeln!(Console, "pc : {:016x}", regs.pc);
+    let _ = writeln!(Console, "lr : {:016x}", regs.regs[30]);
+    let _ = writeln!(Console, "sp : {:016x}", regs.sp);
+}
+
+/// Linux's `die` with `panic_on_oops` (`traps.c:182-183`, `:206-235`): we
+/// have no task to kill, so every oops is fatal. The caller has already
+/// passed [`fatal_enter`].
+pub(crate) fn die(s: &str, regs: &PtRegs, esr: u64) -> ! {
+    let n = DIE_COUNTER.load(Relaxed) + 1;
+    DIE_COUNTER.store(n, Relaxed);
+    let _ = writeln!(Console, "Internal error: {s}: {esr:016x} [#{n}]");
+    show_regs(regs);
+    panic!("{s}: Fatal exception")
+}
+
+/// `die_kernel_fault` (`fault.c:345-360`): a kernel abort with no fix-up.
+fn die_kernel_fault(far: u64, esr: u64, regs: &PtRegs) -> ! {
+    let msg = kernel_fault_msg(esr, far);
+    let _ = writeln!(Console, "Unable to handle kernel {msg} at virtual address {far:016x}");
+    let _ = writeln!(Console, "{}", MemAbortInfo(esr));
+    die("Oops", regs, esr)
+}
+
+/// `__panic_unhandled` (`entry-common.c:188-201`). The caller has already
+/// passed [`fatal_enter`].
+fn panic_unhandled(desc: &str, regs: &PtRegs, esr: u64) -> ! {
+    let class = class_str(esr);
+    let _ = writeln!(Console, "Unhandled {desc} exception on CPU0, ESR 0x{esr:016x} -- {class}");
+    show_regs(regs);
+    panic!("Unhandled exception")
+}
+
+/// A synchronous exception in the kernel (`el1h_64_sync_handler`,
+/// `entry-common.c:462-509`). In M3 every case is fatal.
+#[unsafe(no_mangle)]
+extern "C" fn el1h_64_sync_handler(regs: &mut PtRegs) {
+    fatal_enter();
+    let esr = read_esr();
+    match decode(esr, read_far()) {
+        Exception::DataAbort { far, .. } | Exception::InstrAbort { far, .. } => die_kernel_fault(far, esr, regs),
+        // `el1_brk64` → `do_el1_brk64` (`debug-monitors.c:261-267`).
+        Exception::Breakpoint { .. } => die("Oops - BRK", regs, esr),
+        // `el1_undef` → `do_el1_undef` (`entry-common.c:478-480`,
+        // `traps.c:476-488`).
+        Exception::Undefined | Exception::Other { ec: EC_SYS64 } => {
+            die("Oops - Undefined instruction", regs, esr)
+        }
+        _ => panic_unhandled("64-bit el1h sync", regs, esr),
+    }
+}
+
+/// An interrupt in the kernel. Unexpected until the GIC exists (Task 6).
+#[unsafe(no_mangle)]
+extern "C" fn el1h_64_irq_handler(regs: &mut PtRegs) {
+    fatal_enter();
+    panic_unhandled("64-bit el1h irq", regs, read_esr())
+}
+
+/// A synchronous exception from user mode. Unexpected until EL0 exists
+/// (Task 10).
+#[unsafe(no_mangle)]
+extern "C" fn el0t_64_sync_handler(regs: &mut PtRegs) -> u64 {
+    fatal_enter();
+    panic_unhandled("64-bit el0t sync", regs, read_esr())
+}
+
+/// An interrupt from user mode. Unexpected until EL0 exists (Task 10).
+#[unsafe(no_mangle)]
+extern "C" fn el0t_64_irq_handler(regs: &mut PtRegs) {
+    fatal_enter();
+    panic_unhandled("64-bit el0t irq", regs, read_esr())
+}
+
+/// The names of Linux's `UNHANDLED(el, regsize, vector)` handlers
+/// (`entry-common.c:203-208`), in vector-slot order.
+const UNHANDLED_DESC: [&str; 16] = [
+    "64-bit el1t sync",
+    "64-bit el1t irq",
+    "64-bit el1t fiq",
+    "64-bit el1t error",
+    "64-bit el1h sync",
+    "64-bit el1h irq",
+    "64-bit el1h fiq",
+    "64-bit el1h error",
+    "64-bit el0t sync",
+    "64-bit el0t irq",
+    "64-bit el0t fiq",
+    "64-bit el0t error",
+    "32-bit el0t sync",
+    "32-bit el0t irq",
+    "32-bit el0t fiq",
+    "32-bit el0t error",
+];
+
+/// Every vector that M3 never expects (the `UNHANDLED` macro).
+#[unsafe(no_mangle)]
+extern "C" fn unhandled_handler(regs: &mut PtRegs, vector: u64) -> ! {
+    fatal_enter();
+    let desc = UNHANDLED_DESC.get(vector as usize).copied().unwrap_or("unknown");
+    panic_unhandled(desc, regs, read_esr())
+}

@@ -39,7 +39,13 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: heap self-test OK",
                 "rust_kernel: boot OK, powering off",
             ],
-            must_not_contain: &["Kernel panic", "wrong address", "early exception"],
+            must_not_contain: &[
+                "Kernel panic",
+                "wrong address",
+                "Internal error",
+                "Unhandled",
+                "Unable to handle kernel",
+            ],
         },
         timeout: Duration::from_secs(10),
     },
@@ -77,9 +83,9 @@ pub const SCENARIOS: &[Scenario] = &[
         machine: "virt",
         expect: Expect {
             must_contain: &[
-                "rust_kernel: early exception: el1h_64_sync",
-                "  ESR = 0x00000000f2000123",
-                "  ELR = 0x00000000400",
+                "Internal error: Oops - BRK: 00000000f2000123 [#1]",
+                "pc : 00000000400",
+                "Kernel panic - not syncing: Oops - BRK: Fatal exception",
             ],
             must_not_contain: &["boot OK"],
         },
@@ -99,16 +105,22 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // A read of an address no table maps, right after the MMU is on.
-        // EC 0x25 (data abort at the current EL) makes ESR start 0x96.
+        // EC 0x25 (data abort at the current EL) makes ESR start 0x96. It is
+        // a level 0 fault: 0xffff_ff00_0000_0000 uses entry 0x1fe of the
+        // TTBR1 level-0 table, and only entry 0 (the linear map) is filled.
         name: "unmapped",
         features: &["test-unmapped"],
         machine: "virt",
         expect: Expect {
             must_contain: &[
                 "rust_kernel: MMU on",
-                "rust_kernel: early exception: el1h_64_sync",
+                "Unable to handle kernel paging request at virtual address ffffff0000000000",
+                "Mem abort info:",
                 "  ESR = 0x0000000096",
-                "  FAR = 0xffffff0000000000",
+                "  EC = 0x25: DABT (current EL), IL = 32 bits",
+                "  FSC = 0x04: level 0 translation fault",
+                "Internal error: Oops: 0000000096",
+                "Kernel panic - not syncing: Oops: Fatal exception",
             ],
             must_not_contain: &["boot OK"],
         },

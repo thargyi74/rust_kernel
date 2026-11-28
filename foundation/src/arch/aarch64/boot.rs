@@ -23,7 +23,7 @@ unsafe extern "Rust" {
 #[unsafe(no_mangle)]
 extern "C" fn __rust_boot(dtb_addr: usize, runtime_start: usize, linked_start: usize) -> ! {
     // First of all, so that any fault from here on is reported, not a hang.
-    super::vectors::install();
+    super::entry::install();
 
     // Formatting uses tables of absolute addresses, which are only right if we
     // run where we were linked. Check that first, using plain writes only.

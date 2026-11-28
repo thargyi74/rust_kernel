@@ -2,11 +2,12 @@
 //! ARM64 (AArch64). Linux counterpart: `arch/arm64/`.
 
 mod boot;
+mod entry;
 mod head;
 mod mmu;
 mod paging;
 mod psci;
-pub(crate) mod vectors;
+mod traps;
 
 use core::arch::asm;
 
@@ -35,7 +36,8 @@ pub(crate) fn halt() -> ! {
 /// A breakpoint with immediate 0x123, for the `fault` scenario.
 #[cfg(feature = "test-hooks")]
 pub(crate) fn breakpoint() {
-    // SAFETY: `brk` raises a synchronous exception, which the early vectors
-    // report before powering off; it touches no memory itself.
+    // SAFETY: `brk` raises a synchronous exception, which
+    // `el1h_64_sync_handler` reports as "Oops - BRK" before the panic powers
+    // off; it touches no memory itself.
     unsafe { asm!("brk #0x123", options(nomem, nostack)) };
 }

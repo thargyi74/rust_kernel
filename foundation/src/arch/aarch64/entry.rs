@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Exception entry and exit: the vector table, the register frame and the
+//! stubs that call the Rust handlers in `traps.rs`. Linux counterpart:
+//! `arch/arm64/kernel/entry.S` (`kernel_ventry`, `kernel_entry`,
+//! `kernel_exit`, the `vectors` table at `entry.S:513-533` and
+//! `entry_handler`) and `struct pt_regs` (`arch/arm64/include/asm/ptrace.h`).
+//!
+//! Every exception saves `x0`–`x30`, the interrupted `sp`, `pc` (ELR) and
+//! `pstate` (SPSR) in a [`PtRegs`] frame on the current kernel stack, calls
+//! a handler with a pointer to it, and returns through `kernel_exit`, which
+//! reloads everything from the frame and runs `eret`.
+
+use core::arch::{asm, global_asm};
+use core::mem::{offset_of, size_of};
+
+/// The saved registers (Linux `struct pt_regs`, `ptrace.h:154-170`, cut down
+/// to what M3 uses). The assembly gets its offsets from `offset_of!`, as
+/// Linux's assembly gets them from `asm-offsets.c:72-81`, so the two cannot
+/// disagree.
+#[repr(C)]
+pub(crate) struct PtRegs {
+    /// `x0`–`x30`; `regs[30]` is the link register.
+    pub regs: [u64; 31],
+    /// The `sp` of the interrupted code: `SP_EL0` from EL0, the kernel `sp`
+    /// before the frame from EL1.
+    pub sp: u64,
+    /// Where `eret` returns to (`ELR_EL1`).
+    pub pc: u64,
+    /// The PSTATE `eret` restores (`SPSR_EL1`).
+    pub pstate: u64,
+    /// `x0` as the system call saw it; `regs[0]` gets the result (Part 3).
+    #[allow(dead_code)] // first read by the system-call path in Part 3
+    pub orig_x0: u64,
+    /// The system-call number, or `NO_SYSCALL` (-1) (`ptrace.h:93`).
+    #[allow(dead_code)] // first read by the system-call path in Part 3
+    pub syscallno: u64,
+}
+
+// `sp` must stay 16-byte aligned after `sub sp, sp, #PT_REGS_SIZE`
+// (`ptrace.h:173`).
+const _: () = assert!(size_of::<PtRegs>() == 288);
+const _: () = assert!(size_of::<PtRegs>().is_multiple_of(16));
+
+global_asm!(
+    // `kernel_entry el` (`entry.S:197-333`, only what we need): save the
+    // general registers in pairs; from EL0, zero them so user values cannot
+    // steer the kernel's speculation (`clear_gp_regs`, `:221`); then save
+    // lr, the interrupted sp, ELR and SPSR.
+    ".macro kernel_entry el",
+    "    stp     x0, x1, [sp, #16 * 0]",
+    "    stp     x2, x3, [sp, #16 * 1]",
+    "    stp     x4, x5, [sp, #16 * 2]",
+    "    stp     x6, x7, [sp, #16 * 3]",
+    "    stp     x8, x9, [sp, #16 * 4]",
+    "    stp     x10, x11, [sp, #16 * 5]",
+    "    stp     x12, x13, [sp, #16 * 6]",
+    "    stp     x14, x15, [sp, #16 * 7]",
+    "    stp     x16, x17, [sp, #16 * 8]",
+    "    stp     x18, x19, [sp, #16 * 9]",
+    "    stp     x20, x21, [sp, #16 * 10]",
+    "    stp     x22, x23, [sp, #16 * 11]",
+    "    stp     x24, x25, [sp, #16 * 12]",
+    "    stp     x26, x27, [sp, #16 * 13]",
+    "    stp     x28, x29, [sp, #16 * 14]",
+    "    .if \\el == 0",
+    "    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29",
+    "    mov     x\\n, xzr",
+    "    .endr",
+    "    mrs     x21, sp_el0",
+    "    .else",
+    "    add     x21, sp, #{PT_REGS_SIZE}",
+    "    .endif",
+    "    mrs     x22, elr_el1",
+    "    mrs     x23, spsr_el1",
+    "    stp     x30, x21, [sp, #{S_LR}]",
+    "    stp     x22, x23, [sp, #{S_PC}]",
+    "    .if \\el == 0",
+    // Only a real `svc` sets a number (`NO_SYSCALL`, `entry.S:308`).
+    "    mov     x21, #-1",
+    "    str     x21, [sp, #{S_SYSCALLNO}]",
+    "    .endif",
+    ".endm",
+    //
+    // `kernel_exit el` (`entry.S:335-457`): load ELR and SPSR (and, back to
+    // EL0, the user sp) from the frame, reload x0–x30, free the frame, eret.
+    // `dsb nsh; isb` after `eret` is Linux's `sb` fallback
+    // (`assembler.h:100-108`): cortex-a72 has no FEAT_SB.
+    ".macro kernel_exit el",
+    "    ldp     x21, x22, [sp, #{S_PC}]",
+    "    .if \\el == 0",
+    "    ldr     x23, [sp, #{S_SP}]",
+    "    msr     sp_el0, x23",
+    "    .endif",
+    "    msr     elr_el1, x21",
+    "    msr     spsr_el1, x22",
+    "    ldp     x0, x1, [sp, #16 * 0]",
+    "    ldp     x2, x3, [sp, #16 * 1]",
+    "    ldp     x4, x5, [sp, #16 * 2]",
+    "    ldp     x6, x7, [sp, #16 * 3]",
+    "    ldp     x8, x9, [sp, #16 * 4]",
+    "    ldp     x10, x11, [sp, #16 * 5]",
+    "    ldp     x12, x13, [sp, #16 * 6]",
+    "    ldp     x14, x15, [sp, #16 * 7]",
+    "    ldp     x16, x17, [sp, #16 * 8]",
+    "    ldp     x18, x19, [sp, #16 * 9]",
+    "    ldp     x20, x21, [sp, #16 * 10]",
+    "    ldp     x22, x23, [sp, #16 * 11]",
+    "    ldp     x24, x25, [sp, #16 * 12]",
+    "    ldp     x26, x27, [sp, #16 * 13]",
+    "    ldp     x28, x29, [sp, #16 * 14]",
+    "    ldr     x30, [sp, #{S_LR}]",
+    "    add     sp, sp, #{PT_REGS_SIZE}",
+    "    eret",
+    "    dsb     nsh",
+    "    isb",
+    ".endm",
+    //
+    // One 128-byte vector slot (`kernel_ventry`, `entry.S:39-101`, without
+    // the trampoline part): reserve the frame and branch to the stub. The
+    // `.org` makes the assembler fail if a slot grows past 128 bytes
+    // (`entry.S:100`).
+    ".macro kernel_ventry el, ht, regsize, label",
+    "    .balign 128",
+    ".Lventry_start\\@:",
+    "    sub     sp, sp, #{PT_REGS_SIZE}",
+    "    b       el\\el\\ht\\()_\\regsize\\()_\\label",
+    "    .org    .Lventry_start\\@ + 128",
+    ".endm",
+    //
+    // A stub that calls its Rust handler (`entry_handler`, `entry.S:564-598`).
+    ".macro entry_handler el, ht, regsize, label",
+    "el\\el\\ht\\()_\\regsize\\()_\\label:",
+    "    kernel_entry \\el",
+    "    mov     x0, sp",
+    "    bl      el\\el\\ht\\()_\\regsize\\()_\\label\\()_handler",
+    "    .if \\el == 0",
+    "    b       ret_to_user",
+    "    .else",
+    "    b       ret_to_kernel",
+    "    .endif",
+    ".endm",
+    //
+    // A stub for a vector M3 never expects. `unhandled_handler` gets the slot
+    // index for its message and never returns.
+    ".macro entry_unhandled el, ht, regsize, label, index",
+    "el\\el\\ht\\()_\\regsize\\()_\\label:",
+    "    kernel_entry \\el",
+    "    mov     x0, sp",
+    "    mov     x1, #\\index",
+    "    bl      unhandled_handler",
+    "    b       .",
+    ".endm",
+    //
+    // The table: 16 slots in Linux's order (`entry.S:513-533`), 2 KiB
+    // aligned as VBAR_EL1 requires.
+    ".section .text.vectors, \"ax\"",
+    ".balign 2048",
+    ".global vectors",
+    "vectors:",
+    "    kernel_ventry 1, t, 64, sync",
+    "    kernel_ventry 1, t, 64, irq",
+    "    kernel_ventry 1, t, 64, fiq",
+    "    kernel_ventry 1, t, 64, error",
+    "    kernel_ventry 1, h, 64, sync",
+    "    kernel_ventry 1, h, 64, irq",
+    "    kernel_ventry 1, h, 64, fiq",
+    "    kernel_ventry 1, h, 64, error",
+    "    kernel_ventry 0, t, 64, sync",
+    "    kernel_ventry 0, t, 64, irq",
+    "    kernel_ventry 0, t, 64, fiq",
+    "    kernel_ventry 0, t, 64, error",
+    "    kernel_ventry 0, t, 32, sync",
+    "    kernel_ventry 0, t, 32, irq",
+    "    kernel_ventry 0, t, 32, fiq",
+    "    kernel_ventry 0, t, 32, error",
+    //
+    ".text",
+    "    entry_unhandled 1, t, 64, sync, 0",
+    "    entry_unhandled 1, t, 64, irq, 1",
+    "    entry_unhandled 1, t, 64, fiq, 2",
+    "    entry_unhandled 1, t, 64, error, 3",
+    "    entry_handler   1, h, 64, sync",
+    "    entry_handler   1, h, 64, irq",
+    "    entry_unhandled 1, h, 64, fiq, 6",
+    "    entry_unhandled 1, h, 64, error, 7",
+    "    entry_handler   0, t, 64, sync",
+    "    entry_handler   0, t, 64, irq",
+    "    entry_unhandled 0, t, 64, fiq, 10",
+    "    entry_unhandled 0, t, 64, error, 11",
+    "    entry_unhandled 0, t, 32, sync, 12",
+    "    entry_unhandled 0, t, 32, irq, 13",
+    "    entry_unhandled 0, t, 32, fiq, 14",
+    "    entry_unhandled 0, t, 32, error, 15",
+    //
+    // The two ways back (`ret_to_kernel`, `ret_to_user`, `entry.S:600-611`).
+    "ret_to_kernel:",
+    "    kernel_exit 1",
+    "ret_to_user:",
+    "    kernel_exit 0",
+    PT_REGS_SIZE = const size_of::<PtRegs>(),
+    S_LR = const offset_of!(PtRegs, regs) + 30 * 8,
+    S_SP = const offset_of!(PtRegs, sp),
+    S_PC = const offset_of!(PtRegs, pc),
+    S_SYSCALLNO = const offset_of!(PtRegs, syscallno),
+);
+
+// `stp x30, x21, [sp, #S_LR]` stores `sp` right after `regs[30]`, and
+// `stp x22, x23, [sp, #S_PC]` stores `pstate` right after `pc`.
+const _: () = assert!(offset_of!(PtRegs, sp) == offset_of!(PtRegs, regs) + 31 * 8);
+const _: () = assert!(offset_of!(PtRegs, pstate) == offset_of!(PtRegs, pc) + 8);
+
+unsafe extern "C" {
+    /// The table above.
+    static vectors: u8;
+}
+
+/// Points `VBAR_EL1` at the table (Linux: `msr vbar_el1` in `head.S:225`).
+pub(crate) fn install() {
+    // Taking the address of an extern static is safe; we never read through it.
+    let table = (&raw const vectors) as u64;
+    // SAFETY: `vectors` is a complete, 2 KiB-aligned vector table in the
+    // kernel image whose stubs save and restore every register they use.
+    // Writing VBAR_EL1 only changes where later exceptions go; the `isb`
+    // makes that take effect before the next instruction. At EL2 it is
+    // harmless: EL2 exceptions use VBAR_EL2.
+    unsafe { asm!("msr vbar_el1, {}", "isb", in(reg) table, options(nostack, preserves_flags)) };
+}
