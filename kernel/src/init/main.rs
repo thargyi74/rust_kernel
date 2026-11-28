@@ -65,6 +65,9 @@ pub fn start_kernel(info: BootInfo) -> ! {
     // Linux calls `paging_init` from `setup_arch`.
     let mmu = paging_init(&mut memblock).unwrap_or_else(|e| panic!("paging_init: {:?}", e));
     pr_info!("rust_kernel: MMU on");
+    // With the MMU on, the guard page below the boot stack is enforced.
+    #[cfg(feature = "test-stack-overflow")]
+    core::hint::black_box(recurse(0));
     #[cfg(feature = "test-unmapped")]
     foundation::testing::read_unmapped();
     locking_selftest();
@@ -97,4 +100,17 @@ impl core::fmt::Display for PanicsWhenShown {
     fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         panic!("Display of PanicsWhenShown")
     }
+}
+
+/// Recurses until the boot stack runs into its guard page, for the
+/// `stack-overflow` scenario. The `u64::MAX` exit is never taken, but the
+/// compiler cannot prove that, so it does not warn about endless recursion.
+#[cfg(feature = "test-stack-overflow")]
+fn recurse(depth: u64) -> u64 {
+    let mut buf = [depth; 64];
+    core::hint::black_box(&mut buf);
+    if buf[0] == u64::MAX {
+        return 0;
+    }
+    recurse(depth.wrapping_add(1)).wrapping_add(buf[1])
 }

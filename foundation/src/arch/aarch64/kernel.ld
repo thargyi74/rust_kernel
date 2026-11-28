@@ -10,6 +10,12 @@
  * Since M2 the image is identity-mapped with per-section permissions, so
  * .rodata, .data and the end of the image each start on a page boundary
  * (Linux: SEGMENT_ALIGN). The symbols below feed image_layout().
+ *
+ * Since M3 the boot stack has a guard: at least one unmapped page lies
+ * between __data_end and __stack_bottom. The stack is aligned to twice its
+ * size (Linux: THREAD_ALIGN = 2 * THREAD_SIZE), so bit 16 of every sp
+ * inside it is 0, and bit 16 of an sp in the 64 KiB below it is 1. The
+ * vector slots in entry.rs test that bit, as Linux's kernel_ventry does.
  */
 ENTRY(_start)
 
@@ -42,11 +48,20 @@ SECTIONS
         __bss_end = .;
     }
 
+    . = ALIGN(4096);
+    __data_end = .;
+
+    /* The guard: at least one page that nothing maps. */
+    . += 4096;
+
     /* Boot stack: outside .bss so zeroing .bss cannot erase it. */
-    .stack (NOLOAD) : ALIGN(16) {
+    .stack (NOLOAD) : ALIGN(0x20000) {
+        __stack_bottom = .;
         . += 0x10000;           /* 64 KiB */
         __stack_top = .;
     }
+    ASSERT(__stack_bottom - __data_end >= 4096, "no guard page below the boot stack")
+    ASSERT(__stack_bottom % 0x20000 == 0, "the boot stack must be aligned to twice its size")
 
     . = ALIGN(4096);
     __image_end = .;

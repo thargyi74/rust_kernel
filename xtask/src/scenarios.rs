@@ -149,7 +149,8 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain: &["boot OK"],
         },
         timeout: Duration::from_secs(10),
-    },    Scenario {
+    },
+    Scenario {
         // An allocation before the heap exists fails, and Rust's
         // out-of-memory handler panics with its own message.
         name: "oom",
@@ -157,6 +158,24 @@ pub const SCENARIOS: &[Scenario] = &[
         machine: "virt",
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: memory allocation of 8 bytes failed"],
+            must_not_contain: &["boot OK"],
+        },
+        timeout: Duration::from_secs(10),
+    },
+    Scenario {
+        // Endless recursion right after the MMU is on runs into the guard
+        // page below the boot stack. Linux's THREAD_SHIFT check in the vector
+        // slot moves to the overflow stack, which reports it.
+        name: "stack-overflow",
+        features: &["test-stack-overflow"],
+        machine: "virt",
+        expect: Expect {
+            must_contain: &[
+                "rust_kernel: MMU on",
+                "Insufficient stack space to handle exception!",
+                "Task stack:     [0x",
+                "Kernel panic - not syncing: kernel stack overflow",
+            ],
             must_not_contain: &["boot OK"],
         },
         timeout: Duration::from_secs(10),

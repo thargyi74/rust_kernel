@@ -36,6 +36,13 @@ pub(crate) struct PtRegs {
     pub syscallno: u64,
 }
 
+/// log2 of twice the boot stack's size (Linux: `THREAD_SHIFT`). kernel.ld
+/// aligns the 64 KiB stack to 128 KiB, so this bit of a valid `sp` is 0.
+const STACK_SHIFT: u32 = 16;
+
+/// The size of the stack that reports a stack overflow.
+const OVERFLOW_STACK_SIZE: usize = 16 * 1024;
+
 // `sp` must stay 16-byte aligned after `sub sp, sp, #PT_REGS_SIZE`
 // (`ptrace.h:173`).
 const _: () = assert!(size_of::<PtRegs>() == 288);
@@ -119,11 +126,32 @@ global_asm!(
     // the trampoline part): reserve the frame and branch to the stub. The
     // `.org` makes the assembler fail if a slot grows past 128 bytes
     // (`entry.S:100`).
+    //
+    // Before that, Linux's overflow check (`entry.S:57-67`), which needs no
+    // spare register: `x0` and `sp` briefly hold each other's sum. Bit
+    // STACK_SHIFT of a valid kernel `sp` is 0 (kernel.ld aligns the stack to
+    // twice its size). If it is 1, `sp` has run into the guard below the
+    // stack: stash `sp` and `x0` in two EL0 registers we do not use yet,
+    // switch to the overflow stack and report. Linux's "already on the
+    // overflow stack" check is left out: `handle_bad_stack` never returns,
+    // and `FATAL` bounds any re-entry.
     ".macro kernel_ventry el, ht, regsize, label",
     "    .balign 128",
     ".Lventry_start\\@:",
     "    sub     sp, sp, #{PT_REGS_SIZE}",
+    "    add     sp, sp, x0",               // sp' = sp + x0
+    "    sub     x0, sp, x0",               // x0' = sp' - x0 = sp
+    "    tbnz    x0, #{STACK_SHIFT}, 0f",
+    "    sub     x0, sp, x0",               // x0'' = sp' - x0' = x0
+    "    sub     sp, sp, x0",               // sp'' = sp' - x0 = sp
     "    b       el\\el\\ht\\()_\\regsize\\()_\\label",
+    "0:  msr     tpidr_el0, x0",            // the sp, minus the frame
+    "    sub     x0, sp, x0",
+    "    msr     tpidrro_el0, x0",          // the original x0
+    "    adrp    x0, overflow_stack_top",
+    "    add     x0, x0, :lo12:overflow_stack_top",
+    "    mov     sp, x0",
+    "    b       __bad_stack",
     "    .org    .Lventry_start\\@ + 128",
     ".endm",
     //
@@ -197,11 +225,37 @@ global_asm!(
     "    kernel_exit 1",
     "ret_to_user:",
     "    kernel_exit 0",
+    //
+    // On the overflow stack (`__bad_stack`, `entry.S:535-561`): restore x0,
+    // save the registers, put the real sp into the frame, and report.
+    "__bad_stack:",
+    "    mrs     x0, tpidrro_el0",
+    "    sub     sp, sp, #{PT_REGS_SIZE}",
+    "    kernel_entry 1",
+    "    mrs     x0, tpidr_el0",
+    "    add     x0, x0, #{PT_REGS_SIZE}",
+    "    str     x0, [sp, #{S_SP}]",
+    "    mov     x0, sp",
+    "    bl      handle_bad_stack",
+    "    b       .",
+    //
+    // The overflow stack, in .bss (Linux: `overflow_stack`, 4 KiB,
+    // `memory.h:142`; our debug-build panic path needs more).
+    ".section .bss.overflow_stack, \"aw\", %nobits",
+    ".balign 16",
+    ".global overflow_stack",
+    "overflow_stack:",
+    "    .space {OVERFLOW_STACK_SIZE}",
+    ".global overflow_stack_top",
+    "overflow_stack_top:",
+    ".text",
     PT_REGS_SIZE = const size_of::<PtRegs>(),
     S_LR = const offset_of!(PtRegs, regs) + 30 * 8,
     S_SP = const offset_of!(PtRegs, sp),
     S_PC = const offset_of!(PtRegs, pc),
     S_SYSCALLNO = const offset_of!(PtRegs, syscallno),
+    STACK_SHIFT = const STACK_SHIFT,
+    OVERFLOW_STACK_SIZE = const OVERFLOW_STACK_SIZE,
 );
 
 // `stp x30, x21, [sp, #S_LR]` stores `sp` right after `regs[30]`, and
@@ -212,6 +266,15 @@ const _: () = assert!(offset_of!(PtRegs, pstate) == offset_of!(PtRegs, pc) + 8);
 unsafe extern "C" {
     /// The table above.
     static vectors: u8;
+    /// The overflow stack above: its lowest byte and one past its top.
+    static overflow_stack: u8;
+    static overflow_stack_top: u8;
+}
+
+/// Where the overflow stack lies, for the bad-stack report.
+pub(crate) fn overflow_stack_range() -> (u64, u64) {
+    // Taking the address of an extern static is safe; we never read through it.
+    ((&raw const overflow_stack) as u64, (&raw const overflow_stack_top) as u64)
 }
 
 /// Points `VBAR_EL1` at the table (Linux: `msr vbar_el1` in `head.S:225`).

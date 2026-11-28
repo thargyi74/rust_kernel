@@ -66,12 +66,15 @@ impl LinearMap {
     }
 }
 
-/// Where the kernel image lies. `data` includes `.bss` and the stack.
+/// Where the kernel image lies. `data` is `.data` and `.bss`, up to a page
+/// boundary. `stack` is the boot stack; the unmapped gap between the two is
+/// its guard page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageLayout {
     pub text: PhysRange,
     pub rodata: PhysRange,
     pub data: PhysRange,
+    pub stack: PhysRange,
 }
 
 /// Which translation table a mapping goes into.
@@ -85,9 +88,10 @@ pub enum Root {
 
 /// Every mapping the kernel needs to run with the MMU on, in order, passed
 /// to `emit` (layout B):
-/// - `Low`, identity: `text` read-execute, `rodata` read-only, `data`
-///   read-write, the DTB read-only and the UART read-write Device, the last
-///   two rounded out to whole pages;
+/// - `Low`, identity: `text` read-execute, `rodata` read-only, `data` and
+///   `stack` read-write, the DTB read-only and the UART read-write Device,
+///   the last two rounded out to whole pages. The gap between `data` and
+///   `stack` stays unmapped: it is the stack's guard page;
 /// - `High`, linear: every RAM range read-write, rounded in to whole pages,
 ///   except the alias of `text` + `rodata`, which is read-only.
 ///
@@ -106,7 +110,7 @@ pub fn boot_mappings(
     lm: &LinearMap,
     mut emit: impl FnMut(Root, Mapping) -> Result<(), MapError>,
 ) -> Result<(), MapError> {
-    let parts = [image.text, image.rodata, image.data];
+    let parts = [image.text, image.rodata, image.data, image.stack];
     if !parts.iter().all(|p| ram.iter().any(|r| r.contains(p))) {
         return Err(MapError::ImageOutsideRam);
     }
@@ -130,6 +134,7 @@ pub fn boot_mappings(
         (image.text, normal(Access::ReadExecute)),
         (image.rodata, normal(Access::ReadOnly)),
         (image.data, normal(Access::ReadWrite)),
+        (image.stack, normal(Access::ReadWrite)),
         (dtb, normal(Access::ReadOnly)),
         (uart, Attrs { access: Access::ReadWrite, mem: MemType::Device }),
     ];
@@ -203,6 +208,7 @@ mod tests {
             text: r(0x4008_0000, 0x4009_0000),
             rodata: r(0x4009_0000, 0x4009_4000),
             data: r(0x4009_4000, 0x400a_8000),
+            stack: r(0x400c_0000, 0x400d_0000),
         }
     }
 
@@ -287,6 +293,7 @@ mod tests {
                 ident(0x4008_0000, 0x4009_0000, normal(Access::ReadExecute)),
                 ident(0x4009_0000, 0x4009_4000, normal(Access::ReadOnly)),
                 ident(0x4009_4000, 0x400a_8000, normal(Access::ReadWrite)),
+                ident(0x400c_0000, 0x400d_0000, normal(Access::ReadWrite)),
                 ident(DTB.0, DTB.1, normal(Access::ReadOnly)),
                 ident(UART.0, UART.1, attrs(Access::ReadWrite, MemType::Device)),
             ]
@@ -335,15 +342,35 @@ mod tests {
         let at = |root, a: u64| translate(&t, root, VirtAddr::new(a).unwrap()).map(|x| x.0.as_u64());
         assert_eq!(at(low, 0x4008_0000), Some(0x4008_0000));
         assert_eq!(at(low, 0x400a_7ff8), Some(0x400a_7ff8));
-        assert_eq!(at(low, 0x400a_8000), None, "past the image");
+        assert_eq!(at(low, 0x400a_8000), None, "the stack guard");
+        assert_eq!(at(low, 0x400c_0000), Some(0x400c_0000));
+        assert_eq!(at(low, 0x400c_fff8), Some(0x400c_fff8));
+        assert_eq!(at(low, 0x400d_0000), None, "past the image");
         assert_eq!(at(low, 0x0900_0000), Some(0x0900_0000));
         assert_eq!(at(high, 0xffff_0000_0008_0000), Some(0x4008_0000));
         assert_eq!(at(high, 0xffff_0000_1fff_fff8), Some(0x5fff_fff8));
     }
 
     #[test]
+    fn boot_mappings_leave_the_stack_guard_unmapped() {
+        let all = qemu().unwrap();
+        let guard = r(0x400a_8000, 0x400c_0000);
+        let normal = attrs(Access::ReadWrite, MemType::Normal);
+        assert!(all.contains(&(Root::Low, ident(0x400c_0000, 0x400d_0000, normal))));
+        for (root, m) in &all {
+            let range = PhysRange::new(m.pa, m.size).unwrap();
+            assert!(!(*root == Root::Low && range.overlaps(&guard)), "{m:?} maps the guard");
+        }
+    }
+
+    #[test]
     fn image_outside_ram_is_an_error() {
         let image = ImageLayout { data: r(0x6000_0000, 0x6001_0000), ..qemu_image() };
+        assert_eq!(
+            collect(&image, r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]),
+            Err(MapError::ImageOutsideRam)
+        );
+        let image = ImageLayout { stack: r(0x6000_0000, 0x6001_0000), ..qemu_image() };
         assert_eq!(
             collect(&image, r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]),
             Err(MapError::ImageOutsideRam)
@@ -358,7 +385,7 @@ mod tests {
     #[test]
     fn dtb_is_rounded_out_to_pages() {
         let all = collect(&qemu_image(), r(0x4800_0010, 0x4800_1010), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]).unwrap();
-        assert_eq!(all[3].1, ident(0x4800_0000, 0x4800_2000, attrs(Access::ReadOnly, MemType::Normal)));
+        assert_eq!(all[4].1, ident(0x4800_0000, 0x4800_2000, attrs(Access::ReadOnly, MemType::Normal)));
     }
 
     #[test]

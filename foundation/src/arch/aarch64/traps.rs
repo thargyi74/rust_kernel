@@ -9,7 +9,7 @@
 //! scenarios), so it uses no read-modify-write atomics, no locks and no
 //! heap. It prints through [`Console`], which takes no lock.
 
-use super::entry::PtRegs;
+use super::entry::{PtRegs, overflow_stack_range};
 use crate::console::Console;
 use crate::power;
 use core::arch::asm;
@@ -159,4 +159,27 @@ extern "C" fn unhandled_handler(regs: &mut PtRegs, vector: u64) -> ! {
     fatal_enter();
     let desc = UNHANDLED_DESC.get(vector as usize).copied().unwrap_or("unknown");
     panic_unhandled(desc, regs, read_esr())
+}
+
+/// The kernel `sp` ran into the guard page (`handle_bad_stack` →
+/// `panic_bad_stack`, `traps.c:903-929`). Reached from `__bad_stack`, on the
+/// overflow stack. There is no IRQ stack yet, so there is no IRQ-stack line.
+#[unsafe(no_mangle)]
+extern "C" fn handle_bad_stack(regs: &mut PtRegs) -> ! {
+    fatal_enter();
+    let (esr, far) = (read_esr(), read_far());
+    let task = super::image_layout().stack;
+    let (ovf_start, ovf_end) = overflow_stack_range();
+    let _ = writeln!(Console, "Insufficient stack space to handle exception!");
+    let _ = writeln!(Console, "ESR: 0x{esr:016x} -- {}", class_str(esr));
+    let _ = writeln!(Console, "FAR: 0x{far:016x}");
+    let _ = writeln!(
+        Console,
+        "Task stack:     [0x{:016x}..0x{:016x}]",
+        task.start().as_u64(),
+        task.end().as_u64()
+    );
+    let _ = writeln!(Console, "Overflow stack: [0x{ovf_start:016x}..0x{ovf_end:016x}]");
+    show_regs(regs);
+    panic!("kernel stack overflow")
 }

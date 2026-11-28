@@ -28,7 +28,8 @@ pub fn mm_core_init(memblock: BootMemblock, mmu: &MmuOn) {
         free,
         total,
         image.text.size() / 1024,
-        image.data.size() / 1024,
+        // .data, .bss and the boot stack, as in M2 (without the guard gap).
+        (image.data.size() + image.stack.size()) / 1024,
         image.rodata.size() / 1024,
         total - free
     );

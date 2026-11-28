@@ -52,7 +52,8 @@ impl BootMemblock {
             panic!("BootMemblock::new called twice");
         }
         let layout = arch::image_layout();
-        let Some(image) = PhysRange::from_bounds(layout.text.start(), layout.data.end()) else {
+        // The whole image, the stack's guard page included.
+        let Some(image) = PhysRange::from_bounds(layout.text.start(), layout.stack.end()) else {
             panic!("BootMemblock: bad image layout {:?}", layout);
         };
         let bytes = fdt.bytes();

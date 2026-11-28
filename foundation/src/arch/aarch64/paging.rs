@@ -16,7 +16,9 @@ unsafe extern "C" {
     static __rodata_start: u8;
     static __rodata_end: u8;
     static __data_start: u8;
-    static __image_end: u8;
+    static __data_end: u8;
+    static __stack_bottom: u8;
+    static __stack_top: u8;
 }
 
 /// Where the image's sections are. The image runs identity-mapped, so a
@@ -30,7 +32,8 @@ pub(crate) fn image_layout() -> ImageLayout {
     ImageLayout {
         text: range(&raw const __image_start, &raw const __text_end),
         rodata: range(&raw const __rodata_start, &raw const __rodata_end),
-        data: range(&raw const __data_start, &raw const __image_end),
+        data: range(&raw const __data_start, &raw const __data_end),
+        stack: range(&raw const __stack_bottom, &raw const __stack_top),
     }
 }
 
@@ -122,7 +125,8 @@ pub(crate) unsafe fn enable_paging(
         map(&mut tables, root, &m)
     })?;
     // SAFETY: the MMU is off (caller). `low` maps the running image (text,
-    // with this code; rodata; data with the stack), the DTB and the UART,
+    // with this code; rodata; data; the stack, but not its guard page), the
+    // DTB and the UART,
     // and `high` maps all RAM, as `boot_mappings` emitted them, all
     // without error.
     unsafe { super::mmu::enable(low.as_u64(), high.as_u64()) };
