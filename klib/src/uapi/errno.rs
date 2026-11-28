@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Error numbers. A system call returns `-errno` on failure. Linux
+//! counterpart: `include/uapi/asm-generic/errno-base.h` and `errno.h`.
+
+/// Bad file number (`errno-base.h:13`).
+pub const EBADF: i64 = 9;
+/// Bad address (`errno-base.h:18`).
+pub const EFAULT: i64 = 14;
+/// Invalid system call number (`errno.h:18`).
+pub const ENOSYS: i64 = 38;

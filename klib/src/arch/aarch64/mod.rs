@@ -2,3 +2,5 @@
 //! ARM64 data formats. Linux counterpart: `arch/arm64/include/asm/`.
 
 pub mod pgtable;
+
+pub mod esr;

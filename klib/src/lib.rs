@@ -8,3 +8,4 @@ pub mod arch;
 pub mod fdt;
 pub mod mm;
 pub mod prandom;
+pub mod uapi;
