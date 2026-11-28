@@ -15,5 +15,6 @@ compile_error!("foundation supports only bare-metal aarch64 so far (build it thr
 pub const NAME: &str = imp::NAME;
 
 pub(crate) use imp::{enable_paging, halt, image_layout, mmu_enabled, system_off};
+pub(crate) use imp::{irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wfi};
 #[cfg(feature = "test-hooks")]
 pub(crate) use imp::breakpoint;

@@ -3,6 +3,7 @@
 //! it checks the lock's own logic, not contention.
 
 use crate::pr_info;
+use foundation::irq::{irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save};
 use foundation::sync::SpinLock;
 
 /// Checks `SpinLock` once the MMU is on.
@@ -24,5 +25,23 @@ pub fn locking_selftest() {
     }
     assert_eq!(*counter.lock(), CYCLES, "spinlock self-test: lost an update");
     assert!(counter.try_lock().is_some(), "spinlock self-test: try_lock failed after the wrap");
+
+    // lock_irqsave masks IRQs and the unlock restores the saved state, also
+    // when nested. Safe to unmask here: the GIC distributor is still off
+    // from reset, so no interrupt can arrive yet.
+    local_irq_enable();
+    {
+        let _g = lock.lock_irqsave();
+        assert!(irqs_disabled(), "spinlock self-test: lock_irqsave left IRQs on");
+    }
+    assert!(!irqs_disabled(), "spinlock self-test: unlock did not restore IRQs");
+    let outer = local_irq_save();
+    {
+        let _g = lock.lock_irqsave();
+    }
+    assert!(irqs_disabled(), "spinlock self-test: a nested lock_irqsave turned IRQs on");
+    local_irq_restore(outer);
+    assert!(!irqs_disabled(), "spinlock self-test: local_irq_restore lost the saved state");
+    local_irq_disable(); // the boot runs with IRQs off until time_init (Task 7)
     pr_info!("rust_kernel: spinlock self-test OK");
 }

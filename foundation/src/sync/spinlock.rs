@@ -8,8 +8,11 @@
 //! model, so `next` and `owner` are two `AtomicU16`. Both wrap at
 //! `u16::MAX`.
 //!
-//! No interrupt masking yet: there are no interrupts until M3, which adds
-//! `lock_irqsave`.
+//! **The interrupt rule.** A lock that any interrupt handler takes must be
+//! taken with [`SpinLock::lock_irqsave`] everywhere. Otherwise the handler
+//! can interrupt the holder on the same CPU and spin forever on a lock that
+//! will never be released. In M3 no interrupt handler takes a lock, so the
+//! page allocator and the heap keep [`SpinLock::lock`].
 
 use crate::mm::mmu_enabled;
 use core::cell::UnsafeCell;
@@ -45,12 +48,35 @@ impl<T> SpinLock<T> {
     /// If the MMU is off: its read-modify-write atomics are unreliable on
     /// the Device memory the CPU sees then (QEMU happens to run them).
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        self.acquire();
+        SpinLockGuard { lock: self, _not_send: PhantomData }
+    }
+
+    /// Masks interrupts, then takes the lock (Linux: `spin_lock_irqsave`).
+    /// The guard unlocks first and then restores the saved interrupt state
+    /// (`spin_unlock_irqrestore`). See the interrupt rule above.
+    ///
+    /// # Panics
+    ///
+    /// If the MMU is off, as [`lock`](Self::lock).
+    pub fn lock_irqsave(&self) -> SpinLockIrqGuard<'_, T> {
+        let flags = crate::arch::local_irq_save();
+        self.acquire();
+        SpinLockIrqGuard { lock: self, flags, _not_send: PhantomData }
+    }
+
+    /// Takes a ticket and spins until it is served.
+    fn acquire(&self) {
         assert!(mmu_enabled(), "SpinLock used before the MMU is on");
         let ticket = self.next.fetch_add(1, Relaxed);
         while self.owner.load(Acquire) != ticket {
             spin_loop();
         }
-        SpinLockGuard { lock: self, _not_send: PhantomData }
+    }
+
+    /// Serves the next ticket (Linux: `ticket_spin_unlock`).
+    fn unlock(&self) {
+        self.owner.fetch_add(1, Release);
     }
 
     /// Takes the lock only if it is free (Linux: `ticket_spin_trylock`).
@@ -92,8 +118,41 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 }
 
 impl<T> Drop for SpinLockGuard<'_, T> {
-    /// Serves the next ticket (Linux: `ticket_spin_unlock`).
     fn drop(&mut self) {
-        self.lock.owner.fetch_add(1, Release);
+        self.lock.unlock();
+    }
+}
+
+/// The lock held with interrupts masked, from [`SpinLock::lock_irqsave`].
+/// Like [`SpinLockGuard`], and `!Send` for the same reason.
+pub struct SpinLockIrqGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+    /// DAIF as it was before `lock_irqsave` masked interrupts.
+    flags: u64,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl<T> Deref for SpinLockIrqGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: this guard holds the lock, so no other guard exists and
+        // nobody else touches the value until it drops.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for SpinLockIrqGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: as in `deref`; `&mut self` makes this the only borrow.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for SpinLockIrqGuard<'_, T> {
+    /// Unlocks first, then restores the interrupt state.
+    fn drop(&mut self) {
+        self.lock.unlock();
+        crate::arch::local_irq_restore(self.flags);
     }
 }

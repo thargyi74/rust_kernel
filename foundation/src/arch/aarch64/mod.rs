@@ -4,6 +4,7 @@
 mod boot;
 mod entry;
 mod head;
+mod irqflags;
 mod mmu;
 mod paging;
 mod psci;
@@ -11,6 +12,9 @@ mod traps;
 
 use core::arch::asm;
 
+pub(crate) use irqflags::{
+    irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wfi,
+};
 pub(crate) use mmu::mmu_enabled;
 pub(crate) use paging::{enable_paging, image_layout};
 pub(crate) use psci::system_off;
