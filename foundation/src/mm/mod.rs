@@ -6,7 +6,7 @@
 
 use crate::boot::BootFdt;
 use crate::sync::SpinLock;
-use crate::{arch, console};
+use crate::{arch, console, irq};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
@@ -108,15 +108,26 @@ pub fn mmu_enabled() -> bool {
 }
 
 /// Builds the kernel page tables in pages from `memblock` and turns the
-/// MMU on (Linux: `paging_init`). Afterwards the image, the device tree
-/// and the console work as before, at the same addresses, and all RAM is
-/// also mapped at `PAGE_OFFSET` (layout B, see `klib::mm::layout`).
+/// MMU on (Linux: `paging_init`). Afterwards the image, the device tree,
+/// the console and the GIC (if `irq::probe` found it) work as before, at
+/// the same addresses, and all RAM is also mapped at `PAGE_OFFSET`
+/// (layout B, see `klib::mm::layout`).
 pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     if arch::mmu_enabled() {
         return Err(PagingError::AlreadyOn);
     }
     let (base, size) = console::mmio_range().ok_or(PagingError::NoConsole)?;
     let uart = PhysRange::new(PhysAddr::new(base as u64), size as u64).ok_or(PagingError::NoConsole)?;
+    let gic = irq::mmio_ranges();
+    let mut devices = [uart; 3];
+    let n_devices = match gic {
+        Some([dist, cpu]) => {
+            devices[1] = dist;
+            devices[2] = cpu;
+            3
+        }
+        None => 1,
+    };
     let lowest = memblock.memory().iter().map(|r| r.start()).min();
     let lm = LinearMap::new(lowest.ok_or(PagingError::Map(MapError::ImageOutsideRam))?);
     // `enable_paging` borrows the memblock mutably, so copy the RAM list.
@@ -130,9 +141,13 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     // SAFETY: the MMU is off (checked above) and M2 runs one CPU. The
     // memblock is the boot memblock: only `BootMemblock::new` makes one.
     // The image layout comes from the linker, `dtb` is where the boot
-    // device tree really lies, and `uart` is the console's live window.
-    unsafe { arch::enable_paging(&mut memblock.memblock, &image, dtb, uart, &ram[..n], &lm) }
+    // device tree really lies, and the devices are the console's live
+    // window and the GIC that `irq::probe` found in the boot device tree.
+    unsafe { arch::enable_paging(&mut memblock.memblock, &image, dtb, &devices[..n_devices], &ram[..n], &lm) }
         .map_err(PagingError::Map)?;
+    if gic.is_some() {
+        irq::mark_mapped();
+    }
 
     let va = lm.phys_to_virt(PhysAddr::new(&raw const CHECK as u64));
     // SAFETY: the MMU is on and the linear map covers all RAM, which holds

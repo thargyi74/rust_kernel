@@ -89,8 +89,9 @@ pub enum Root {
 /// Every mapping the kernel needs to run with the MMU on, in order, passed
 /// to `emit` (layout B):
 /// - `Low`, identity: `text` read-execute, `rodata` read-only, `data` and
-///   `stack` read-write, the DTB read-only and the UART read-write Device,
-///   the last two rounded out to whole pages. The gap between `data` and
+///   `stack` read-write, the DTB read-only and each device (the console
+///   UART, the GIC) read-write Device, in the order given, the DTB and the
+///   devices rounded out to whole pages. The gap between `data` and
 ///   `stack` stays unmapped: it is the stack's guard page;
 /// - `High`, linear: every RAM range read-write, rounded in to whole pages,
 ///   except the alias of `text` + `rodata`, which is read-only.
@@ -98,14 +99,14 @@ pub enum Root {
 /// Empty pieces are left out. Nothing is emitted unless the layout passes
 /// every check first:
 /// - each image part lies inside one RAM range (`ImageOutsideRam`);
-/// - the DTB and UART pages share no page with the image, the UART shares
-///   none with the DTB, and the UART is not in RAM, which Linux's `ioremap`
-///   also refuses (`Overlap`);
+/// - the DTB and every device share no page with the image, no device
+///   shares one with the DTB or with another device, and no device is in
+///   RAM, which Linux's `ioremap` also refuses (`Overlap`);
 /// - all RAM fits in the linear map (`OutOfRange`).
 pub fn boot_mappings(
     image: &ImageLayout,
     dtb: PhysRange,
-    uart: PhysRange,
+    devices: &[PhysRange],
     ram: &[PhysRange],
     lm: &LinearMap,
     mut emit: impl FnMut(Root, Mapping) -> Result<(), MapError>,
@@ -115,13 +116,19 @@ pub fn boot_mappings(
         return Err(MapError::ImageOutsideRam);
     }
     let dtb = round_out(dtb)?;
-    let uart = round_out(uart)?;
-    for (a, b) in parts.iter().map(|p| (&dtb, p)).chain(parts.iter().map(|p| (&uart, p))) {
-        check_apart(a, b)?;
+    for p in &parts {
+        check_apart(&dtb, p)?;
     }
-    check_apart(&uart, &dtb)?;
-    for r in ram {
-        check_apart(&uart, r)?;
+    // No heap here (this runs with the MMU off), so each device is rounded
+    // again wherever it is compared.
+    for (i, dev) in devices.iter().enumerate() {
+        let dev = round_out(*dev)?;
+        for other in parts.iter().chain([&dtb]).chain(ram) {
+            check_apart(&dev, other)?;
+        }
+        for other in devices.iter().skip(i + 1) {
+            check_apart(&dev, &round_out(*other)?)?;
+        }
     }
     for r in ram.iter().filter_map(round_in) {
         if lm.offset(r.start()).is_none() || lm.offset(PhysAddr::new(r.end().as_u64() - 1)).is_none() {
@@ -136,9 +143,14 @@ pub fn boot_mappings(
         (image.data, normal(Access::ReadWrite)),
         (image.stack, normal(Access::ReadWrite)),
         (dtb, normal(Access::ReadOnly)),
-        (uart, Attrs { access: Access::ReadWrite, mem: MemType::Device }),
     ];
-    for (range, attrs) in low.into_iter().filter(|(r, _)| !r.is_empty()) {
+    let device = Attrs { access: Access::ReadWrite, mem: MemType::Device };
+    let devices = devices.iter().map(|d| round_out(*d).map(|d| (d, device)));
+    for item in low.into_iter().map(Ok).chain(devices) {
+        let (range, attrs) = item?;
+        if range.is_empty() {
+            continue;
+        }
         let va = VirtAddr::new(range.start().as_u64()).ok_or(MapError::OutOfRange)?;
         emit(Root::Low, Mapping { va, pa: range.start(), size: range.size(), attrs })?;
     }
@@ -214,17 +226,19 @@ mod tests {
 
     const DTB: (u64, u64) = (0x4800_0000, 0x4810_0000);
     const UART: (u64, u64) = (0x0900_0000, 0x0900_1000);
+    const GICD: (u64, u64) = (0x0800_0000, 0x0801_0000);
+    const GICC: (u64, u64) = (0x0801_0000, 0x0802_0000);
     const RAM: (u64, u64) = (0x4000_0000, 0x6000_0000);
 
     fn collect(
         image: &ImageLayout,
         dtb: PhysRange,
-        uart: PhysRange,
+        devices: &[PhysRange],
         ram: &[PhysRange],
     ) -> Result<Vec<(Root, Mapping)>, MapError> {
         let lm = LinearMap::new(ram[0].start());
         let mut out = Vec::new();
-        boot_mappings(image, dtb, uart, ram, &lm, |root, m| {
+        boot_mappings(image, dtb, devices, ram, &lm, |root, m| {
             out.push((root, m));
             Ok(())
         })?;
@@ -232,7 +246,7 @@ mod tests {
     }
 
     fn qemu() -> Result<Vec<(Root, Mapping)>, MapError> {
-        collect(&qemu_image(), r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(RAM.0, RAM.1)])
+        collect(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)])
     }
 
     fn attrs(access: Access, mem: MemType) -> Attrs {
@@ -335,7 +349,7 @@ mod tests {
         let (low, high) = (t.alloc_table().unwrap(), t.alloc_table().unwrap());
         let lm = LinearMap::new(PhysAddr::new(RAM.0));
         let ram = [r(RAM.0, RAM.1)];
-        boot_mappings(&qemu_image(), r(DTB.0, DTB.1), r(UART.0, UART.1), &ram, &lm, |root, m| {
+        boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &ram, &lm, |root, m| {
             map(&mut t, if root == Root::Low { low } else { high }, &m)
         })
         .unwrap();
@@ -367,24 +381,24 @@ mod tests {
     fn image_outside_ram_is_an_error() {
         let image = ImageLayout { data: r(0x6000_0000, 0x6001_0000), ..qemu_image() };
         assert_eq!(
-            collect(&image, r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]),
+            collect(&image, r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)]),
             Err(MapError::ImageOutsideRam)
         );
         let image = ImageLayout { stack: r(0x6000_0000, 0x6001_0000), ..qemu_image() };
         assert_eq!(
-            collect(&image, r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]),
+            collect(&image, r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)]),
             Err(MapError::ImageOutsideRam)
         );
         let image = ImageLayout { text: r(0x3ff0_0000, 0x3ff1_0000), ..qemu_image() };
         assert_eq!(
-            collect(&image, r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]),
+            collect(&image, r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)]),
             Err(MapError::ImageOutsideRam)
         );
     }
 
     #[test]
     fn dtb_is_rounded_out_to_pages() {
-        let all = collect(&qemu_image(), r(0x4800_0010, 0x4800_1010), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]).unwrap();
+        let all = collect(&qemu_image(), r(0x4800_0010, 0x4800_1010), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)]).unwrap();
         assert_eq!(all[4].1, ident(0x4800_0000, 0x4800_2000, attrs(Access::ReadOnly, MemType::Normal)));
     }
 
@@ -392,30 +406,56 @@ mod tests {
     fn dtb_sharing_a_page_with_the_image_is_rejected() {
         // The last page of .data must not turn read-only.
         assert_eq!(
-            collect(&qemu_image(), r(0x400a_7f00, 0x400a_9000), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]),
+            collect(&qemu_image(), r(0x400a_7f00, 0x400a_9000), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)]),
             Err(MapError::Overlap { pa: 0x400a_7000 })
         );
-        assert!(collect(&qemu_image(), r(0x400a_8000, 0x400a_9000), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]).is_ok());
+        assert!(collect(&qemu_image(), r(0x400a_8000, 0x400a_9000), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)]).is_ok());
     }
 
     #[test]
-    fn uart_inside_ram_or_image_is_rejected() {
+    fn device_inside_ram_or_image_is_rejected() {
         // Linux's ioremap refuses RAM; a Device alias of RAM mismatches attributes.
+        let uart = r(UART.0, UART.1);
         assert_eq!(
-            collect(&qemu_image(), r(DTB.0, DTB.1), r(0x5000_0000, 0x5000_1000), &[r(RAM.0, RAM.1)]),
+            collect(&qemu_image(), r(DTB.0, DTB.1), &[uart, r(0x5000_0000, 0x5000_1000)], &[r(RAM.0, RAM.1)]),
             Err(MapError::Overlap { pa: 0x5000_0000 })
         );
         assert_eq!(
-            collect(&qemu_image(), r(DTB.0, DTB.1), r(0x4009_0000, 0x4009_1000), &[r(RAM.0, RAM.1)]),
+            collect(&qemu_image(), r(DTB.0, DTB.1), &[uart, r(0x4009_0000, 0x4009_1000)], &[r(RAM.0, RAM.1)]),
             Err(MapError::Overlap { pa: 0x4009_0000 })
         );
     }
 
     #[test]
-    fn dtb_and_uart_sharing_a_page_is_rejected() {
+    fn two_devices_sharing_a_page_are_rejected() {
+        let devices = [r(UART.0, UART.1), r(GICD.0, GICD.1), r(0x0900_0800, 0x0900_0900)];
+        assert_eq!(
+            collect(&qemu_image(), r(DTB.0, DTB.1), &devices, &[r(RAM.0, RAM.1)]),
+            Err(MapError::Overlap { pa: 0x0900_0000 })
+        );
+    }
+
+    #[test]
+    fn boot_mappings_map_every_device() {
+        let devices = [r(UART.0, UART.1), r(GICD.0, GICD.1), r(GICC.0, GICC.1)];
+        let all = collect(&qemu_image(), r(DTB.0, DTB.1), &devices, &[r(RAM.0, RAM.1)]).unwrap();
+        let device = attrs(Access::ReadWrite, MemType::Device);
+        let mapped: Vec<(Root, Mapping)> = all.into_iter().filter(|(_, m)| m.attrs.mem == MemType::Device).collect();
+        assert_eq!(
+            mapped,
+            vec![
+                (Root::Low, ident(UART.0, UART.1, device)),
+                (Root::Low, ident(GICD.0, GICD.1, device)),
+                (Root::Low, ident(GICC.0, GICC.1, device)),
+            ]
+        );
+    }
+
+    #[test]
+    fn dtb_and_device_sharing_a_page_is_rejected() {
         // A DTB outside RAM (in flash, say) next to the UART.
         assert_eq!(
-            collect(&qemu_image(), r(0x0900_0800, 0x0900_2000), r(UART.0, UART.1), &[r(RAM.0, RAM.1)]),
+            collect(&qemu_image(), r(0x0900_0800, 0x0900_2000), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)]),
             Err(MapError::Overlap { pa: 0x0900_0000 })
         );
     }
@@ -424,18 +464,18 @@ mod tests {
     fn ram_outside_the_linear_map_is_rejected() {
         let far = 0x4000_0000 + (1 << 47);
         assert_eq!(
-            collect(&qemu_image(), r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(RAM.0, RAM.1), r(far - 0x1000, far + 0x1000)]),
+            collect(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1), r(far - 0x1000, far + 0x1000)]),
             Err(MapError::OutOfRange)
         );
         let lm = LinearMap::new(PhysAddr::new(RAM.0));
         let below = [r(0x3000_0000, 0x3000_1000), r(RAM.0, RAM.1)];
-        let res = boot_mappings(&qemu_image(), r(DTB.0, DTB.1), r(UART.0, UART.1), &below, &lm, |_, _| Ok(()));
+        let res = boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &below, &lm, |_, _| Ok(()));
         assert_eq!(res, Err(MapError::OutOfRange));
     }
 
     #[test]
     fn ram_ranges_are_rounded_inward_to_pages() {
-        let all = collect(&qemu_image(), r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(0x4000_0800, 0x5fff_ff00)]).unwrap();
+        let all = collect(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(0x4000_0800, 0x5fff_ff00)]).unwrap();
         let high: Vec<Mapping> = all.iter().filter(|(root, _)| *root == Root::High).map(|x| x.1).collect();
         assert_eq!(high.first().unwrap().pa, PhysAddr::new(0x4000_1000));
         let last = high.last().unwrap();
@@ -445,7 +485,7 @@ mod tests {
     #[test]
     fn emit_errors_are_passed_back() {
         let lm = LinearMap::new(PhysAddr::new(RAM.0));
-        let res = boot_mappings(&qemu_image(), r(DTB.0, DTB.1), r(UART.0, UART.1), &[r(RAM.0, RAM.1)], &lm, |_, _| {
+        let res = boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)], &lm, |_, _| {
             Err(MapError::OutOfTables)
         });
         assert_eq!(res, Err(MapError::OutOfTables));

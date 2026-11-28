@@ -37,6 +37,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "K/524288K available",
                 "rust_kernel: page allocator self-test OK",
                 "rust_kernel: heap self-test OK",
+                "rust_kernel: irq self-test OK (SGI 15)",
                 "rust_kernel: boot OK, powering off",
             ],
             must_not_contain: &[

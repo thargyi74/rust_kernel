@@ -1,9 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Turning interrupts on and off on this CPU. Linux counterpart:
-//! `include/linux/irqflags.h` (`local_irq_save` and friends), built on
-//! `arch/arm64/include/asm/irqflags.h`.
+//! Interrupts: turning them on and off on this CPU, and the interrupt
+//! controller with its handler table. Linux counterpart:
+//! `include/linux/irqflags.h` (`local_irq_save` and friends, built on
+//! `arch/arm64/include/asm/irqflags.h`), `init_IRQ`
+//! (`arch/arm64/kernel/irq.c`), `request_irq`/`enable_irq` (`kernel/irq/`)
+//! and `gic_handle_irq` (`drivers/irqchip/irq-gic.c:334-372`).
+//!
+//! The GIC goes through four states, one after the other: unknown, probed
+//! from the boot device tree (with the MMU off), mapped by `paging_init`,
+//! and up. Its registers are touched only once it is mapped.
 
 use crate::arch;
+use crate::boot::BootFdt;
+use crate::console::Console;
+use crate::drivers::irqchip::gic::Gic;
+use crate::mm::MmuOn;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use klib::drivers::irqchip::gic::{GicError, find_gicv2, intid, sgi_to_self};
+use klib::mm::addr::{PhysAddr, PhysRange};
 
 /// The interrupt state that [`local_irq_save`] saved. It is neither `Clone`
 /// nor `Copy`, so a saved state is restored at most once.
@@ -41,4 +56,178 @@ pub fn irqs_disabled() -> bool {
 /// pending interrupt still wakes the CPU, but its handler does not run.
 pub fn wait_for_interrupt() {
     arch::wfi()
+}
+
+/// INTIDs with a handler slot: the 16 SGIs, the 16 PPIs and the first 32
+/// SPIs. QEMU `virt` puts its timer at 27 and its UART at 33.
+pub const NR_IRQS: u32 = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrqError {
+    /// The boot device tree has no usable GICv2.
+    NoGic(GicError),
+    /// The GIC was not probed before `paging_init`, so it is not mapped,
+    /// or it is not up yet.
+    NotProbed,
+    /// The INTID has no handler slot, or is no SGI.
+    BadIrq(u32),
+    /// The INTID already has a handler.
+    Busy(u32),
+}
+
+const UNKNOWN: u8 = 0;
+const PROBED: u8 = 1;
+const MAPPED: u8 = 2;
+const UP: u8 = 3;
+
+/// Where the GIC is in its four states. Plain loads and stores: `probe`
+/// runs with the MMU off, and there is one CPU until M7.
+static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+/// The distributor and CPU-interface ranges from `probe`.
+static GICD_BASE: AtomicUsize = AtomicUsize::new(0);
+static GICD_SIZE: AtomicUsize = AtomicUsize::new(0);
+static GICC_BASE: AtomicUsize = AtomicUsize::new(0);
+static GICC_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// The handlers, as `fn()` addresses; 0 means none. Only
+/// [`request_irq`] writes them.
+static HANDLERS: [AtomicUsize; NR_IRQS as usize] = [const { AtomicUsize::new(0) }; NR_IRQS as usize];
+
+/// Interrupts taken from user mode. One writer, the IRQ path, which runs
+/// with interrupts masked: a load and a store.
+static IRQS_FROM_USER: AtomicU64 = AtomicU64::new(0);
+
+/// Finds the GICv2 in the boot device tree and remembers its ranges, for
+/// `paging_init` to map. It takes a [`BootFdt`] because the ranges become
+/// raw MMIO: a made-up device tree could aim them at any memory.
+///
+/// # Panics
+///
+/// If the MMU is already on: `paging_init` has run, so the GIC would never
+/// be mapped.
+pub fn probe(fdt: &BootFdt) -> Result<(), IrqError> {
+    if arch::mmu_enabled() {
+        panic!("irq::probe after paging_init: the GIC would not be mapped");
+    }
+    let g = find_gicv2(fdt).map_err(IrqError::NoGic)?;
+    let usize_of = |x: u64| usize::try_from(x).map_err(|_| IrqError::NoGic(GicError::BadReg));
+    let (dist, cpu) = (usize_of(g.dist.start().as_u64())?, usize_of(g.cpu.start().as_u64())?);
+    if !dist.is_multiple_of(4) || !cpu.is_multiple_of(4) {
+        return Err(IrqError::NoGic(GicError::BadReg));
+    }
+    GICD_BASE.store(dist, Relaxed);
+    GICD_SIZE.store(usize_of(g.dist.size())?, Relaxed);
+    GICC_BASE.store(cpu, Relaxed);
+    GICC_SIZE.store(usize_of(g.cpu.size())?, Relaxed);
+    STATE.store(PROBED, Relaxed);
+    Ok(())
+}
+
+/// The GIC's distributor and CPU-interface ranges, once [`probe`]
+/// succeeded, for `paging_init` to map.
+pub(crate) fn mmio_ranges() -> Option<[PhysRange; 2]> {
+    if STATE.load(Relaxed) == UNKNOWN {
+        return None;
+    }
+    let range = |base: &AtomicUsize, size: &AtomicUsize| {
+        PhysRange::new(PhysAddr::new(base.load(Relaxed) as u64), size.load(Relaxed) as u64)
+    };
+    Some([range(&GICD_BASE, &GICD_SIZE)?, range(&GICC_BASE, &GICC_SIZE)?])
+}
+
+/// Called by `paging_init` once the ranges from [`mmio_ranges`] are mapped.
+pub(crate) fn mark_mapped() {
+    if STATE.load(Relaxed) == PROBED {
+        STATE.store(MAPPED, Relaxed);
+    }
+}
+
+/// The GIC, if it is in `state` or later.
+fn gic(state: u8) -> Option<Gic> {
+    (STATE.load(Relaxed) >= state).then(|| Gic { dist: GICD_BASE.load(Relaxed), cpu: GICC_BASE.load(Relaxed) })
+}
+
+/// Sets up the GIC's distributor and this CPU's interface (Linux
+/// `init_IRQ` → `gic_of_init`). Every interrupt starts disabled.
+pub fn init(_mmu: &MmuOn) -> Result<(), IrqError> {
+    let gic = gic(MAPPED).ok_or(IrqError::NotProbed)?;
+    gic.dist_init();
+    gic.cpu_init();
+    STATE.store(UP, Relaxed);
+    Ok(())
+}
+
+/// Installs `handler` for `intid` (Linux `request_irq`). Call it before
+/// [`enable_irq`]: with one CPU and the interrupt still off, a load and a
+/// store are enough.
+pub fn request_irq(intid: u32, handler: fn()) -> Result<(), IrqError> {
+    let slot = HANDLERS.get(intid as usize).ok_or(IrqError::BadIrq(intid))?;
+    if slot.load(Relaxed) != 0 {
+        return Err(IrqError::Busy(intid));
+    }
+    slot.store(handler as usize, Relaxed);
+    Ok(())
+}
+
+/// Lets `intid` through the distributor (Linux `enable_irq`).
+pub fn enable_irq(intid: u32) -> Result<(), IrqError> {
+    if intid >= NR_IRQS {
+        return Err(IrqError::BadIrq(intid));
+    }
+    gic(UP).ok_or(IrqError::NotProbed)?.enable(intid);
+    Ok(())
+}
+
+/// Sends software-generated interrupt `sgi` (0–15) to this CPU.
+pub fn raise_sgi_self(sgi: u8) -> Result<(), IrqError> {
+    let sgir = sgi_to_self(sgi).ok_or(IrqError::BadIrq(u32::from(sgi)))?;
+    gic(UP).ok_or(IrqError::NotProbed)?.send_sgi(sgir);
+    Ok(())
+}
+
+/// How many interrupts were taken from user mode.
+pub fn irqs_from_user() -> u64 {
+    IRQS_FROM_USER.load(Relaxed)
+}
+
+/// The handler installed for `intid`, if any.
+fn handler(intid: u32) -> Option<fn()> {
+    let addr = HANDLERS.get(intid as usize)?.load(Relaxed);
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: a nonzero slot was written only by `request_irq`, from
+    // `handler as usize` of a valid `fn()`, so `addr` is that function's
+    // address. `fn()` and `usize` have the same size on this target.
+    Some(unsafe { core::mem::transmute::<usize, fn()>(addr) })
+}
+
+/// The interrupt path, from the IRQ vectors (`gic_handle_irq`,
+/// `irq-gic.c:334-372`): acknowledge, run the handler, then end the
+/// interrupt, as `handle_percpu_devid_irq` does in EOI mode 0
+/// (`kernel/irq/chip.c:927-943`), until the GIC reports no more.
+///
+/// It runs with all of DAIF masked, as the exception left it, and never
+/// unmasks: `kernel_exit` relies on that. It takes no lock and allocates
+/// nothing, so it cannot wait on the code it interrupted.
+pub(crate) fn handle_irq(from_user: bool) {
+    if from_user {
+        IRQS_FROM_USER.store(IRQS_FROM_USER.load(Relaxed) + 1, Relaxed);
+    }
+    let Some(gic) = gic(UP) else {
+        // The CPU interface is off until `init`, so this cannot happen.
+        panic!("IRQ before irq::init");
+    };
+    loop {
+        let iar = gic.ack();
+        let Some(id) = intid(iar) else { break };
+        match handler(id) {
+            Some(h) => h(),
+            // The console takes no lock, so this cannot deadlock.
+            None => {
+                let _ = writeln!(Console, "rust_kernel: unexpected IRQ {id}");
+            }
+        }
+        gic.eoi(iar);
+    }
 }

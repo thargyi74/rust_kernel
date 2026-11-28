@@ -2,6 +2,7 @@
 //! Linux counterpart: `init/main.c`.
 
 use crate::drivers::firmware::psci::psci_dt_init;
+use crate::kernel::irq::irq_selftest;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
@@ -62,6 +63,8 @@ pub fn start_kernel(info: BootInfo) -> ! {
 
     let mut memblock = memblock_init(&fdt);
     print_memory_node_ranges(&memblock);
+    // Before `paging_init`, which maps the GIC it finds.
+    foundation::irq::probe(&fdt).unwrap_or_else(|e| panic!("no interrupt controller in the device tree: {:?}", e));
     #[cfg(feature = "test-early-lock")]
     drop(foundation::sync::SpinLock::new(()).lock());
     // Linux calls `paging_init` from `setup_arch`.
@@ -77,6 +80,9 @@ pub fn start_kernel(info: BootInfo) -> ! {
     mm_core_init(memblock, &mmu);
     page_alloc_selftest();
     heap_selftest();
+    // Linux: `init_IRQ`, after `mm_core_init` (`init/main.c:1049`, `:1094`).
+    foundation::irq::init(&mmu).unwrap_or_else(|e| panic!("init_IRQ: {:?}", e));
+    irq_selftest();
 
     pr_info!("rust_kernel: boot OK, powering off");
     foundation::power::power_off()

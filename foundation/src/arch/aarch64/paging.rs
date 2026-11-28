@@ -104,20 +104,21 @@ impl TableMemory for EarlyTables<'_> {
 /// - The MMU is off and only one CPU runs.
 /// - `memblock` is the boot memblock: its memory is real RAM, and whatever
 ///   it still hands out belongs to nobody (the image and DTB are reserved).
-/// - `image`, `dtb` and `uart` are the real image, the DTB the kernel still
-///   reads and the console UART, so everything in use stays mapped.
+/// - `image`, `dtb` and `devices` are the real image, the DTB the kernel
+///   still reads and the devices it drives (the console UART, the GIC), so
+///   everything in use stays mapped.
 pub(crate) unsafe fn enable_paging(
     memblock: &mut Memblock,
     image: &ImageLayout,
     dtb: PhysRange,
-    uart: PhysRange,
+    devices: &[PhysRange],
     ram: &[PhysRange],
     lm: &LinearMap,
 ) -> Result<(), MapError> {
     let mut tables = EarlyTables { memblock, owned: [PhysAddr::new(0); MAX_TABLES], len: 0 };
     let low = tables.alloc_table().ok_or(MapError::OutOfTables)?;
     let high = tables.alloc_table().ok_or(MapError::OutOfTables)?;
-    boot_mappings(image, dtb, uart, ram, lm, |root, m| {
+    boot_mappings(image, dtb, devices, ram, lm, |root, m| {
         let root = match root {
             Root::Low => low,
             Root::High => high,
@@ -126,9 +127,8 @@ pub(crate) unsafe fn enable_paging(
     })?;
     // SAFETY: the MMU is off (caller). `low` maps the running image (text,
     // with this code; rodata; data; the stack, but not its guard page), the
-    // DTB and the UART,
-    // and `high` maps all RAM, as `boot_mappings` emitted them, all
-    // without error.
+    // DTB and the devices, and `high` maps all RAM, as `boot_mappings`
+    // emitted them, all without error.
     unsafe { super::mmu::enable(low.as_u64(), high.as_u64()) };
     Ok(())
 }

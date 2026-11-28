@@ -119,11 +119,12 @@ extern "C" fn el1h_64_sync_handler(regs: &mut PtRegs) {
     }
 }
 
-/// An interrupt in the kernel. Unexpected until the GIC exists (Task 6).
+/// An interrupt in the kernel (`el1h_64_irq_handler` → `el1_interrupt`,
+/// `entry-common.c:535-549`). Not a fatal path: it returns through
+/// `ret_to_kernel`, with DAIF still masked.
 #[unsafe(no_mangle)]
-extern "C" fn el1h_64_irq_handler(regs: &mut PtRegs) {
-    fatal_enter();
-    panic_unhandled("64-bit el1h irq", regs, read_esr())
+extern "C" fn el1h_64_irq_handler(_regs: &mut PtRegs) {
+    crate::irq::handle_irq(false)
 }
 
 /// A synchronous exception from user mode. Unexpected until EL0 exists
@@ -134,11 +135,12 @@ extern "C" fn el0t_64_sync_handler(regs: &mut PtRegs) -> u64 {
     panic_unhandled("64-bit el0t sync", regs, read_esr())
 }
 
-/// An interrupt from user mode. Unexpected until EL0 exists (Task 10).
+/// An interrupt from user mode (`el0t_64_irq_handler` → `el0_interrupt`,
+/// `entry-common.c:839-864`). It returns through `ret_to_user`, with DAIF
+/// still masked.
 #[unsafe(no_mangle)]
-extern "C" fn el0t_64_irq_handler(regs: &mut PtRegs) {
-    fatal_enter();
-    panic_unhandled("64-bit el0t irq", regs, read_esr())
+extern "C" fn el0t_64_irq_handler(_regs: &mut PtRegs) {
+    crate::irq::handle_irq(true)
 }
 
 /// The names of Linux's `UNHANDLED(el, regsize, vector)` handlers
