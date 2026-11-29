@@ -8,6 +8,8 @@
 //! including xtask, and cannot be fooled by a registry crate that happens to
 //! share a name with one of ours.
 //!
+//! "`unsafe` only in `user/src/sys.rs`": see [`unsafe_outside`].
+//!
 //! "MMU-off instructions": code that runs while the MMU is off (the boot
 //! path, the console, the panic path) must not use atomic read-modify-write
 //! or `dc zva`. On real hardware they are unreliable or fault on the Device
@@ -129,6 +131,26 @@ pub fn masks_daif(mnemonic: &str, operands: &str) -> bool {
     mnemonic == "msr" && operands.replace(' ', "").eq_ignore_ascii_case("daifset,#0xf")
 }
 
+/// The paths in `files` (`(path, text)` pairs), other than `allowed`, whose
+/// text holds the identifier `unsafe` outside `//` comments (doc comments
+/// included). An identifier is a maximal run of `[A-Za-z0-9_]`, so the lint
+/// name `unsafe_code` does not count. This keeps the user crate's `unsafe`
+/// in its one `svc`-stub file, as nolibc keeps its `asm` in
+/// `arch-<arch>.h` (M3 plan, Decision 4).
+pub fn unsafe_outside(files: &[(String, String)], allowed: &str) -> Vec<String> {
+    let uses_unsafe = |text: &str| {
+        text.lines().any(|line| {
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| word == "unsafe")
+        })
+    };
+    files
+        .iter()
+        .filter(|(path, text)| path != allowed && uses_unsafe(text))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +250,44 @@ Disassembly of section .text:
     fn flags_git_package_even_if_named_like_ours() {
         let lock = "[[package]]\nname = \"klib\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/klib#abc\"\n";
         assert_eq!(outside_packages(lock), vec!["klib".to_string()]);
+    }
+
+    fn files(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect()
+    }
+
+    #[test]
+    fn unsafe_word_outside_the_allowed_file_is_found() {
+        let f = files(&[
+            ("user/src/bin/hello.rs", "fn main() -> i32 {\n    unsafe { go() }\n}\n"),
+            ("user/src/bin/fault.rs", "fn main() -> i32 { 3 }\n"),
+            ("user/src/bin/undef.rs", "#[unsafe(no_mangle)]\nfn f() {}\n"),
+            ("user/src/sys.rs", "unsafe { asm!(\"svc #0\") }\n"),
+        ]);
+        assert_eq!(unsafe_outside(&f, "user/src/sys.rs"), vec!["user/src/bin/hello.rs", "user/src/bin/undef.rs"]);
+    }
+
+    #[test]
+    fn unsafe_code_lint_name_is_not_the_word_unsafe() {
+        let f = files(&[(
+            "user/src/bin/hello.rs",
+            "#![deny(unsafe_code)]\n#[allow(unsafe_code, dead_code)]\nfn not_unsafe_at_all() {}\n",
+        )]);
+        assert!(unsafe_outside(&f, "user/src/sys.rs").is_empty());
+    }
+
+    #[test]
+    fn unsafe_in_a_line_comment_is_ignored() {
+        let f = files(&[(
+            "user/src/bin/hello.rs",
+            "//! No unsafe here.\n/// unsafe in a doc comment\nlet x = 1; // unsafe after code\n",
+        )]);
+        assert!(unsafe_outside(&f, "user/src/sys.rs").is_empty());
+    }
+
+    #[test]
+    fn the_allowed_file_may_use_unsafe() {
+        let f = files(&[("user/src/sys.rs", "// SAFETY: fine\nunsafe { asm!(\"udf #0\") }\n")]);
+        assert!(unsafe_outside(&f, "user/src/sys.rs").is_empty());
     }
 }

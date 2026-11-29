@@ -12,8 +12,17 @@ use qemu::Exit;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-/// Bare-metal target for the kernel crates (see rust-toolchain.toml).
+/// Bare-metal target for the kernel crates (see rust-toolchain.toml). The
+/// user programs use it too.
 const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
+
+/// The user programs that the kernel embeds (`user/src/bin`), in the order
+/// it runs them.
+const USER_PROGRAMS: [&str; 3] = ["hello", "fault", "undef"];
+
+/// The environment variable that tells the kernel crate where the user
+/// programs' flat binaries are (`kernel/src/usr/initramfs_data.rs`).
+const USER_DIR_VAR: &str = "RUST_KERNEL_USER_DIR";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -117,10 +126,34 @@ fn llvm_tool(name: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Builds the `vmlinux` ELF for the kernel target and converts it into the
-/// raw `Image` that QEMU boots. Returns the path of `Image`.
-fn build_image(features: &[String]) -> Result<PathBuf, String> {
+/// Builds the user programs and turns each into a flat binary, which the
+/// kernel copies to the start of the user window. Returns the directory of
+/// the `.bin` files (Linux builds `usr/initramfs_data.cpio` the same way,
+/// before the kernel that embeds it).
+fn build_user() -> Result<PathBuf, String> {
     let mut build = cargo();
+    build.args(["build", "-p", "user", "--bins", "--target", KERNEL_TARGET]);
+    run(build, "cargo build -p user")?;
+
+    let out_dir = target_dir()?.join(KERNEL_TARGET).join("debug");
+    let bin_dir = out_dir.join("user-bin");
+    std::fs::create_dir_all(&bin_dir).map_err(|e| format!("cannot create {}: {e}", bin_dir.display()))?;
+    let objcopy = llvm_tool("llvm-objcopy")?;
+    for name in USER_PROGRAMS {
+        let mut cmd = Command::new(&objcopy);
+        cmd.arg("-O").arg("binary").arg(out_dir.join(name)).arg(bin_dir.join(format!("{name}.bin")));
+        run(cmd, "llvm-objcopy (user)")?;
+    }
+    Ok(bin_dir)
+}
+
+/// Builds the user programs, then the `vmlinux` ELF for the kernel target
+/// with them embedded, and converts it into the raw `Image` that QEMU
+/// boots. Returns the path of `Image`.
+fn build_image(features: &[String]) -> Result<PathBuf, String> {
+    let user_dir = build_user()?;
+    let mut build = cargo();
+    build.env(USER_DIR_VAR, &user_dir);
     build.args(["build", "-p", "vmlinux", "--target", KERNEL_TARGET]);
     if !features.is_empty() {
         build.args(["--features", &features.join(",")]);
@@ -225,6 +258,32 @@ fn check_mmu_off_instructions() -> Result<(), String> {
     Ok(())
 }
 
+/// The one user file that may use `unsafe`, relative to the root.
+const USER_UNSAFE_FILE: &str = "user/src/sys.rs";
+
+/// Every `.rs` file under `dir`, as (path relative to the root with `/`
+/// separators, text), sorted by path.
+fn rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let entries = std::fs::read_dir(&d).map_err(|e| format!("cannot read {}: {e}", d.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| format!("cannot read {}: {e}", d.display()))?.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                let rel = path.strip_prefix(root()).unwrap_or(&path);
+                let rel: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                out.push((rel.join("/"), text));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 fn test() -> Result<(), String> {
     // Plain `cargo test` at the root covers exactly the host crates listed in
     // default-members; it must keep working (Review Focus 5).
@@ -243,11 +302,23 @@ fn test() -> Result<(), String> {
     }
     println!("xtask: policy: no outside crates");
 
-    // Lints for every kernel crate, including clippy::undocumented_unsafe_blocks.
+    // `unsafe` in the user crate only in its svc-stub file (Decision 4).
+    let user_files = rust_files(&root().join("user/src"))?;
+    let outside = policy::unsafe_outside(&user_files, USER_UNSAFE_FILE);
+    if !outside.is_empty() {
+        return Err(format!("`unsafe` outside {USER_UNSAFE_FILE}: {outside:?}"));
+    }
+    println!("xtask: policy: unsafe only in {USER_UNSAFE_FILE}");
+
+    // Lints for every kernel crate and the user programs, including
+    // clippy::undocumented_unsafe_blocks. The kernel embeds the user
+    // binaries, so they are built first.
+    let user_dir = build_user()?;
     let mut clippy = cargo();
-    clippy.args(["clippy", "-p", "vmlinux", "-p", "foundation", "-p", "kernel", "-p", "klib"]);
+    clippy.env(USER_DIR_VAR, &user_dir);
+    clippy.args(["clippy", "-p", "vmlinux", "-p", "foundation", "-p", "kernel", "-p", "klib", "-p", "user"]);
     clippy.args(["--target", KERNEL_TARGET, "--", "-D", "warnings"]);
-    run(clippy, "cargo clippy (kernel crates)")?;
+    run(clippy, "cargo clippy (kernel crates and user programs)")?;
 
     check_mmu_off_instructions()?;
 

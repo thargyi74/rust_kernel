@@ -22,6 +22,10 @@ name = "klib"
 version = "0.1.0"
 
 [[package]]
+name = "user"
+version = "0.1.0"
+
+[[package]]
 name = "vmlinux"
 version = "0.1.0"
 dependencies = [
