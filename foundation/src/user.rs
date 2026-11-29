@@ -98,8 +98,9 @@ pub(crate) fn invoke_syscall(nr: u64, args: [u64; 6]) -> SyscallAction {
     }
 }
 
-/// A fault that killed a user program: the signal it gets, and the
-/// registers that Linux's report prints.
+/// A fault that killed a user program: the signal it gets, the registers
+/// that Linux's report prints, and (through `Display`) the text after
+/// `unhandled exception: ` (`arm64_show_signal`, `traps.c:252-254`).
 #[derive(Debug, Clone, Copy)]
 pub struct UserFault {
     pub signal: u8,
@@ -108,11 +109,34 @@ pub struct UserFault {
     pub lr: u64,
     pub sp: u64,
     pub(crate) esr: u64,
+    pub(crate) kind: FaultKind,
+}
+
+/// What kind of fault it was, with the names its text needs (the
+/// architecture code looks them up).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FaultKind {
+    /// A data or instruction abort (`do_mem_abort`, `fault.c:984-1001`):
+    /// the exception class and the `fault_info` name.
+    Abort { class: &'static str, name: &'static str },
+    /// An undefined instruction (`do_el0_undef` → `force_signal_inject`,
+    /// `traps.c:409-436`, `:455-474`), reported with no ESR.
+    Undefined,
+    /// Any other class (`bad_el0_sync`, `traps.c:889-898`).
+    Bad { class: &'static str },
 }
 
 impl fmt::Display for UserFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ESR 0x{:016x}", self.esr)
+        // `arm64_show_signal` prints the class and ESR only when the ESR it
+        // has is nonzero; `force_signal_inject` passes 0.
+        match self.kind {
+            FaultKind::Abort { class, name } => write!(f, "{class}, ESR 0x{:016x}, {name}", self.esr),
+            FaultKind::Undefined => f.write_str("undefined instruction"),
+            FaultKind::Bad { class } => {
+                write!(f, "{class}, ESR 0x{:016x}, Bad EL0 synchronous exception", self.esr)
+            }
+        }
     }
 }
 

@@ -93,15 +93,18 @@ pub fn start_kernel(info: BootInfo) -> ! {
     foundation::irq::local_irq_enable();
     tick_selftest();
 
-    // The first user program. Linux runs `/sbin/init` from `kernel_init`.
+    // The user programs, one after the other. Linux runs `/sbin/init`
+    // from `kernel_init`. A fault kills only its program.
     set_syscall_handler(invoke_syscall);
-    let (name, image) = PROGRAMS[0];
-    run_init_process(name, image, 1);
+    let [hello, fault, undef] = PROGRAMS;
+    run_init_process(hello.0, hello.1, 1);
     let n = foundation::irq::irqs_from_user();
     if n == 0 {
         panic!("no timer interrupt arrived while hello ran at EL0");
     }
     pr_info!("rust_kernel: timer interrupts taken from EL0: {}", n);
+    run_init_process(fault.0, fault.1, 2);
+    run_init_process(undef.0, undef.1, 3);
 
     pr_info!("rust_kernel: boot OK, powering off");
     foundation::power::power_off()
@@ -110,11 +113,19 @@ pub fn start_kernel(info: BootInfo) -> ! {
 /// Runs the user program `name` (Linux `run_init_process`,
 /// `init/main.c:1472-1485`) and reports how it ended. `pid` is only for the
 /// messages: there are no processes yet.
+///
+/// A kill is reported as Linux's `arm64_show_signal` does
+/// (`traps.c:252-258`, with `__show_regs` cut down to pc, lr and sp). Linux
+/// prints it only with `debug.exception-trace=1` (`traps.c:150`); we always
+/// do (M3 study note).
 fn run_init_process(name: &str, image: &[u8], pid: u32) {
     match run_user(image) {
         Ok(UserExit::Exited(code)) => pr_info!("rust_kernel: {}[{}] exited with code {}", name, pid, code),
         Ok(UserExit::Killed(fault)) => {
             pr_info!("{}[{}]: unhandled exception: {}", name, pid, fault);
+            pr_info!("pc : {:016x}", fault.pc);
+            pr_info!("lr : {:016x}", fault.lr);
+            pr_info!("sp : {:016x}", fault.sp);
             pr_info!(
                 "rust_kernel: {}[{}] killed by signal {} ({})",
                 name,

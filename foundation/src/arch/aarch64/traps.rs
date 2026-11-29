@@ -15,9 +15,11 @@ use crate::power;
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
-use crate::user::{SyscallAction, UserExit, UserFault};
-use klib::arch::aarch64::esr::{EC_SYS64, Exception, KernelFault, MemAbortInfo, class_str, decode, kernel_fault};
-use klib::uapi::signal::{SIGILL, SIGSEGV};
+use crate::user::{FaultKind, SyscallAction, UserExit, UserFault};
+use klib::arch::aarch64::esr::{
+    EC_SYS64, Exception, KernelFault, MemAbortInfo, class_str, decode, fault_info, kernel_fault,
+};
+use klib::uapi::signal::SIGILL;
 
 /// How deep we are in fatal exception paths. A fault while reporting (a
 /// broken console, say) enters again; without this it would recurse until
@@ -141,8 +143,16 @@ extern "C" fn el0t_64_sync_handler(regs: &mut PtRegs) -> u64 {
     let esr = read_esr();
     match decode(esr, read_far()) {
         Exception::Svc { .. } => el0_svc(regs),
-        Exception::DataAbort { .. } | Exception::InstrAbort { .. } => user_fault(regs, esr, SIGSEGV),
-        _ => user_fault(regs, esr, SIGILL),
+        // `el0_da`/`el0_ia` → `do_mem_abort` (`fault.c:984-1001`): the
+        // signal and the name come from `fault_info`.
+        Exception::DataAbort { .. } | Exception::InstrAbort { .. } => {
+            let info = fault_info(esr);
+            user_fault(regs, esr, info.signal, FaultKind::Abort { class: class_str(esr), name: info.name })
+        }
+        // `el0_undef` → `do_el0_undef` (`traps.c:455-474`).
+        Exception::Undefined => user_fault(regs, esr, SIGILL, FaultKind::Undefined),
+        // `el0_inv` → `bad_el0_sync` (`traps.c:889-898`).
+        _ => user_fault(regs, esr, SIGILL, FaultKind::Bad { class: class_str(esr) }),
     }
 }
 
@@ -169,9 +179,10 @@ fn el0_svc(regs: &mut PtRegs) -> u64 {
     }
 }
 
-/// A fault that kills the program (Task 11 gives each its Linux text).
-fn user_fault(regs: &PtRegs, esr: u64, signal: u8) -> u64 {
-    let fault = UserFault { signal, pc: regs.pc, lr: regs.regs[30], sp: regs.sp, esr };
+/// A fault that kills the program: record it, with the registers that the
+/// report prints, and end the run.
+fn user_fault(regs: &PtRegs, esr: u64, signal: u8, kind: FaultKind) -> u64 {
+    let fault = UserFault { signal, pc: regs.pc, lr: regs.regs[30], sp: regs.sp, esr, kind };
     crate::user::end_run(UserExit::Killed(fault));
     1
 }
