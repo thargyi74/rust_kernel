@@ -67,11 +67,18 @@ pub fn mmio_range() -> Option<(usize, usize)> {
 /// Writes `s` to the console without any formatting machinery. Drops it if
 /// there is no console yet.
 pub fn write_str(s: &str) {
+    write_bytes(s.as_bytes())
+}
+
+/// Writes `bytes` to the console as they are, with the same `\n` → `\r\n`
+/// rule as [`write_str`] (for `write` from user programs, which need not be
+/// UTF-8). Drops them if there is no console yet.
+pub fn write_bytes(bytes: &[u8]) {
     let base = UART_BASE.load(Relaxed);
     if base == 0 {
         return;
     }
-    for byte in s.bytes() {
+    for &byte in bytes {
         if byte == b'\n' {
             pl011::putc(base, b'\r');
         }

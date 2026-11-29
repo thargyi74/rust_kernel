@@ -42,6 +42,14 @@ pub const SCENARIOS: &[Scenario] = &[
                 "arch_timer: cp15 timer running at ",
                 "MHz (virt).",
                 "rust_kernel: tick self-test OK (HZ=250, 25 jiffies in ",
+                // The first user program, at EL0 (Review Focus 1-3).
+                "Hello from EL0!",
+                "rust_kernel: unknown system call 18446744073709551615",
+                "hello: unknown system call gives -ENOSYS",
+                "hello: write from a kernel address gives -EFAULT",
+                "hello: write to fd 3 gives -EBADF",
+                "rust_kernel: hello[1] exited with code 0",
+                "rust_kernel: timer interrupts taken from EL0: ",
                 "rust_kernel: boot OK, powering off",
             ],
             must_not_contain: &[
@@ -50,9 +58,11 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Internal error",
                 "Unhandled",
                 "Unable to handle kernel",
+                "hello: FAIL",
+                "user panic",
             ],
         },
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(20),
     },
     Scenario {
         name: "panic",

@@ -9,8 +9,15 @@
 //! `pstate` (SPSR) in a [`PtRegs`] frame on the current kernel stack, calls
 //! a handler with a pointer to it, and returns through `kernel_exit`, which
 //! reloads everything from the frame and runs `eret`.
+//!
+//! [`enter_user`] runs a user program: `__run_user` saves the kernel's
+//! callee-saved registers in [`KERNEL_CONTEXT`] (as `cpu_switch_to` does,
+//! `entry.S:817-844`) and leaves through `ret_to_user`. When the EL0
+//! handler ends the run, the EL0 sync stub reloads that context and returns
+//! to `enter_user`'s caller.
 
 use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
 
 /// The saved registers (Linux `struct pt_regs`, `ptrace.h:154-170`, cut down
@@ -35,6 +42,45 @@ pub(crate) struct PtRegs {
     #[allow(dead_code)] // first read by the system-call path in Part 3
     pub syscallno: u64,
 }
+
+impl PtRegs {
+    /// The first frame of a user program: every register 0, `pc` and `sp`
+    /// as given, EL0t with all of DAIF clear, and no system call
+    /// (`start_thread`, `processor.h:339-344`).
+    fn user(pc: u64, sp: u64) -> Self {
+        PtRegs { regs: [0; 31], sp, pc, pstate: PSR_MODE_EL0T, orig_x0: 0, syscallno: NO_SYSCALL }
+    }
+}
+
+/// PSTATE for EL0 with `SP_EL0` and nothing masked (`uapi/asm/ptrace.h:32`).
+const PSR_MODE_EL0T: u64 = 0;
+
+/// `syscallno` when the frame is not a system call (`ptrace.h:93`).
+const NO_SYSCALL: u64 = u64::MAX;
+
+/// The callee-saved registers of the kernel code that started a user
+/// program (Linux `struct cpu_context`, `processor.h:136-150`).
+#[repr(C)]
+struct CpuContext {
+    /// `x19`–`x28`.
+    regs: [u64; 10],
+    fp: u64,
+    sp: u64,
+    pc: u64,
+}
+
+/// Where `__run_user` keeps the kernel's context while a user program
+/// runs. Only the assembly reads and writes it. One CPU until M7.
+#[repr(transparent)]
+struct KernelContext(UnsafeCell<CpuContext>);
+
+// SAFETY: only `__run_user` (writing) and `.Lend_user_run` (reading) touch
+// the context, both with all of DAIF masked, one after the other, on the
+// only CPU. No Rust code makes a reference into it.
+unsafe impl Sync for KernelContext {}
+
+static KERNEL_CONTEXT: KernelContext =
+    KernelContext(UnsafeCell::new(CpuContext { regs: [0; 10], fp: 0, sp: 0, pc: 0 }));
 
 /// log2 of twice the boot stack's size (Linux: `THREAD_SHIFT`). kernel.ld
 /// aligns the 64 KiB stack to 128 KiB, so this bit of a valid `sp` is 0.
@@ -216,7 +262,30 @@ global_asm!(
     "    entry_handler   1, h, 64, irq",
     "    entry_unhandled 1, h, 64, fiq, 6",
     "    entry_unhandled 1, h, 64, error, 7",
-    "    entry_handler   0, t, 64, sync",
+    //
+    // The EL0 sync stub. Its handler returns 0 to go back to EL0 and
+    // nonzero when the program has ended (exit, or a fatal fault): then
+    // reload the kernel context that `__run_user` saved and return to its
+    // caller, with DAIF still masked. The frame left on the stack is
+    // dropped with the rest of the program's state.
+    "el0t_64_sync:",
+    "    kernel_entry 0",
+    "    mov     x0, sp",
+    "    bl      el0t_64_sync_handler",
+    "    cbnz    x0, .Lend_user_run",
+    "    b       ret_to_user",
+    ".Lend_user_run:",
+    "    adrp    x8, {KERNEL_CONTEXT}",
+    "    add     x8, x8, :lo12:{KERNEL_CONTEXT}",
+    "    ldp     x19, x20, [x8], #16",
+    "    ldp     x21, x22, [x8], #16",
+    "    ldp     x23, x24, [x8], #16",
+    "    ldp     x25, x26, [x8], #16",
+    "    ldp     x27, x28, [x8], #16",
+    "    ldp     x29, x9, [x8], #16",
+    "    ldr     lr, [x8]",
+    "    mov     sp, x9",
+    "    ret",
     "    entry_handler   0, t, 64, irq",
     "    entry_unhandled 0, t, 64, fiq, 10",
     "    entry_unhandled 0, t, 64, error, 11",
@@ -230,6 +299,33 @@ global_asm!(
     "    kernel_exit 1",
     "ret_to_user:",
     "    kernel_exit 0",
+    //
+    // `__run_user(frame)`, called with DAIF masked: save the callee-saved
+    // registers, sp and lr in KERNEL_CONTEXT (as `cpu_switch_to` does,
+    // `entry.S:817-844`), copy the first user frame (x0) onto this stack
+    // and leave through `ret_to_user`. After the `eret`, SP_EL1 is the sp
+    // saved here, so every EL0 exception builds its frame just below it,
+    // where the kernel keeps nothing.
+    ".global __run_user",
+    "__run_user:",
+    "    adrp    x8, {KERNEL_CONTEXT}",
+    "    add     x8, x8, :lo12:{KERNEL_CONTEXT}",
+    "    mov     x9, sp",
+    "    stp     x19, x20, [x8], #16",
+    "    stp     x21, x22, [x8], #16",
+    "    stp     x23, x24, [x8], #16",
+    "    stp     x25, x26, [x8], #16",
+    "    stp     x27, x28, [x8], #16",
+    "    stp     x29, x9, [x8], #16",
+    "    str     lr, [x8]",
+    "    sub     sp, sp, #{PT_REGS_SIZE}",
+    "    mov     x9, sp",
+    "    mov     x10, #({PT_REGS_SIZE} / 16)",
+    "1:  ldp     x11, x12, [x0], #16",
+    "    stp     x11, x12, [x9], #16",
+    "    subs    x10, x10, #1",
+    "    b.ne    1b",
+    "    b       ret_to_user",
     //
     // On the overflow stack (`__bad_stack`, `entry.S:535-561`): restore x0,
     // save the registers, put the real sp into the frame, and report.
@@ -261,7 +357,13 @@ global_asm!(
     S_SYSCALLNO = const offset_of!(PtRegs, syscallno),
     STACK_SHIFT = const STACK_SHIFT,
     OVERFLOW_STACK_SIZE = const OVERFLOW_STACK_SIZE,
+    KERNEL_CONTEXT = sym KERNEL_CONTEXT,
 );
+
+// The assembly walks `CpuContext` in this order with 16-byte steps.
+const _: () = assert!(offset_of!(CpuContext, fp) == 10 * 8);
+const _: () = assert!(offset_of!(CpuContext, sp) == offset_of!(CpuContext, fp) + 8);
+const _: () = assert!(offset_of!(CpuContext, pc) == offset_of!(CpuContext, sp) + 8);
 
 // `stp x30, x21, [sp, #S_LR]` stores `sp` right after `regs[30]`, and
 // `stp x22, x23, [sp, #S_PC]` stores `pstate` right after `pc`.
@@ -269,6 +371,9 @@ const _: () = assert!(offset_of!(PtRegs, sp) == offset_of!(PtRegs, regs) + 31 * 
 const _: () = assert!(offset_of!(PtRegs, pstate) == offset_of!(PtRegs, pc) + 8);
 
 unsafe extern "C" {
+    /// The assembly above: starts the user program whose first frame is
+    /// `frame`, and returns when the EL0 sync handler ends the run.
+    fn __run_user(frame: *const PtRegs);
     /// The table above.
     static vectors: u8;
     /// The overflow stack above: its lowest byte and one past its top.
@@ -292,4 +397,31 @@ pub(crate) fn install() {
     // makes that take effect before the next instruction. At EL2 it is
     // harmless: EL2 exceptions use VBAR_EL2.
     unsafe { asm!("msr vbar_el1, {}", "isb", in(reg) table, options(nostack, preserves_flags)) };
+}
+
+/// Runs a user program from `pc` with its stack at `sp`, at EL0, and
+/// returns when the EL0 sync handler ends the run (`exit`, or a fault that
+/// kills the program). Linux reaches EL0 through `start_thread` and
+/// `ret_to_user`; it has a task to come back to, and we save one context.
+///
+/// The caller has masked interrupts, mapped the user window and set
+/// `CNTKCTL_EL1`. The thread registers are cleared first, as
+/// `tls_thread_flush` does for a new program (`process.c:253-257`, from
+/// `flush_thread`); the overflow check also uses them as scratch, only on
+/// its way to a fatal report.
+pub(crate) fn enter_user(pc: u64, sp: u64) {
+    let frame = PtRegs::user(pc, sp);
+    // SAFETY: TPIDR_EL0 and TPIDRRO_EL0 hold nothing the kernel needs (the
+    // overflow check writes them only on its way to a fatal report).
+    unsafe { asm!("msr tpidr_el0, xzr", "msr tpidrro_el0, xzr", options(nomem, nostack, preserves_flags)) };
+    // SAFETY: `frame` is a complete first frame: EL0t, so the `eret` drops
+    // to EL0 and cannot resume kernel code at a made-up address; `pc` and
+    // `sp` lie in the user window (the caller's choice, mapped for EL0). DAIF
+    // is masked (caller), as `__run_user` and `ret_to_user` need. The call
+    // follows the C ABI: `__run_user` saves the callee-saved registers, sp
+    // and lr, and `.Lend_user_run` restores them before returning here, so
+    // the call clobbers only caller-saved registers. The user program
+    // cannot reach this stack: EL0 exceptions build their frames below the
+    // saved sp, and the user mappings hold no kernel memory.
+    unsafe { __run_user(&frame) };
 }

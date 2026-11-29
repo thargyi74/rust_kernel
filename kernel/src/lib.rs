@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod drivers;
+pub mod fs;
 pub mod init;
 pub mod kernel;
 // `pub mod lib;` would clash with this file, the crate root (E0761).

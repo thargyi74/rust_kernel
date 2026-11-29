@@ -7,7 +7,8 @@
 use crate::arch;
 use crate::boot::BootFdt;
 use klib::drivers::clocksource::arm_arch_timer::{
-    ARCH_TIMER_CTRL_ENABLE, ARCH_TIMER_CTRL_IT_MASK, ARCH_TIMER_CTRL_IT_STAT, TimerError, virt_timer_intid,
+    ARCH_TIMER_CTRL_ENABLE, ARCH_TIMER_CTRL_IT_MASK, ARCH_TIMER_CTRL_IT_STAT, TimerError, cntkctl_user_access,
+    virt_timer_intid,
 };
 
 /// The virtual timer: its counter rate in Hz and its INTID.
@@ -18,8 +19,9 @@ pub struct ArchTimer {
 }
 
 /// Finds the virtual timer's INTID in the boot device tree, reads the
-/// counter rate from `CNTFRQ_EL0`, and masks the timer so an old deadline
-/// cannot fire (Linux `arch_timer_of_init`).
+/// counter rate from `CNTFRQ_EL0`, masks the timer so an old deadline
+/// cannot fire (Linux `arch_timer_of_init`), and closes the timers to EL0
+/// (`arch_counter_set_user_access`, from `arch_timer_starting_cpu`).
 pub fn init(fdt: &BootFdt) -> Result<ArchTimer, TimerError> {
     let intid = virt_timer_intid(fdt)?;
     let rate = arch::read_cntfrq();
@@ -27,6 +29,7 @@ pub fn init(fdt: &BootFdt) -> Result<ArchTimer, TimerError> {
         return Err(TimerError::ZeroRate);
     }
     arch::write_cntv_ctl(ARCH_TIMER_CTRL_IT_MASK);
+    arch::write_cntkctl(cntkctl_user_access(arch::read_cntkctl()));
     Ok(ArchTimer { rate, intid })
 }
 

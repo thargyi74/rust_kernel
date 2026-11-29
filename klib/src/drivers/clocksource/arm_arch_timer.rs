@@ -14,6 +14,28 @@ pub const ARCH_TIMER_CTRL_ENABLE: u64 = 1 << 0;
 pub const ARCH_TIMER_CTRL_IT_MASK: u64 = 1 << 1;
 pub const ARCH_TIMER_CTRL_IT_STAT: u64 = 1 << 2;
 
+// `CNTKCTL_EL1` bits: what EL0 may use (`arm_arch_timer.h:54-60`).
+pub const ARCH_TIMER_USR_PCT_ACCESS_EN: u64 = 1 << 0;
+pub const ARCH_TIMER_USR_VCT_ACCESS_EN: u64 = 1 << 1;
+pub const ARCH_TIMER_VIRT_EVT_EN: u64 = 1 << 2;
+pub const ARCH_TIMER_USR_VT_ACCESS_EN: u64 = 1 << 8;
+pub const ARCH_TIMER_USR_PT_ACCESS_EN: u64 = 1 << 9;
+
+/// `CNTKCTL_EL1` from its `old` value, as `arch_counter_set_user_access`
+/// sets it (`arm_arch_timer.c:779-801`): EL0 may not touch the timers or the
+/// physical counter, and the virtual event stream is off, but EL0 may read
+/// the virtual counter. Its reset value is UNKNOWN, so the kernel sets it
+/// before the first `eret` to EL0; otherwise user code might reprogram
+/// `CNTV_*` and stop the tick.
+pub const fn cntkctl_user_access(old: u64) -> u64 {
+    let closed = ARCH_TIMER_USR_PT_ACCESS_EN
+        | ARCH_TIMER_USR_VT_ACCESS_EN
+        | ARCH_TIMER_USR_VCT_ACCESS_EN
+        | ARCH_TIMER_VIRT_EVT_EN
+        | ARCH_TIMER_USR_PCT_ACCESS_EN;
+    (old & !closed) | ARCH_TIMER_USR_VCT_ACCESS_EN
+}
+
 /// The virtual timer's index in the binding's `interrupts` list: secure
 /// physical, non-secure physical, virtual, hypervisor
 /// (`ARCH_TIMER_VIRT_PPI`, `arm_arch_timer.h:35-38`).
@@ -71,6 +93,16 @@ mod tests {
     use crate::fdt::testing::Builder;
 
     const QEMU: &[u8] = include_bytes!("../../../testdata/qemu-virt-512m.dtb");
+
+    #[test]
+    fn cntkctl_closes_the_timers_to_el0_but_not_the_virtual_counter() {
+        // EL0 may read the virtual counter (for a vDSO), nothing else; the
+        // event-stream trigger bits (7:4) and the bits above 9 are kept.
+        assert_eq!(cntkctl_user_access(0), ARCH_TIMER_USR_VCT_ACCESS_EN);
+        assert_eq!(cntkctl_user_access(0x3ff), 0x0fa);
+        assert_eq!(cntkctl_user_access(0x307), 0x002);
+        assert_eq!(cntkctl_user_access(0x2_0000_00f0), 0x2_0000_00f2);
+    }
 
     fn timer_with(interrupts: &[u32]) -> Result<u32, TimerError> {
         let mut b = Builder::new();

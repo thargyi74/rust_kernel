@@ -3,15 +3,19 @@
 
 use crate::drivers::firmware::psci::psci_dt_init;
 use crate::kernel::irq::irq_selftest;
+use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
 use crate::mm::selftest::{heap_selftest, page_alloc_selftest};
 use crate::pr_info;
 use crate::time::tick_common::{tick_selftest, time_init};
+use crate::usr::initramfs_data::PROGRAMS;
 use core::ops::Range;
 use foundation::boot::BootInfo;
 use foundation::mm::paging_init;
+use foundation::user::{UserExit, run_user, set_syscall_handler};
+use klib::uapi::signal::signal_name;
 
 /// The first generic kernel function, called once by the architecture's boot
 /// code (Linux: `start_kernel()`, reached from `__primary_switched`).
@@ -89,8 +93,38 @@ pub fn start_kernel(info: BootInfo) -> ! {
     foundation::irq::local_irq_enable();
     tick_selftest();
 
+    // The first user program. Linux runs `/sbin/init` from `kernel_init`.
+    set_syscall_handler(invoke_syscall);
+    let (name, image) = PROGRAMS[0];
+    run_init_process(name, image, 1);
+    let n = foundation::irq::irqs_from_user();
+    if n == 0 {
+        panic!("no timer interrupt arrived while hello ran at EL0");
+    }
+    pr_info!("rust_kernel: timer interrupts taken from EL0: {}", n);
+
     pr_info!("rust_kernel: boot OK, powering off");
     foundation::power::power_off()
+}
+
+/// Runs the user program `name` (Linux `run_init_process`,
+/// `init/main.c:1472-1485`) and reports how it ended. `pid` is only for the
+/// messages: there are no processes yet.
+fn run_init_process(name: &str, image: &[u8], pid: u32) {
+    match run_user(image) {
+        Ok(UserExit::Exited(code)) => pr_info!("rust_kernel: {}[{}] exited with code {}", name, pid, code),
+        Ok(UserExit::Killed(fault)) => {
+            pr_info!("{}[{}]: unhandled exception: {}", name, pid, fault);
+            pr_info!(
+                "rust_kernel: {}[{}] killed by signal {} ({})",
+                name,
+                pid,
+                fault.signal,
+                signal_name(fault.signal)
+            );
+        }
+        Err(e) => panic!("run_init_process {}: {:?}", name, e),
+    }
 }
 
 /// Zeroing .bss or growing the stack would corrupt a device tree that lies

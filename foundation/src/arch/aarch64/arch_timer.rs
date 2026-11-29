@@ -2,7 +2,8 @@
 //! The EL1 virtual timer's system registers. Linux counterpart:
 //! `arch/arm64/include/asm/arch_timer.h` (`arch_timer_reg_write_cp15`,
 //! `arch_timer_reg_read_cp15`, `arch_timer_get_cntfrq`,
-//! `arch_timer_read_cntvct_el0`).
+//! `arch_timer_read_cntvct_el0`, `arch_timer_get_cntkctl`,
+//! `arch_timer_set_cntkctl`).
 //!
 //! The asm leaves out `nomem`, so the compiler moves no load or store
 //! across a timer register access.
@@ -48,4 +49,21 @@ pub(crate) fn write_cntv_ctl(v: u64) {
 pub(crate) fn write_cntv_cval(v: u64) {
     // SAFETY: setting the deadline touches no memory; see `write_cntv_ctl`.
     unsafe { asm!("msr cntv_cval_el0, {}", in(reg) v, options(nostack, preserves_flags)) };
+}
+
+/// What EL0 may do with the counters and timers (`arch_timer_get_cntkctl`,
+/// `arch_timer.h:159-162`).
+pub(crate) fn read_cntkctl() -> u64 {
+    let v: u64;
+    // SAFETY: reading CNTKCTL_EL1 has no side effects.
+    unsafe { asm!("mrs {}, cntkctl_el1", out(reg) v, options(nostack, preserves_flags)) };
+    v
+}
+
+/// Sets what EL0 may do with the counters and timers, then `isb`
+/// (`arch_timer_set_cntkctl`, `arch_timer.h:164-168`).
+pub(crate) fn write_cntkctl(v: u64) {
+    // SAFETY: CNTKCTL_EL1 only decides which counter and timer registers
+    // EL0 may use and whether an event stream runs; it touches no memory.
+    unsafe { asm!("msr cntkctl_el1, {}", "isb", in(reg) v, options(nostack, preserves_flags)) };
 }

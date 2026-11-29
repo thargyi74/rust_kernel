@@ -15,7 +15,9 @@ use crate::power;
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
+use crate::user::{SyscallAction, UserExit, UserFault};
 use klib::arch::aarch64::esr::{EC_SYS64, Exception, KernelFault, MemAbortInfo, class_str, decode, kernel_fault};
+use klib::uapi::signal::{SIGILL, SIGSEGV};
 
 /// How deep we are in fatal exception paths. A fault while reporting (a
 /// broken console, say) enters again; without this it would recurse until
@@ -127,12 +129,67 @@ extern "C" fn el1h_64_irq_handler(_regs: &mut PtRegs) {
     crate::irq::handle_irq(false)
 }
 
-/// A synchronous exception from user mode. Unexpected until EL0 exists
-/// (Task 10).
+/// A synchronous exception from user mode (`el0t_64_sync_handler`,
+/// `entry-common.c:771-837`). Returns 0 to go back to EL0 and 1 when the
+/// program has ended: then the stub returns to `enter_user`'s caller.
+///
+/// It is not a fatal path: a user fault ends only the program, so it does
+/// not call [`fatal_enter`]. It runs only while a program runs, after the
+/// MMU is on.
 #[unsafe(no_mangle)]
 extern "C" fn el0t_64_sync_handler(regs: &mut PtRegs) -> u64 {
-    fatal_enter();
-    panic_unhandled("64-bit el0t sync", regs, read_esr())
+    let esr = read_esr();
+    match decode(esr, read_far()) {
+        Exception::Svc { .. } => el0_svc(regs),
+        Exception::DataAbort { .. } | Exception::InstrAbort { .. } => user_fault(regs, esr, SIGSEGV),
+        _ => user_fault(regs, esr, SIGILL),
+    }
+}
+
+/// A system call (`el0_svc` → `do_el0_svc`, `entry-common.c:752-761`,
+/// `syscall.c:38-55`, `:67-68`): save `x0` and the number, run the call with
+/// DAIF unmasked (`DAIF_PROCCTX`, `daifflags.h:15`), mask again, and put the
+/// result in `x0`.
+fn el0_svc(regs: &mut PtRegs) -> u64 {
+    regs.orig_x0 = regs.regs[0];
+    regs.syscallno = regs.regs[8];
+    let args = [regs.regs[0], regs.regs[1], regs.regs[2], regs.regs[3], regs.regs[4], regs.regs[5]];
+    local_daif_restore_procctx();
+    let action = crate::user::invoke_syscall(regs.syscallno, args);
+    local_daif_mask();
+    match action {
+        SyscallAction::Return(v) => {
+            regs.regs[0] = v as u64;
+            0
+        }
+        SyscallAction::Exit(code) => {
+            crate::user::end_run(UserExit::Exited(code));
+            1
+        }
+    }
+}
+
+/// A fault that kills the program (Task 11 gives each its Linux text).
+fn user_fault(regs: &PtRegs, esr: u64, signal: u8) -> u64 {
+    let fault = UserFault { signal, pc: regs.pc, lr: regs.regs[30], sp: regs.sp, esr };
+    crate::user::end_run(UserExit::Killed(fault));
+    1
+}
+
+/// Unmasks all of DAIF (`local_daif_restore(DAIF_PROCCTX)`,
+/// `daifflags.h:15`): system calls run with interrupts on, as in Linux.
+fn local_daif_restore_procctx() {
+    // SAFETY: clearing DAIF only lets exceptions in; every vector has a
+    // handler, and the stack below this frame is free for their frames. The
+    // asm is a compiler barrier (no `nomem`), as Linux's is.
+    unsafe { asm!("msr daifclr, #0xf", options(nostack, preserves_flags)) };
+}
+
+/// Masks all of DAIF (`local_daif_mask`, `daifflags.h:22-35`).
+fn local_daif_mask() {
+    // SAFETY: masking exceptions touches no memory. Like Linux's, the asm
+    // is a compiler barrier (no `nomem`), so no access moves across it.
+    unsafe { asm!("msr daifset, #0xf", options(nostack, preserves_flags)) };
 }
 
 /// An interrupt from user mode (`el0t_64_irq_handler` → `el0_interrupt`,

@@ -1,33 +1,222 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! User mode: the fixed user window that every program runs in (M3 plan,
-//! Decision 2). Linux counterpart: `start_thread`
-//! (`arch/arm64/include/asm/processor.h`) and the user-access helpers of
-//! `arch/arm64/include/asm/uaccess.h`.
+//! Decision 2), running a program there at EL0, the system-call handler
+//! slot, and reading user memory. Linux counterpart: `start_thread`
+//! (`arch/arm64/include/asm/processor.h:339-344`), `invoke_syscall`'s table
+//! (`arch/arm64/kernel/syscall.c:38-55`) and `access_ok`/`copy_from_user`
+//! (`arch/arm64/include/asm/uaccess.h`).
+//!
+//! One program runs at a time, on the one CPU, until it calls `exit` or a
+//! fault kills it; then [`run_user`] returns. M4 replaces this with tasks
+//! and per-process address spaces.
 
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use crate::sync::SpinLock;
+use crate::{arch, irq};
+use core::fmt;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::mm::addr::PhysAddr;
-use klib::mm::layout::UserWindow;
+use klib::mm::layout::{
+    LinearMap, USER_STACK_SIZE, USER_STACK_TOP, USER_TEXT_BASE, USER_TEXT_SIZE, UserWindow, user_range_ok,
+};
+use klib::uapi::errno::ENOSYS;
 
 /// No window yet. No page-aligned address equals it.
 const NONE: u64 = u64::MAX;
 
-/// The window's physical pages, written once by `paging_init` when the MMU
-/// is on. Plain loads and stores: one writer, one CPU until M7.
+/// The window's physical pages and the linear map's `PHYS_OFFSET`, written
+/// once by `paging_init` when the MMU is on. Plain loads and stores: one
+/// writer, one CPU until M7.
 static TEXT: AtomicU64 = AtomicU64::new(NONE);
 static STACK: AtomicU64 = AtomicU64::new(NONE);
+static PHYS_OFFSET: AtomicU64 = AtomicU64::new(NONE);
 
-/// Records where the user window's pages are, once they are mapped.
-pub(crate) fn set_window(w: UserWindow) {
+/// Records where the user window's pages are, once they are mapped, and
+/// the linear map through which the kernel reaches them.
+pub(crate) fn set_window(w: UserWindow, lm: &LinearMap) {
     STACK.store(w.stack.as_u64(), Relaxed);
+    PHYS_OFFSET.store(lm.phys_offset().as_u64(), Relaxed);
     TEXT.store(w.text.as_u64(), Relaxed);
 }
 
-/// The user window, if `paging_init` has mapped it.
-#[allow(dead_code)] // first read by run_user in Task 10
-pub(crate) fn window() -> Option<UserWindow> {
+/// The user window and the linear map, if `paging_init` has mapped them.
+fn window() -> Option<(UserWindow, LinearMap)> {
     let text = TEXT.load(Relaxed);
     if text == NONE {
         return None;
     }
-    Some(UserWindow { text: PhysAddr::new(text), stack: PhysAddr::new(STACK.load(Relaxed)) })
+    let w = UserWindow { text: PhysAddr::new(text), stack: PhysAddr::new(STACK.load(Relaxed)) };
+    Some((w, LinearMap::new(PhysAddr::new(PHYS_OFFSET.load(Relaxed)))))
+}
+
+/// What the system-call handler tells the EL0 path to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallAction {
+    /// Go back to the program with this value in `x0`.
+    Return(i64),
+    /// End the program with this exit code.
+    Exit(u8),
+}
+
+/// The kernel's system-call dispatcher: the number (`x8`) and the six
+/// argument registers (`x0`–`x5`).
+pub type SyscallHandler = fn(nr: u64, args: [u64; 6]) -> SyscallAction;
+
+/// The installed [`SyscallHandler`] as an address; 0 means none.
+static SYSCALL_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// Installs the system-call handler. The kernel does this once, at boot.
+///
+/// # Panics
+///
+/// On a second call: the handler is the kernel's one dispatcher.
+pub fn set_syscall_handler(h: SyscallHandler) {
+    // Plain load and store (M3 plan, Decision 8): one CPU, called at boot.
+    if SYSCALL_HANDLER.load(Relaxed) != 0 {
+        panic!("set_syscall_handler called twice");
+    }
+    SYSCALL_HANDLER.store(h as usize, Relaxed);
+}
+
+fn syscall_handler() -> Option<SyscallHandler> {
+    let addr = SYSCALL_HANDLER.load(Relaxed);
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: a nonzero value was stored only by `set_syscall_handler`, from
+    // `h as usize` of a valid `SyscallHandler`, so `addr` is that function's
+    // address. A `fn` pointer and `usize` have the same size on this target.
+    Some(unsafe { core::mem::transmute::<usize, SyscallHandler>(addr) })
+}
+
+/// Runs the installed handler for one system call (from the EL0 sync
+/// handler). `run_user` refuses to start without a handler, so there is
+/// always one; without it, the call is unknown (`sys_ni_syscall`).
+pub(crate) fn invoke_syscall(nr: u64, args: [u64; 6]) -> SyscallAction {
+    match syscall_handler() {
+        Some(h) => h(nr, args),
+        None => SyscallAction::Return(-ENOSYS),
+    }
+}
+
+/// A fault that killed a user program: the signal it gets, and the
+/// registers that Linux's report prints.
+#[derive(Debug, Clone, Copy)]
+pub struct UserFault {
+    pub signal: u8,
+    pub pc: u64,
+    /// `x30`.
+    pub lr: u64,
+    pub sp: u64,
+    pub(crate) esr: u64,
+}
+
+impl fmt::Display for UserFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ESR 0x{:016x}", self.esr)
+    }
+}
+
+/// How a user program ended.
+#[derive(Debug, Clone, Copy)]
+pub enum UserExit {
+    /// It called `exit` (or `exit_group`) with this code.
+    Exited(u8),
+    /// A fault killed it.
+    Killed(UserFault),
+}
+
+/// Why [`run_user`] could not start a program.
+#[derive(Debug)]
+pub enum UserError {
+    /// The image is larger than the window's text part.
+    TooBig { len: usize },
+    /// `paging_init` has not mapped the user window.
+    NoWindow,
+    /// [`set_syscall_handler`] has not run.
+    NoSyscallHandler,
+}
+
+/// How the running program ended, filled by the EL0 sync handler.
+static USER_EXIT: SpinLock<Option<UserExit>> = SpinLock::new(None);
+
+/// Records how the running program ended (from the EL0 sync handler, just
+/// before it ends the run). The MMU is on: a program is running.
+pub(crate) fn end_run(how: UserExit) {
+    *USER_EXIT.lock() = Some(how);
+}
+
+/// Copies the flat binary `image` to the start of the user window, clears
+/// the rest of the window, and runs it at EL0 from `USER_TEXT_BASE` with
+/// `sp = USER_STACK_TOP`, until it exits or a fault kills it.
+pub fn run_user(image: &[u8]) -> Result<UserExit, UserError> {
+    if syscall_handler().is_none() {
+        return Err(UserError::NoSyscallHandler);
+    }
+    let (w, lm) = window().ok_or(UserError::NoWindow)?;
+    if image.len() as u64 > USER_TEXT_SIZE {
+        return Err(UserError::TooBig { len: image.len() });
+    }
+    let text = lm.phys_to_virt(w.text).as_u64();
+    let stack = lm.phys_to_virt(w.stack).as_u64();
+    // SAFETY: the window's pages were reserved in the boot memblock for the
+    // window alone (`paging_init`), and the linear map covers them read-write
+    // now that the MMU is on (`window` is `Some` only then). No program is
+    // running, so nothing else uses them, and no reference to them exists.
+    let (text_pages, stack_pages) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(text as usize as *mut u8, USER_TEXT_SIZE as usize),
+            core::slice::from_raw_parts_mut(stack as usize as *mut u8, USER_STACK_SIZE as usize),
+        )
+    };
+    let (code, rest) = text_pages.split_at_mut(image.len());
+    code.copy_from_slice(image);
+    rest.fill(0);
+    stack_pages.fill(0);
+    // The new code was written as data; make instruction fetch see it.
+    arch::sync_icache(text, USER_TEXT_SIZE);
+
+    *USER_EXIT.lock() = None;
+    let flags = irq::local_irq_save();
+    arch::enter_user(USER_TEXT_BASE, USER_STACK_TOP);
+    irq::local_irq_restore(flags);
+    match USER_EXIT.lock().take() {
+        Some(how) => Ok(how),
+        None => panic!("run_user: the program ended without an exit"),
+    }
+}
+
+/// Whether user code may pass the kernel `[addr, addr + len)` (Linux
+/// `access_ok`, `uaccess.h:29-50`, checked against the window: see
+/// `klib::mm::layout::user_range_ok`).
+pub fn access_ok(addr: u64, len: u64) -> bool {
+    user_range_ok(addr, len)
+}
+
+/// A user address that [`access_ok`] refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadAddress;
+
+/// Copies `dst.len()` bytes from user address `src` into `dst` (Linux
+/// `copy_from_user`). It fails, copying nothing, unless [`access_ok`]
+/// allows the whole range. M3 knows the window's physical pages, so it reads
+/// through their linear alias and cannot fault; M4's `UserPtr` reads through
+/// the user mapping, with fault fix-ups.
+pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), BadAddress> {
+    let len = dst.len() as u64;
+    if len == 0 {
+        return Ok(());
+    }
+    if !access_ok(src, len) {
+        return Err(BadAddress);
+    }
+    let (w, lm) = window().ok_or(BadAddress)?;
+    let pa = w.phys_addr(src, len).ok_or(BadAddress)?;
+    let va = lm.phys_to_virt(pa).as_u64();
+    // SAFETY: `phys_addr` checked that `[src, src + len)` lies inside one
+    // part of the window, so `[pa, pa + len)` lies inside that part's pages,
+    // which the linear map covers (MMU on: `window` is `Some`). The program
+    // is stopped in this system call, so nothing writes the pages meanwhile,
+    // and `dst` is kernel memory, apart from them.
+    unsafe { core::ptr::copy_nonoverlapping(va as usize as *const u8, dst.as_mut_ptr(), dst.len()) };
+    Ok(())
 }

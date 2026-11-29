@@ -96,6 +96,42 @@ pub struct UserWindow {
     pub stack: PhysAddr,
 }
 
+impl UserWindow {
+    /// The physical address behind user address `addr`, if `[addr, addr +
+    /// len)` is not empty and lies wholly inside one part of the window
+    /// (the rule of [`user_range_ok`]). The kernel reads user memory
+    /// through this page's linear alias (M3's `copy_from_user`).
+    pub fn phys_addr(&self, addr: u64, len: u64) -> Option<PhysAddr> {
+        let (part, offset) = window_part(addr, len)?;
+        let base = match part {
+            WindowPart::Text => self.text,
+            WindowPart::Stack => self.stack,
+        };
+        base.checked_add(offset)
+    }
+}
+
+/// The two parts of the user window.
+enum WindowPart {
+    Text,
+    Stack,
+}
+
+/// The part of the window that holds all of `[addr, addr + len)`, and
+/// `addr`'s offset into it; `None` for an empty range, one that wraps past
+/// `u64::MAX`, or one not wholly inside one part.
+fn window_part(addr: u64, len: u64) -> Option<(WindowPart, u64)> {
+    let end = addr.checked_add(len).filter(|_| len != 0)?;
+    let inside = |base: u64, size: u64| addr >= base && end <= base + size;
+    if inside(USER_TEXT_BASE, USER_TEXT_SIZE) {
+        Some((WindowPart::Text, addr - USER_TEXT_BASE))
+    } else if inside(USER_STACK_BASE, USER_STACK_SIZE) {
+        Some((WindowPart::Stack, addr - USER_STACK_BASE))
+    } else {
+        None
+    }
+}
+
 /// Whether user code may hand the kernel `[addr, addr + len)`: an empty
 /// range always, otherwise a range wholly inside the text window or wholly
 /// inside the stack window, with no wrap past `u64::MAX`. Linux's
@@ -103,14 +139,7 @@ pub struct UserWindow {
 /// "below `TASK_SIZE`"; our kernel image is in the low half too, so we
 /// check against the window (M3 study note, design table).
 pub fn user_range_ok(addr: u64, len: u64) -> bool {
-    if len == 0 {
-        return true;
-    }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    let inside = |base: u64, size: u64| addr >= base && end <= base + size;
-    inside(USER_TEXT_BASE, USER_TEXT_SIZE) || inside(USER_STACK_BASE, USER_STACK_SIZE)
+    len == 0 || window_part(addr, len).is_some()
 }
 
 /// Which translation table a mapping goes into.
@@ -601,6 +630,18 @@ mod tests {
         assert!(user_range_ok(0x7f_fff0, 16));
         assert!(!user_range_ok(0x7f_fff0, 17));
         assert!(user_range_ok(0, 0));
+    }
+
+    #[test]
+    fn user_window_finds_the_page_behind_a_user_range() {
+        assert_eq!(USER.phys_addr(0x40_0000, 1), Some(PhysAddr::new(0x5000_0000)));
+        assert_eq!(USER.phys_addr(0x40_fff0, 16), Some(PhysAddr::new(0x5000_fff0)));
+        assert_eq!(USER.phys_addr(0x7f_c000, 0x4000), Some(PhysAddr::new(0x5001_0000)));
+        assert_eq!(USER.phys_addr(0x7f_fff8, 8), Some(PhysAddr::new(0x5001_3ff8)));
+        assert_eq!(USER.phys_addr(0x40_fff0, 17), None, "runs off the text window");
+        assert_eq!(USER.phys_addr(0x4008_0000, 16), None, "the kernel image");
+        assert_eq!(USER.phys_addr(u64::MAX - 1, 4), None, "wraps");
+        assert_eq!(USER.phys_addr(0x40_0000, 0), None, "an empty range has no page");
     }
 
     #[test]

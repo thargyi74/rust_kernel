@@ -156,7 +156,7 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     if gic.is_some() {
         irq::mark_mapped();
     }
-    user::set_window(window);
+    user::set_window(window, &lm);
 
     let va = lm.phys_to_virt(PhysAddr::new(&raw const CHECK as u64));
     // SAFETY: the MMU is on and the linear map covers all RAM, which holds
