@@ -221,4 +221,22 @@ pub const SCENARIOS: &[Scenario] = &[
         },
         timeout: Duration::from_secs(10),
     },
+    // Safe kernel code starts a second program while one runs (from the
+    // system-call handler); `run_user` must refuse it, and the boot goes on.
+    Scenario {
+        name: "nested-run",
+        features: &["test-nested-run"],
+        machine: "virt",
+        expect: Expect {
+            must_contain: &[
+                "rust_kernel: run_user inside a system call: Err(Busy)",
+                "Hello from EL0!",
+                "rust_kernel: hello[1] exited with code 0",
+                "rust_kernel: undef[3] killed by signal 4 (SIGILL)",
+                "rust_kernel: boot OK, powering off",
+            ],
+            must_not_contain: &["Kernel panic", "Internal error", "hello: FAIL"],
+        },
+        timeout: Duration::from_secs(20),
+    },
 ];

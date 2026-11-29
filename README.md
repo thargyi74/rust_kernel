@@ -41,7 +41,7 @@ git -C reference/linux checkout v7.3
 
 Build the kernel only through `cargo xtask`. The kernel embeds the user programs, and xtask passes their directory in `RUST_KERNEL_USER_DIR`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
-`cargo xtask test` boots eleven scenarios. All but `boot` and `el2` are built with the cargo feature `test-<name>`:
+`cargo xtask test` boots twelve scenarios. All but `boot` and `el2` are built with the cargo feature `test-<name>`:
 - `boot`: a normal boot, through the memory, page-allocator and heap self-tests, the interrupt self-test (SGI 15), the timer banner and the tick self-test. Then it runs three user programs at EL0: `hello` (its `write` calls, and the `-ENOSYS`, `-EFAULT` and `-EBADF` errors), `fault` (killed by SIGSEGV) and `undef` (killed by SIGILL), and the boot still ends with `boot OK`.
 - `panic`: it must print Linux's panic banner and power off.
 - `el2`: QEMU started at EL2; the kernel must refuse with a clear panic message.
@@ -53,6 +53,7 @@ Build the kernel only through `cargo xtask`. The kernel embeds the user programs
 - `oom`: a `Box` before the heap exists; Rust's out-of-memory handler must panic with `memory allocation of 8 bytes failed`.
 - `stack-overflow`: endless recursion runs into the guard page below the boot stack; Linux's overflow check must print `Insufficient stack space to handle exception!` from the overflow stack.
 - `sea`: a bus error before the MMU is on; it must die with `synchronous external abort`, as Linux's `do_sea` does.
+- `nested-run`: the system-call handler tries to start a second user program while `hello` runs; `run_user` must refuse with `Busy`, and the boot goes on.
 
 It also checks that the kernel depends on no outside crates, that `unsafe` appears in the user programs only in `user/src/sys.rs`, and it runs clippy on every kernel crate and the user crate. It disassembles the default kernel, too: no atomic read-modify-write outside an allowlist (`SpinLock`, `Arc`), and no `dc zva`, because neither is reliable with the MMU off; and both exception-return paths must mask all of DAIF first. It prints one `xtask: policy:` line for each of these rules.
 

@@ -13,7 +13,7 @@
 use crate::sync::SpinLock;
 use crate::{arch, irq};
 use core::fmt;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::mm::addr::PhysAddr;
 use klib::mm::layout::{
     LinearMap, USER_STACK_SIZE, USER_STACK_TOP, USER_TEXT_BASE, USER_TEXT_SIZE, UserWindow, user_range_ok,
@@ -158,7 +158,16 @@ pub enum UserError {
     NoWindow,
     /// [`set_syscall_handler`] has not run.
     NoSyscallHandler,
+    /// A program is already running: `run_user` was called from inside a
+    /// run (a system-call or interrupt handler). There is one kernel
+    /// context and one window, so runs go one after the other.
+    Busy,
 }
+
+/// Whether a program is running. Read and written only with interrupts
+/// masked, on the only CPU, so a plain load and store are enough (M3 plan,
+/// Decision 8).
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// How the running program ended, filled by the EL0 sync handler.
 static USER_EXIT: SpinLock<Option<UserExit>> = SpinLock::new(None);
@@ -171,7 +180,9 @@ pub(crate) fn end_run(how: UserExit) {
 
 /// Copies the flat binary `image` to the start of the user window, clears
 /// the rest of the window, and runs it at EL0 from `USER_TEXT_BASE` with
-/// `sp = USER_STACK_TOP`, until it exits or a fault kills it.
+/// `sp = USER_STACK_TOP`, until it exits or a fault kills it. Interrupts are
+/// masked in the kernel for the whole run (the program itself runs with
+/// them on). A call while a program runs is refused with `Busy`.
 pub fn run_user(image: &[u8]) -> Result<UserExit, UserError> {
     if syscall_handler().is_none() {
         return Err(UserError::NoSyscallHandler);
@@ -180,12 +191,22 @@ pub fn run_user(image: &[u8]) -> Result<UserExit, UserError> {
     if image.len() as u64 > USER_TEXT_SIZE {
         return Err(UserError::TooBig { len: image.len() });
     }
+    // With interrupts masked, no handler can start a run between the check
+    // and the store.
+    let flags = irq::local_irq_save();
+    if RUNNING.load(Relaxed) {
+        irq::local_irq_restore(flags);
+        return Err(UserError::Busy);
+    }
+    RUNNING.store(true, Relaxed);
     let text = lm.phys_to_virt(w.text).as_u64();
     let stack = lm.phys_to_virt(w.stack).as_u64();
     // SAFETY: the window's pages were reserved in the boot memblock for the
     // window alone (`paging_init`), and the linear map covers them read-write
-    // now that the MMU is on (`window` is `Some` only then). No program is
-    // running, so nothing else uses them, and no reference to them exists.
+    // now that the MMU is on (`window` is `Some` only then). `RUNNING` was
+    // false and is now ours, with interrupts masked: no program is running
+    // and none can start, so nothing else uses the pages, and no reference
+    // to them exists.
     let (text_pages, stack_pages) = unsafe {
         (
             core::slice::from_raw_parts_mut(text as usize as *mut u8, USER_TEXT_SIZE as usize),
@@ -200,10 +221,15 @@ pub fn run_user(image: &[u8]) -> Result<UserExit, UserError> {
     arch::sync_icache(text, USER_TEXT_SIZE);
 
     *USER_EXIT.lock() = None;
-    let flags = irq::local_irq_save();
-    arch::enter_user(USER_TEXT_BASE, USER_STACK_TOP);
+    // SAFETY: no other run is in progress (`RUNNING`, above), interrupts are
+    // masked until `local_irq_restore` below, and the window is mapped for
+    // EL0 (`window` is `Some`), with `USER_TEXT_BASE` and `USER_STACK_TOP`
+    // inside it and the program just copied in.
+    unsafe { arch::enter_user(USER_TEXT_BASE, USER_STACK_TOP) };
+    let how = USER_EXIT.lock().take();
+    RUNNING.store(false, Relaxed);
     irq::local_irq_restore(flags);
-    match USER_EXIT.lock().take() {
+    match how {
         Some(how) => Ok(how),
         None => panic!("run_user: the program ended without an exit"),
     }

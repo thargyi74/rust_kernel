@@ -74,9 +74,11 @@ struct CpuContext {
 #[repr(transparent)]
 struct KernelContext(UnsafeCell<CpuContext>);
 
-// SAFETY: only `__run_user` (writing) and `.Lend_user_run` (reading) touch
-// the context, both with all of DAIF masked, one after the other, on the
-// only CPU. No Rust code makes a reference into it.
+// SAFETY: only `__run_user` (writing, with IRQ and FIQ masked) and
+// `.Lend_user_run` (reading, with all of DAIF masked) touch the context, on
+// the only CPU. They run one after the other, because `enter_user` requires
+// that no other run is in progress (`run_user` checks this with its
+// `RUNNING` flag). No Rust code makes a reference into it.
 unsafe impl Sync for KernelContext {}
 
 static KERNEL_CONTEXT: KernelContext =
@@ -300,7 +302,8 @@ global_asm!(
     "ret_to_user:",
     "    kernel_exit 0",
     //
-    // `__run_user(frame)`, called with DAIF masked: save the callee-saved
+    // `__run_user(frame)`, called with IRQ and FIQ masked (`kernel_exit`
+    // masks the rest before it loads ELR and SPSR): save the callee-saved
     // registers, sp and lr in KERNEL_CONTEXT (as `cpu_switch_to` does,
     // `entry.S:817-844`), copy the first user frame (x0) onto this stack
     // and leave through `ret_to_user`. After the `eret`, SP_EL1 is the sp
@@ -404,23 +407,32 @@ pub(crate) fn install() {
 /// kills the program). Linux reaches EL0 through `start_thread` and
 /// `ret_to_user`; it has a task to come back to, and we save one context.
 ///
-/// The caller has masked interrupts, mapped the user window and set
-/// `CNTKCTL_EL1`. The thread registers are cleared first, as
-/// `tls_thread_flush` does for a new program (`process.c:253-257`, from
-/// `flush_thread`); the overflow check also uses them as scratch, only on
-/// its way to a fatal report.
-pub(crate) fn enter_user(pc: u64, sp: u64) {
+/// The thread registers are cleared first, as `tls_thread_flush` does for
+/// a new program (`process.c:253-257`, from `flush_thread`); the overflow
+/// check also uses them as scratch, only on its way to a fatal report.
+///
+/// # Safety
+///
+/// - No other run is in progress: there is one `KERNEL_CONTEXT`, and a
+///   second `__run_user` would overwrite the first one's saved context.
+/// - IRQ and FIQ are masked, and stay so until this returns.
+/// - `pc` and `sp` lie in the user window, which is mapped for EL0.
+///
+/// `time::init` should have closed the timers to EL0 (`CNTKCTL_EL1`)
+/// first; that is not a memory-safety rule, only a working tick.
+pub(crate) unsafe fn enter_user(pc: u64, sp: u64) {
     let frame = PtRegs::user(pc, sp);
     // SAFETY: TPIDR_EL0 and TPIDRRO_EL0 hold nothing the kernel needs (the
     // overflow check writes them only on its way to a fatal report).
     unsafe { asm!("msr tpidr_el0, xzr", "msr tpidrro_el0, xzr", options(nomem, nostack, preserves_flags)) };
     // SAFETY: `frame` is a complete first frame: EL0t, so the `eret` drops
     // to EL0 and cannot resume kernel code at a made-up address; `pc` and
-    // `sp` lie in the user window (the caller's choice, mapped for EL0). DAIF
-    // is masked (caller), as `__run_user` and `ret_to_user` need. The call
-    // follows the C ABI: `__run_user` saves the callee-saved registers, sp
-    // and lr, and `.Lend_user_run` restores them before returning here, so
-    // the call clobbers only caller-saved registers. The user program
+    // `sp` lie in the user window (caller). IRQ and FIQ are masked (caller),
+    // so nothing runs between saving the context and the `eret`, and no
+    // other run is in progress (caller), so `KERNEL_CONTEXT` is ours. The
+    // call follows the C ABI: `__run_user` saves the callee-saved registers,
+    // sp and lr, and `.Lend_user_run` restores them before returning here,
+    // so the call clobbers only caller-saved registers. The user program
     // cannot reach this stack: EL0 exceptions build their frames below the
     // saved sp, and the user mappings hold no kernel memory.
     unsafe { __run_user(&frame) };

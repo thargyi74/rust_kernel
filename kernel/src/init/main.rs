@@ -95,7 +95,10 @@ pub fn start_kernel(info: BootInfo) -> ! {
 
     // The user programs, one after the other. Linux runs `/sbin/init`
     // from `kernel_init`. A fault kills only its program.
+    #[cfg(not(feature = "test-nested-run"))]
     set_syscall_handler(invoke_syscall);
+    #[cfg(feature = "test-nested-run")]
+    set_syscall_handler(nested_run_syscall);
     let [hello, fault, undef] = PROGRAMS;
     run_init_process(hello.0, hello.1, 1);
     let n = foundation::irq::irqs_from_user();
@@ -136,6 +139,21 @@ fn run_init_process(name: &str, image: &[u8], pid: u32) {
         }
         Err(e) => panic!("run_init_process {}: {:?}", name, e),
     }
+}
+
+/// The system-call handler of the `nested-run` scenario: on the first call,
+/// it tries to start a second program while the first one runs, which
+/// `run_user` must refuse; then it handles the call as usual.
+#[cfg(feature = "test-nested-run")]
+fn nested_run_syscall(nr: u64, args: [u64; 6]) -> foundation::user::SyscallAction {
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static TRIED: AtomicBool = AtomicBool::new(false);
+    if !TRIED.load(Relaxed) {
+        TRIED.store(true, Relaxed);
+        let nested = run_user(PROGRAMS[0].1).map(|_| ());
+        pr_info!("rust_kernel: run_user inside a system call: {:?}", nested);
+    }
+    invoke_syscall(nr, args)
 }
 
 /// Zeroing .bss or growing the stack would corrupt a device tree that lies
