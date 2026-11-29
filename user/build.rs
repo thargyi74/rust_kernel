@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Passes the user linker script to the linker for bare-metal builds, as
-//! `vmlinux/build.rs` does for the kernel.
+//! `vmlinux/build.rs` does for the kernel. Linux counterpart: none; nolibc
+//! programs are linked with the toolchain's default script.
 
 use std::env;
 use std::path::PathBuf;

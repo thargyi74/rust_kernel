@@ -305,7 +305,7 @@ rust_kernel: boot OK, powering off
 - The `Memory:` line now says `216K kernel code, 84K rwdata, 48K rodata, 3144K reserved`. The user window added 88 KiB to "reserved", not 80 KiB: its 80 KiB plus two new level-3 page tables.
 - The whole default boot takes about 0.7 s in QEMU.
 
-**How it was built.** Three parts, eleven tasks, and a fresh Opus review at the end of each part. Each review found one Important issue, and each was fixed with a test that failed first:
+**How it was built.** Three parts, eleven tasks, and a fresh Opus review at the end of each part. Each part ended with one Important fix, made with a test that failed first. In Parts 2 and 3 the reviewer graded the issue Important. In Part 1 the reviewer found no Critical or Important issue, and the executor raised one of its Minors to Important:
 - Part 1: a kernel bus error printed "Unable to handle kernel paging request". It now dies with its own name, as Linux's `do_sea` does (new scenario `sea`).
 - Part 2: `kernel_exit` trusted every handler to keep DAIF masked. It now masks all of DAIF first, as Linux's `local_daif_mask` does, and `cargo xtask test` checks the first instruction of `ret_to_kernel` and `ret_to_user`.
 - Part 3: safe kernel code could call `run_user` while a program was running, from a system-call or interrupt handler. That overwrote the saved kernel context, and the kernel died (QEMU showed a PC alignment fault at EL1). `run_user` now refuses with `UserError::Busy` (new scenario `nested-run`).
