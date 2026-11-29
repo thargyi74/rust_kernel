@@ -11,7 +11,7 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 - **M0** (toolchain, workspace, test harness): done.
 - **M1** (ARM64 boot to the serial console): done.
 - **M2** (memory): done. See [`docs/superpowers/plans/2026-11-25-m2-memory.md`](docs/superpowers/plans/2026-11-25-m2-memory.md) and [`docs/study/02-memory.md`](docs/study/02-memory.md).
-- **M3** (exceptions, interrupts, timer, first system calls): built. Kernel faults get Linux's reports; a GICv2 and the virtual timer give a 250 Hz tick; three Rust programs run at EL0, call `write` and `exit` by Linux's numbers, and a user fault kills only its program. See [`docs/superpowers/plans/2026-11-27-m3-exceptions.md`](docs/superpowers/plans/2026-11-27-m3-exceptions.md) and [`docs/study/03-exceptions.md`](docs/study/03-exceptions.md).
+- **M3** (exceptions, interrupts, timer, first system calls): done. Kernel faults get Linux's reports; a GICv2 and the virtual timer give a 250 Hz tick; three Rust programs run at EL0, call `write` and `exit` by Linux's numbers, and a user fault kills only its program. See [`docs/superpowers/plans/2026-11-27-m3-exceptions.md`](docs/superpowers/plans/2026-11-27-m3-exceptions.md) and [`docs/study/03-exceptions.md`](docs/study/03-exceptions.md).
 
 ## Prerequisites (macOS, Apple Silicon)
 

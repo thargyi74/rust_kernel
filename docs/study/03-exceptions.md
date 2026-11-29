@@ -268,3 +268,98 @@ The user answered on 2026-11-27: option A for all five questions.
 - Add a guard page below the 64 KiB boot stack.
 - Fix the `entry.S:514-529` citation in `vectors.rs` when that file is replaced.
 - The Redox note's question 2 (checking registers across preemption) is for M4, not M3.
+
+## What really happened (M3 built 2026-11-28 to 2026-11-29)
+
+**The real boot log** (QEMU 11.1.3 `virt`, `cortex-a72`, 512 MiB), from the interrupt self-test on:
+
+```
+rust_kernel: irq self-test OK (SGI 15)
+arch_timer: cp15 timer running at 62.50MHz (virt).
+rust_kernel: tick self-test OK (HZ=250, 25 jiffies in 100 ms)
+Hello from EL0!
+rust_kernel: unknown system call 18446744073709551615
+hello: unknown system call gives -ENOSYS
+hello: write from a kernel address gives -EFAULT
+hello: write to fd 3 gives -EBADF
+rust_kernel: hello[1] exited with code 0
+rust_kernel: timer interrupts taken from EL0: 85
+fault: reading kernel memory at 0x40080000
+fault[2]: unhandled exception: DABT (lower EL), ESR 0x000000009200000f, level 3 permission fault
+pc : 000000000040018c
+lr : 0000000000400188
+sp : 00000000007fffb0
+rust_kernel: fault[2] killed by signal 11 (SIGSEGV)
+undef: running an undefined instruction
+undef[3]: unhandled exception: undefined instruction
+pc : 000000000040000c
+lr : 000000000040011c
+sp : 00000000007fffe0
+rust_kernel: undef[3] killed by signal 4 (SIGILL)
+rust_kernel: boot OK, powering off
+```
+
+- `CNTFRQ_EL0` is 62.5 MHz, QEMU's value. The tick self-test takes 100–101 ms for 25 jiffies.
+- `hello` spins with `SPIN = 5_000_000`, the plan's value. It was enough: 85–90 timer interrupts arrive from EL0 in each run.
+- The user binaries (debug build) are small: `hello.bin` 1908 bytes, `fault.bin` 1222 bytes, `undef.bin` 324 bytes. Each has only `.text` and `.rodata`; `.data` is empty, as the linker script demands.
+- The `Memory:` line now says `216K kernel code, 84K rwdata, 48K rodata, 3144K reserved`. The user window added 88 KiB to "reserved", not 80 KiB: its 80 KiB plus two new level-3 page tables.
+- The whole default boot takes about 0.7 s in QEMU.
+
+**How it was built.** Three parts, eleven tasks, and a fresh Opus review at the end of each part. Each review found one Important issue, and each was fixed with a test that failed first:
+- Part 1: a kernel bus error printed "Unable to handle kernel paging request". It now dies with its own name, as Linux's `do_sea` does (new scenario `sea`).
+- Part 2: `kernel_exit` trusted every handler to keep DAIF masked. It now masks all of DAIF first, as Linux's `local_daif_mask` does, and `cargo xtask test` checks the first instruction of `ret_to_kernel` and `ret_to_user`.
+- Part 3: safe kernel code could call `run_user` while a program was running, from a system-call or interrupt handler. That overwrote the saved kernel context, and the kernel died (QEMU showed a PC alignment fault at EL1). `run_user` now refuses with `UserError::Busy` (new scenario `nested-run`).
+
+**Changes made while building** (the full list is in the plan's ledger, `.superpowers/sdd/2026-11-27-m3-exceptions/progress.md`, which git ignores):
+- **Fatal paths.** `fatal_enter()` runs once, at the top of each fatal handler, not inside `die`. The interrupt handlers and the EL0 sync handler do not call it: they are not fatal, and with it the second interrupt or system call would power off.
+- **The overflow stack** is defined in `entry.rs`'s `global_asm!`, in `.bss`. There is no "already on the overflow stack" check: re-entry resets `sp`, and `FATAL` powers off.
+- **The GIC has four states:** unknown, probed, mapped, up. `paging_init` marks it mapped, and `init` refuses an unmapped GIC. So the MMIO SAFETY comments are true.
+- **The panic handler masks interrupts first,** as `vpanic` does, because interrupts stay on after `time_init`.
+- **`CNTKCTL_EL1`** is set in `foundation::time::init`, as Linux's `arch_counter_set_user_access` sets it: EL0 may read the virtual counter, nothing else.
+- **EL0 cannot reach the image, the DTB, the GIC or the UART.** A host test checks that every kernel descriptor has `PTE_USER` clear and UXN set.
+- **The saved kernel context** (`KERNEL_CONTEXT`) is a Rust static in an `UnsafeCell`; a plain static would sit in `.rodata`. `enter_user` is an `unsafe fn` whose rules are: no other run in progress, IRQ and FIQ masked, `pc` and `sp` in the window.
+- **System calls run with all of DAIF unmasked** (`DAIF_PROCCTX`), as in Linux. This replaces the Part 1 rule "SError stays masked" for system calls.
+- **`copy_from_user`** finds the page behind a user address with `UserWindow::phys_addr` (in `klib`, host-tested) and reads its linear alias.
+- **User faults.** BRK, alignment faults and `SYS64` from EL0 get SIGILL and "Bad EL0 synchronous exception", as the plan says. Linux gives SIGTRAP or SIGBUS for some of them.
+- **The user crate** keeps its own system-call numbers, as nolibc does, so it has no dependencies.
+- **`cargo xtask test` now boots twelve scenarios** (the plan counted ten, before `sea` and `nested-run`).
+
+**Checked only on QEMU** (limits on real hardware):
+- **Cache maintenance for user code** (`sync_icache`: `dc cvau` per line, then `ic iallu`). QEMU models no caches, so only reading the code checks it. With more than one CPU, `ic ialluis` is needed.
+- **The timer frequency** is QEMU's 62.5 MHz. Rates below 1 MHz are not warned about.
+- **`CNTKCTL_EL1`:** QEMU's reset value already closes the timers, so no scenario can see our write.
+- **Other EL0 controls come from reset:** `SCTLR_EL1` (UMA, UCI, UCT, DZE, nTWI, E0E), `PMUSERENR_EL0`, `AMUSERENR_EL0` and `MDSCR_EL1.TDCC`. Linux's `__cpu_setup` sets them (`arch/arm64/mm/proc.S:495-498`) and writes all of `SCTLR_EL1`.
+- **The GIC init is cut down:** `GICC_APRn` is not cleared, and the bypass bits are not kept. A warm hand-off from firmware that used the GIC could leave stale state.
+
+**Before later milestones:**
+- **Decide again before M4** (the plan's list):
+  - per-task kernel stacks and an IRQ stack; the overflow check moves to them;
+  - `UserPtr` with fault fix-ups, which replaces the window check;
+  - an ELF loader and per-process address spaces, which replace the fixed window and the flat binaries;
+  - DBM or dirty tracking for user pages;
+  - moving the kernel image into the high half;
+  - the Redox note's question 2 (a register check across preemption).
+- **M4 must also:**
+  - remap the GIC. Its "mapped" state relies on the boot low table staying in `TTBR0`;
+  - preempt user code: an endless loop at EL0 hangs the boot today.
+- **M7 (SMP):**
+  - make `KERNEL_CONTEXT`, `USER_EXIT`, `RUNNING`, the overflow stack and `FATAL` per CPU, and turn one-writer loads and stores into real atomics where needed;
+  - target SPIs with the CPU mask, and add the barrier after the IAR read for IPIs.
+
+**Small issues the reviews found and we did not fix (minors):**
+- Part 1:
+  - The `stack-overflow` scenario could also pin `ESR: 0x0000000096`, `-- DABT (current EL)` and `Overflow stack: [0x`.
+  - The spinlock doc should say that `lock_irqsave` guards must be dropped in reverse order. Linux has the same rule.
+- Part 2:
+  - An enabled IRQ with no handler livelocks: we print and EOI, and the level line asserts again. Linux's `handle_percpu_devid_irq` disables it first (`kernel/irq/chip.c:927-943`).
+  - `dt_hwirq`'s doc credits the PPI < 16 bound to Linux; Linux has no such bound (`irq-gic.c:1100-1102`).
+  - The 8 KiB GICC minimum is stricter than Linux. A device tree with a 4 KiB GICC boots on Linux but panics here.
+  - `nr_irqs` cites `irq-gic.c:1205-1207`; it should be `:1204-1207`.
+  - The SAFETY comment on `write_cntv_ctl` should say that the write touches no memory, not that the handler is installed first.
+  - `advance()` has no tests for `period == 0` or the saturating case near `u64::MAX`.
+- Part 3:
+  - The system-call number is decoded as `u64`. Linux truncates `x8` to `int scno` (`syscall.c:62`, `:140`). So `x8 = 0x1_0000_0040` is `write` in Linux and `-ENOSYS` here.
+  - No runtime test writes more than 256 bytes (the chunk loop's second round) or writes from the stack part of the window.
+  - Citations: `klib/src/syscall.rs` cites `kernel/exit.c:1136` for `exit_group` (it is `:1138`); `traps.c:252-254` should be `:251-255`.
+  - In `entry.rs`, `syscallno` no longer needs `#[allow(dead_code)]`, and `orig_x0`'s comment ("first read in Part 3") is wrong: it is written but never read.
+  - `policy::unsafe_outside` treats `//` inside a string literal as a comment, so a line like `"//"; unsafe { … }` gets past it. Only deliberate evasion does this.
