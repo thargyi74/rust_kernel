@@ -77,6 +77,42 @@ pub struct ImageLayout {
     pub stack: PhysRange,
 }
 
+/// The user window (M3 plan, Decision 2): one fixed place in the low half
+/// where every user program runs, one after the other, until M4 gives each
+/// process its own address space. 64 KiB of code at `USER_TEXT_BASE`
+/// (user read-execute) and 16 KiB of stack ending at `USER_STACK_TOP`
+/// (user read-write).
+pub const USER_TEXT_BASE: u64 = 0x40_0000;
+pub const USER_TEXT_SIZE: u64 = 0x1_0000;
+pub const USER_STACK_TOP: u64 = 0x80_0000;
+pub const USER_STACK_SIZE: u64 = 0x4000;
+const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_SIZE;
+
+/// The physical pages behind the user window: `USER_TEXT_SIZE` bytes at
+/// `text` and `USER_STACK_SIZE` bytes at `stack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserWindow {
+    pub text: PhysAddr,
+    pub stack: PhysAddr,
+}
+
+/// Whether user code may hand the kernel `[addr, addr + len)`: an empty
+/// range always, otherwise a range wholly inside the text window or wholly
+/// inside the stack window, with no wrap past `u64::MAX`. Linux's
+/// `access_ok` (`arch/arm64/include/asm/uaccess.h:29-50`) only checks
+/// "below `TASK_SIZE`"; our kernel image is in the low half too, so we
+/// check against the window (M3 study note, design table).
+pub fn user_range_ok(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let inside = |base: u64, size: u64| addr >= base && end <= base + size;
+    inside(USER_TEXT_BASE, USER_TEXT_SIZE) || inside(USER_STACK_BASE, USER_STACK_SIZE)
+}
+
 /// Which translation table a mapping goes into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Root {
@@ -92,7 +128,9 @@ pub enum Root {
 ///   `stack` read-write, the DTB read-only and each device (the console
 ///   UART, the GIC) read-write Device, in the order given, the DTB and the
 ///   devices rounded out to whole pages. The gap between `data` and
-///   `stack` stays unmapped: it is the stack's guard page;
+///   `stack` stays unmapped: it is the stack's guard page. Last come the
+///   user window's text (user read-execute) and stack (user read-write),
+///   at their fixed addresses, backed by `user`'s pages;
 /// - `High`, linear: every RAM range read-write, rounded in to whole pages,
 ///   except the alias of `text` + `rodata`, which is read-only.
 ///
@@ -102,12 +140,16 @@ pub enum Root {
 /// - the DTB and every device share no page with the image, no device
 ///   shares one with the DTB or with another device, and no device is in
 ///   RAM, which Linux's `ioremap` also refuses (`Overlap`);
-/// - all RAM fits in the linear map (`OutOfRange`).
+/// - all RAM fits in the linear map (`OutOfRange`);
+/// - the user window's pages are page-aligned (`Misaligned`), each part
+///   lies inside one RAM range (`UserOutsideRam`), and neither part of the
+///   window overlaps an identity-mapped range (`UserWindowClash`).
 pub fn boot_mappings(
     image: &ImageLayout,
     dtb: PhysRange,
     devices: &[PhysRange],
     ram: &[PhysRange],
+    user: &UserWindow,
     lm: &LinearMap,
     mut emit: impl FnMut(Root, Mapping) -> Result<(), MapError>,
 ) -> Result<(), MapError> {
@@ -136,6 +178,33 @@ pub fn boot_mappings(
         }
     }
 
+    let user_parts = [
+        (USER_TEXT_BASE, user.text, USER_TEXT_SIZE, Access::UserReadExecute),
+        (USER_STACK_BASE, user.stack, USER_STACK_SIZE, Access::UserReadWrite),
+    ];
+    for (va, pa, size, _) in user_parts {
+        if !pa.is_aligned(PAGE_SIZE) {
+            return Err(MapError::Misaligned);
+        }
+        let pages = PhysRange::new(pa, size).ok_or(MapError::UserOutsideRam)?;
+        if !ram.iter().any(|r| r.contains(&pages)) {
+            return Err(MapError::UserOutsideRam);
+        }
+        // The window's virtual range, as if it were physical, against every
+        // identity-mapped range (va == pa there).
+        let window = PhysRange::new(PhysAddr::new(va), size).ok_or(MapError::OutOfRange)?;
+        let clear_of = |other: PhysRange| match window.overlaps(&other) {
+            true => Err(MapError::UserWindowClash { va: window.start().max(other.start()).as_u64() }),
+            false => Ok(()),
+        };
+        for other in parts.iter().chain([&dtb]) {
+            clear_of(*other)?;
+        }
+        for dev in devices {
+            clear_of(round_out(*dev)?)?;
+        }
+    }
+
     let normal = |access| Attrs { access, mem: MemType::Normal };
     let low = [
         (image.text, normal(Access::ReadExecute)),
@@ -153,6 +222,10 @@ pub fn boot_mappings(
         }
         let va = VirtAddr::new(range.start().as_u64()).ok_or(MapError::OutOfRange)?;
         emit(Root::Low, Mapping { va, pa: range.start(), size: range.size(), attrs })?;
+    }
+    for (va, pa, size, access) in user_parts {
+        let va = VirtAddr::new(va).ok_or(MapError::OutOfRange)?;
+        emit(Root::Low, Mapping { va, pa, size, attrs: normal(access) })?;
     }
 
     let ro = hull(image.text, image.rodata);
@@ -230,15 +303,28 @@ mod tests {
     const GICC: (u64, u64) = (0x0801_0000, 0x0802_0000);
     const RAM: (u64, u64) = (0x4000_0000, 0x6000_0000);
 
+    /// The user window's pages, inside `RAM`.
+    const USER: UserWindow = UserWindow { text: PhysAddr::new(0x5000_0000), stack: PhysAddr::new(0x5001_0000) };
+
     fn collect(
         image: &ImageLayout,
         dtb: PhysRange,
         devices: &[PhysRange],
         ram: &[PhysRange],
     ) -> Result<Vec<(Root, Mapping)>, MapError> {
+        collect_user(image, dtb, devices, ram, &USER)
+    }
+
+    fn collect_user(
+        image: &ImageLayout,
+        dtb: PhysRange,
+        devices: &[PhysRange],
+        ram: &[PhysRange],
+        user: &UserWindow,
+    ) -> Result<Vec<(Root, Mapping)>, MapError> {
         let lm = LinearMap::new(ram[0].start());
         let mut out = Vec::new();
-        boot_mappings(image, dtb, devices, ram, &lm, |root, m| {
+        boot_mappings(image, dtb, devices, ram, user, &lm, |root, m| {
             out.push((root, m));
             Ok(())
         })?;
@@ -255,6 +341,10 @@ mod tests {
 
     fn ident(start: u64, end: u64, a: Attrs) -> Mapping {
         Mapping { va: VirtAddr::new(start).unwrap(), pa: PhysAddr::new(start), size: end - start, attrs: a }
+    }
+
+    fn user_map(va: u64, pa: u64, size: u64, access: Access) -> Mapping {
+        Mapping { va: VirtAddr::new(va).unwrap(), pa: PhysAddr::new(pa), size, attrs: attrs(access, MemType::Normal) }
     }
 
     #[test]
@@ -310,6 +400,8 @@ mod tests {
                 ident(0x400c_0000, 0x400d_0000, normal(Access::ReadWrite)),
                 ident(DTB.0, DTB.1, normal(Access::ReadOnly)),
                 ident(UART.0, UART.1, attrs(Access::ReadWrite, MemType::Device)),
+                user_map(USER_TEXT_BASE, 0x5000_0000, 0x1_0000, Access::UserReadExecute),
+                user_map(0x7f_c000, 0x5001_0000, 0x4000, Access::UserReadWrite),
             ]
         );
 
@@ -349,7 +441,7 @@ mod tests {
         let (low, high) = (t.alloc_table().unwrap(), t.alloc_table().unwrap());
         let lm = LinearMap::new(PhysAddr::new(RAM.0));
         let ram = [r(RAM.0, RAM.1)];
-        boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &ram, &lm, |root, m| {
+        boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &ram, &USER, &lm, |root, m| {
             map(&mut t, if root == Root::Low { low } else { high }, &m)
         })
         .unwrap();
@@ -363,6 +455,13 @@ mod tests {
         assert_eq!(at(low, 0x0900_0000), Some(0x0900_0000));
         assert_eq!(at(high, 0xffff_0000_0008_0000), Some(0x4008_0000));
         assert_eq!(at(high, 0xffff_0000_1fff_fff8), Some(0x5fff_fff8));
+        assert_eq!(at(low, 0x40_0000), Some(0x5000_0000), "user text");
+        assert_eq!(at(low, 0x40_fff8), Some(0x5000_fff8));
+        assert_eq!(at(low, 0x41_0000), None, "past the user text");
+        assert_eq!(at(low, 0x7f_bff8), None, "below the user stack");
+        assert_eq!(at(low, 0x7f_c000), Some(0x5001_0000), "user stack");
+        assert_eq!(at(low, 0x7f_fff8), Some(0x5001_3ff8));
+        assert_eq!(at(low, 0x80_0000), None, "past the user stack");
     }
 
     #[test]
@@ -469,7 +568,7 @@ mod tests {
         );
         let lm = LinearMap::new(PhysAddr::new(RAM.0));
         let below = [r(0x3000_0000, 0x3000_1000), r(RAM.0, RAM.1)];
-        let res = boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &below, &lm, |_, _| Ok(()));
+        let res = boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &below, &USER, &lm, |_, _| Ok(()));
         assert_eq!(res, Err(MapError::OutOfRange));
     }
 
@@ -485,9 +584,84 @@ mod tests {
     #[test]
     fn emit_errors_are_passed_back() {
         let lm = LinearMap::new(PhysAddr::new(RAM.0));
-        let res = boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)], &lm, |_, _| {
+        let res = boot_mappings(&qemu_image(), r(DTB.0, DTB.1), &[r(UART.0, UART.1)], &[r(RAM.0, RAM.1)], &USER, &lm, |_, _| {
             Err(MapError::OutOfTables)
         });
         assert_eq!(res, Err(MapError::OutOfTables));
+    }
+
+    #[test]
+    fn user_range_ok_cases() {
+        assert!(user_range_ok(0x40_0000, 0x10));
+        assert!(user_range_ok(0x40_0000, 0x1_0000));
+        assert!(!user_range_ok(0x40_ffff, 2)); // runs off the text window
+        assert!(!user_range_ok(0x4008_0000, 16)); // the kernel image
+        assert!(!user_range_ok(u64::MAX - 1, 4)); // wraps
+        assert!(!user_range_ok(0x40_0000, u64::MAX));
+        assert!(user_range_ok(0x7f_fff0, 16));
+        assert!(!user_range_ok(0x7f_fff0, 17));
+        assert!(user_range_ok(0, 0));
+    }
+
+    #[test]
+    fn user_range_ok_needs_one_window() {
+        // Between the windows, and a range that spans both, are both refused.
+        assert!(!user_range_ok(0x41_0000, 1));
+        assert!(!user_range_ok(0x7f_bfff, 2)); // starts just below the stack
+        assert!(!user_range_ok(0x40_0000, 0x40_0000));
+    }
+
+    #[test]
+    fn boot_mappings_map_the_user_window() {
+        let all = qemu().unwrap();
+        let low: Vec<Mapping> = all.iter().filter(|(root, _)| *root == Root::Low).map(|x| x.1).collect();
+        assert_eq!(
+            low[low.len() - 2..],
+            [
+                user_map(0x40_0000, 0x5000_0000, USER_TEXT_SIZE, Access::UserReadExecute),
+                user_map(USER_STACK_TOP - USER_STACK_SIZE, 0x5001_0000, USER_STACK_SIZE, Access::UserReadWrite),
+            ]
+        );
+        assert!(all.iter().all(|(root, m)| *root == Root::Low
+            || !matches!(m.attrs.access, Access::UserReadExecute | Access::UserReadWrite)));
+    }
+
+    #[test]
+    fn user_window_clashing_with_a_device_is_rejected() {
+        let ram = [r(RAM.0, RAM.1)];
+        let devices = [r(UART.0, UART.1), r(0x40_0000, 0x40_1000)];
+        assert_eq!(
+            collect(&qemu_image(), r(DTB.0, DTB.1), &devices, &ram),
+            Err(MapError::UserWindowClash { va: 0x40_0000 })
+        );
+        let devices = [r(UART.0, UART.1), r(0x7f_f000, 0x80_1000)];
+        assert_eq!(
+            collect(&qemu_image(), r(DTB.0, DTB.1), &devices, &ram),
+            Err(MapError::UserWindowClash { va: 0x7f_f000 })
+        );
+        // A DTB outside RAM, over the user stack.
+        assert_eq!(
+            collect(&qemu_image(), r(0x7f_0000, 0x80_0000), &[r(UART.0, UART.1)], &ram),
+            Err(MapError::UserWindowClash { va: 0x7f_c000 })
+        );
+    }
+
+    #[test]
+    fn user_pages_outside_ram_are_rejected() {
+        let (dtb, uart, ram) = (r(DTB.0, DTB.1), [r(UART.0, UART.1)], [r(RAM.0, RAM.1)]);
+        let text_out = UserWindow { text: PhysAddr::new(0x6000_0000), ..USER };
+        assert_eq!(collect_user(&qemu_image(), dtb, &uart, &ram, &text_out), Err(MapError::UserOutsideRam));
+        // The stack's last page passes the end of RAM.
+        let stack_across = UserWindow { stack: PhysAddr::new(0x5fff_e000), ..USER };
+        assert_eq!(collect_user(&qemu_image(), dtb, &uart, &ram, &stack_across), Err(MapError::UserOutsideRam));
+    }
+
+    #[test]
+    fn misaligned_user_pages_are_rejected() {
+        let (dtb, uart, ram) = (r(DTB.0, DTB.1), [r(UART.0, UART.1)], [r(RAM.0, RAM.1)]);
+        let text = UserWindow { text: PhysAddr::new(0x5000_0800), ..USER };
+        assert_eq!(collect_user(&qemu_image(), dtb, &uart, &ram, &text), Err(MapError::Misaligned));
+        let stack = UserWindow { stack: PhysAddr::new(0x5001_0010), ..USER };
+        assert_eq!(collect_user(&qemu_image(), dtb, &uart, &ram, &stack), Err(MapError::Misaligned));
     }
 }

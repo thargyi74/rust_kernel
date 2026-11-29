@@ -56,6 +56,8 @@ const PTE_TYPE_MASK: u64 = 0b11;
 /// A table entry (levels 0-2) and a page entry (level 3) look the same.
 const PTE_TYPE_TABLE_OR_PAGE: u64 = 0b11;
 const PMD_TYPE_SECT: u64 = 0b01;
+/// AP[1]: EL0 may use the page (`pgtable-hwdef.h:167`).
+const PTE_USER: u64 = 1 << 6;
 const PTE_RDONLY: u64 = 1 << 7;
 const PTE_SHARED: u64 = 3 << 8;
 const PTE_AF: u64 = 1 << 10;
@@ -87,10 +89,17 @@ const PAGE_LEVEL: u8 = 3;
 const BLOCK_SIZE: u64 = 1 << level_shift(BLOCK_LEVEL);
 
 /// A level-2 block (2 MiB) or level-3 page descriptor for `pa`, built from
-/// `PROT_NORMAL`/`PROT_DEVICE_nGnRE` (`pgtable-prot.h:38-50`): AF, inner
-/// shareable, UXN always, PXN unless `ReadExecute`, RDONLY unless
-/// `ReadWrite`. No nG and no software bits. Any other level is
-/// `Misaligned`, since we place no block of that size.
+/// `PROT_NORMAL`/`PROT_DEVICE_nGnRE` (`pgtable-prot.h:38-50`): AF and inner
+/// shareable always.
+/// - Kernel mappings: UXN always, PXN unless `ReadExecute`, RDONLY unless
+///   `ReadWrite`, no nG and no software bits.
+/// - User mappings (`pgtable-prot.h:61-64`): `PTE_USER`, nG and PXN always.
+///   `UserReadExecute` adds RDONLY and leaves UXN clear; `UserReadWrite`
+///   adds UXN and leaves RDONLY clear. Linux's `PAGE_SHARED` sets RDONLY too
+///   and clears it on the first write (DBM or a software fault); we have
+///   neither, so we start writable (M3 plan, Decision 9).
+///
+/// Any other level is `Misaligned`, since we place no block of that size.
 pub fn leaf_descriptor(pa: PhysAddr, attrs: Attrs, level: u8) -> Result<u64, MapError> {
     let (size, kind) = match level {
         BLOCK_LEVEL => (BLOCK_SIZE, PMD_TYPE_SECT),
@@ -99,6 +108,9 @@ pub fn leaf_descriptor(pa: PhysAddr, attrs: Attrs, level: u8) -> Result<u64, Map
     };
     if attrs.mem == MemType::Device && attrs.access == Access::ReadExecute {
         return Err(MapError::ExecutableDevice);
+    }
+    if attrs.mem == MemType::Device && attrs.access.is_user() {
+        return Err(MapError::UserDevice);
     }
     if !pa.is_aligned(size) {
         return Err(MapError::Misaligned);
@@ -111,11 +123,13 @@ pub fn leaf_descriptor(pa: PhysAddr, attrs: Attrs, level: u8) -> Result<u64, Map
         MemType::Device => pte_attrindx(MT_DEVICE_NGNRE),
     };
     let access = match attrs.access {
-        Access::ReadWrite => PTE_PXN,
-        Access::ReadOnly => PTE_PXN | PTE_RDONLY,
-        Access::ReadExecute => PTE_RDONLY,
+        Access::ReadWrite => PTE_UXN | PTE_PXN,
+        Access::ReadOnly => PTE_UXN | PTE_PXN | PTE_RDONLY,
+        Access::ReadExecute => PTE_UXN | PTE_RDONLY,
+        Access::UserReadExecute => PTE_USER | PTE_NG | PTE_PXN | PTE_RDONLY,
+        Access::UserReadWrite => PTE_USER | PTE_NG | PTE_PXN | PTE_UXN,
     };
-    Ok(pa.as_u64() | kind | attrindx | PTE_SHARED | PTE_AF | PTE_UXN | access)
+    Ok(pa.as_u64() | kind | attrindx | PTE_SHARED | PTE_AF | access)
 }
 
 /// A table descriptor pointing at the next-level table at `next`.
@@ -366,6 +380,38 @@ mod tests {
             Ok(0x0060_0000_0900_0713)
         );
         assert_eq!(leaf_descriptor(PhysAddr::new(0x4000_0000), RW, 2), Ok(0x0060_0000_4000_0701));
+    }
+
+    #[test]
+    fn user_page_descriptors() {
+        let pa = PhysAddr::new(0x4100_0000);
+        let user = |access| Attrs { access, mem: MemType::Normal };
+        assert_eq!(leaf_descriptor(pa, user(Access::UserReadExecute), 3), Ok(0x0020_0000_4100_0fc3));
+        assert_eq!(leaf_descriptor(pa, user(Access::UserReadWrite), 3), Ok(0x0060_0000_4100_0f43));
+        assert_eq!(
+            leaf_descriptor(pa, Attrs { access: Access::UserReadWrite, mem: MemType::Device }, 3),
+            Err(MapError::UserDevice)
+        );
+        assert_eq!(
+            leaf_descriptor(pa, Attrs { access: Access::UserReadExecute, mem: MemType::Device }, 3),
+            Err(MapError::UserDevice)
+        );
+    }
+
+    #[test]
+    fn kernel_descriptors_are_closed_to_el0() {
+        // EL0 must not reach the image, the DTB or the devices (the GIC, the
+        // UART): every kernel descriptor has AP[1] (PTE_USER) clear and UXN set.
+        for access in [Access::ReadOnly, Access::ReadWrite, Access::ReadExecute] {
+            for mem in [MemType::Normal, MemType::Device] {
+                for (pa, level) in [(0x4000_0000, 2), (0x0900_0000, 3)] {
+                    if let Ok(d) = leaf_descriptor(PhysAddr::new(pa), Attrs { access, mem }, level) {
+                        assert_eq!(d & PTE_USER, 0, "{access:?} {mem:?}");
+                        assert_ne!(d & PTE_UXN, 0, "{access:?} {mem:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -9,5 +9,6 @@ pub mod drivers;
 pub mod fdt;
 pub mod mm;
 pub mod prandom;
+pub mod syscall;
 pub mod time;
 pub mod uapi;
