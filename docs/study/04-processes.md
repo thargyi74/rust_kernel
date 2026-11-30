@@ -212,38 +212,49 @@ Five flows, in the order they first run during a boot.
 
 ## Open questions (decisions for the M4 plan)
 
+The user answered on 2026-11-30: option A for all nine questions.
+
 M4 is the largest milestone so far. With the recommended answers, it is probably 5 parts. The answers that would make it bigger are Q1 B and Q3 B. Both can come later as their own steps.
 
 1. **Where is the kernel image, now that every process has its own `TTBR0` table?** The CPU runs kernel code through `TTBR0` today. If we switch `TTBR0` to a process table that does not map the kernel at the same address, the code disappears under the CPU.
    - **A (recommended).** Keep the image low. Every process table shares the kernel's low entries as global entries: the image and the DTB, which both lie in RAM, in the 1–2 GiB slot. Move the UART and the GIC into `TTBR1`. User space is below 1 GiB, so a static program at `0x40_0000` fits. This is a small change to M2's layout.
    - **B.** Move the image into the high half now, as Linux does. Then `TTBR0` holds only user mappings. But our Rust code before `paging_init` uses absolute addresses (in vtables and `&'static` data). So the MMU must be turned on in assembly, before any Rust runs. That is a large rewrite of the M1–M2 boot. It could be its own step later, for example before M7 or M8.
+   - **Answer (user, 2026-11-30): A.**
 2. **How does the kernel read and write user memory (`UserPtr`)?**
    - **A (recommended).** Linux's way. Copy loops in `foundation` use `LDTR`/`STTR`, so the CPU checks EL0 rights. Each of those instructions has an entry in a small fix-up table. The kernel fault handler looks the `pc` up there: a fault on a user address in a VMA is handled as a page fault (demand paging works during a copy), and any other fault becomes `-EFAULT`. This closes M3's low-half hole: a kernel address faults, because its pages have no `PTE_USER`.
    - **B.** A software page walk, as M3 does now. Find the page in the process's table, then copy through the linear map. There is no fix-up table, but every copy must fault pages in by hand, and the walk must be repeated for each page.
+   - **Answer (user, 2026-11-30): A.**
 3. **What does `fork` do with the parent's memory?**
    - **A (recommended).** Copy every present user page at fork time. Each page has exactly one owner, the address space that maps it. No page counts are needed.
    - **B.** Copy-on-write, as Linux does. Both processes share the pages read-only, and the first write makes the copy. This needs a count for every physical page (an array like Linux's `mem_map`). It also needs break-before-make and a TLB flush in the page-table code. It is the most interesting part of `fork`, but it adds about one plan part. It could come with M6, when busybox forks a lot.
+   - **Answer (user, 2026-11-30): A.**
 4. **Where does `execve` find a program before we have files (M5)?**
    - **A (recommended).** A built-in table of named ELF files. The user crate builds ELF files (no more `llvm-objcopy`). The kernel embeds them, and `execve("/hello")` looks the name up. An unknown name gives `-ENOENT`. M5 replaces the table with an initramfs.
    - **B.** Bring M5's cpio initramfs forward. This brings M5 work into M4.
+   - **Answer (user, 2026-11-30): A.**
 5. **How much of the scheduler?**
    - **A (recommended).** EEVDF's math in `klib`, host-tested, on a plain list (pick by scanning, O(n)). The weight table is there, but every task is nice 0 until a `nice` call exists.
    - **B.** The full Linux structure: a red-black tree with the `min_vruntime` value in each node. That is much more code for a handful of tasks.
    - **C.** Plain round-robin. This is simpler, but the roadmap asks for EEVDF.
+   - **Answer (user, 2026-11-30): A.**
 6. **Where can a task be preempted?**
    - **A (recommended).** Only when returning to EL0 (after a system call or an interrupt from user mode). Kernel code runs until it sleeps or returns. This is Linux's `PREEMPT_NONE` behaviour.
    - **B.** Also on return from an interrupt that came from EL1. This needs a preempt count, and every lock must raise it. It fits better with M7, where per-CPU data needs the same count.
+   - **Answer (user, 2026-11-30): A.**
 7. **Kernel stacks: how big, and with a guard page?**
    - **A (recommended).** 16 KiB per task, as Linux. Each stack is mapped in a stack area in the free upper half of `TTBR1`. An unmapped page sits below it, and it is aligned to 32 KiB, so our `tbnz` overflow check keeps working (Linux's `VMAP_STACK`). The check then tests bit 14, so the boot stack (the idle task's) must follow the same rule. Add one 16 KiB IRQ stack the same way.
    - **B.** Stacks straight from the buddy allocator, through the linear map. This is simpler, but there is no guard: the linear map uses 2 MiB blocks, so an overflow silently overwrites the next block. The `tbnz` check fires only at the next exception, which may be too late. We would lose the protection the boot stack has had since M3.
+   - **Answer (user, 2026-11-30): A.**
 8. **The two-process preemption test (the Redox note's question 2): what does it check?**
    - **A (recommended).** Each of two spinning programs fills `x19`–`x28` and `TPIDR_EL0` with its own values, spins across many ticks, and checks the values after each round. Both print progress lines, so the output shows that they interleave. Any mismatch fails the test. This catches a switch that restores the wrong task's registers.
    - **B.** Only check that the output of the two programs interleaves. This could pass even if one task got the other task's registers.
+   - **Answer (user, 2026-11-30): A.**
 9. **How does the boot end, now that `init` runs the tests?**
    - **A (recommended).** As in Linux. `init` forks and execs each test program, waits for each, and prints the status. Then it calls `reboot(POWER_OFF)` with the magic numbers, as busybox's `poweroff` does. The kernel prints Linux's `reboot: Power down` (`reboot.c:8`, `:721`) and powers off. If `init` itself exits, the kernel panics: "Attempted to kill init!" (`exit.c:939-940`).
    - **B.** When `init` exits with code 0, the kernel powers off cleanly. This is simpler, but Linux never does it.
+   - **Answer (user, 2026-11-30): A.**
 
-**Smaller choices the plan will make** (say if you object):
+**Smaller choices the plan will make** (the user did not object, 2026-11-30):
 - PIDs count up from 1 and are not reused in M4. Linux reuses them after `pid_max`.
 - The M3 programs `hello`, `fault` and `undef` become ELF programs that `init` runs. The `nested-run` scenario goes away with `run_user`.
 - ELF segments that are both writable and executable are refused (`-ENOEXEC`): our page tables have no W+X mapping.
