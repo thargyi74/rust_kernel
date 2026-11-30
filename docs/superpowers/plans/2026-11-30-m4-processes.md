@@ -171,7 +171,7 @@ Every Global Constraint of the main plan, the M2 plan and the M3 plan still appl
   - **The tick handler takes no lock** (the `request_irq` rule).
 - **No `&mut PtRegs` across a kernel hook.** From Task 13 on, the EL0 handlers take the frame as `*mut PtRegs`. They make short-lived references only between hook calls, because exec and fork read and write the same frame through `task::current_frame()`.
 - **`ALLOWED_RMW`** (Decision 11) gains a prefix rule. A function whose demangled name starts with `<alloc::sync::Arc<`, `<alloc::sync::Weak<` or `alloc::sync::Arc<` is allowed. The reason: an `Arc` exists only once the heap does, after the MMU is on.
-  - Any other new RMW still fails the policy.
+  - Debug builds can emit separate helpers, such as `Atomic<usize>` functions. Add each extra name the policy reports, with its reason, in the task that brings it.
   - Claim zombies under `TASKLIST`, not with a compare-and-swap.
   - Counters with one writer keep using a plain `load` + `store`.
 - **System calls** (`scripts/syscall.tbl:159`, `:179`, `:213-214`, `:264-265`, `:309`):
@@ -204,6 +204,8 @@ Every Global Constraint of the main plan, the M2 plan and the M3 plan still appl
   - `%s (%d) used greatest stack depth: %lu bytes left` (`exit.c:867`);
   - `No working init found.  Try passing init= option to kernel. See Linux Documentation/admin-guide/init.rst for guidance.` (`init/main.c:1627-1628`).
 - **The init environment** is Linux's `envp_init`: `HOME=/`, `TERM=linux` (`init/main.c:199`).
+- **One line, one `write`.** Every line a user program prints is built in a stack buffer and sent with a single `write`. From Task 18 on, preemption can split a line made of several `write` calls, and then a scenario pin never matches. This covers `hello`'s `fail()` too.
+- **Spins are timed, not counted.** A user program that spins to pass time reads `CNTVCT_EL0` and `CNTFRQ_EL0` (EL0 may read both: M3's `CNTKCTL_EL1` ruling) and spins for a fixed time. A fixed count of rounds can make the debug boot slow.
 - **Commits:** each task's commit step adds only the paths it lists. Never commit `.openidea/`, `.claude/` or anything under `reference/`.
 
 ## Review Focus
@@ -656,7 +658,7 @@ git commit -m "feat(sched): EEVDF in klib: weights, lag, eligibility, deadlines 
   2. The boot thread calls `schedule()`. It comes back only when both threads sleep, because idle runs only with an empty queue.
   3. It checks that each runtime is at least 40% of the sum, and prints `rust_kernel: scheduler self-test OK (sched-a {a} ms, sched-b {b} ms)`.
   
-  `start_kernel` runs `sched_init()` and this test after the context-switch self-test.
+  In this task, `start_kernel` runs `sched_init()` and this test after the context-switch self-test. The two threads take PIDs 1 and 2. Task 8 moves the test into `kernel_init`, so that `kernel_init` is the first task and PID 1.
 
 - [ ] **Step 1: Make the scenario fail.** In `boot`, add `"rust_kernel: scheduler self-test OK (sched-a "` after the context-switch line.
 - [ ] **Step 2: Run and confirm it fails.** Run `cargo xtask test`. Expected: `missing (in order): "rust_kernel: scheduler self-test OK`.
@@ -711,11 +713,13 @@ git commit -m "feat(sched): run queue on klib's EEVDF; schedule(), need_resched 
   The reaped `Arc<Task>` is dropped after `TASKLIST` is unlocked.
 - **The boot order.**
   - `start_kernel` ends with `rest_init()`. It starts `kernel_init` as PID 1 (comm `init`), prints the boot-stack line, and enters `cpu_startup_entry()`.
-  - `kernel_init` runs, in order:
-    1. the exit/wait self-test;
+  - `kernel_init` is the first task ever created, so it is PID 1, as in Linux. It runs, in order:
+    1. the exit/wait self-test (PIDs 2–5);
     2. the M3 programs through `run_user`. The label PIDs come from `alloc_pid()`, so they are 6, 7 and 8;
     3. the EL0-interrupt check;
-    4. then `boot OK, powering off`.
+    4. the scheduler self-test, moved here from `start_kernel`. Its two threads now record their runtimes in statics and end with `do_exit(0)`, and `kernel_init` reaps both with `kernel_wait`. It runs last so that it does not shift the PIDs above;
+    5. then `boot OK, powering off`.
+  - From here on, the scheduler self-test line stays just before the power-off line. Tasks 13–16 add their programs before it, and Task 17 runs it before `exec /init`.
 - **The exit/wait self-test** (`kernel::sched::selftest`), from PID 1:
   - start `A` (PID 2), which exits with `exit_status(3)`;
   - start `B` (PID 3), which exits with `exit_status(5)`;
@@ -736,9 +740,10 @@ git commit -m "feat(sched): run queue on klib's EEVDF; schedule(), need_resched 
   - `exit_status_encoding`: `exit_status(42) == 0x2a00`, `exit_status(-1) == 0xff00` and `signal_status(11) == 11`.
 - [ ] **Step 2: Run them and confirm they fail.** Run `cargo test -p klib`. Expected: compile errors.
 - [ ] **Step 3: Make the scenario fail.** In `boot`:
-  - move `"rust_kernel: boot stack: "` to just after the scheduler line: `rest_init` prints it before idle first runs;
+  - move `"rust_kernel: boot stack: "` to just after the context-switch line: `rest_init` prints it before idle first runs;
   - add `"rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)"` after it;
-  - change the program labels to `hello[6]`, `fault[7]` and `undef[8]`.
+  - change the program labels to `hello[6]`, `fault[7]` and `undef[8]`;
+  - move `"rust_kernel: scheduler self-test OK (sched-a "` to just before `"rust_kernel: boot OK, powering off"`.
 - [ ] **Step 4: Implement.**
 - [ ] **Step 5: Run and confirm it passes.** Run `cargo test -p klib`, then `cargo xtask test`. Expected: every scenario is `ok`. The stack-depth lines appear, and the scenario does not pin them.
 - [ ] **Step 6: Commit**
@@ -996,6 +1001,7 @@ git commit -m "feat(user): user programs are ELF files; _start passes argc/argv;
   2. Then `new.activate()`, swap it into `current().mm`, and drop the old one, which is no longer loaded.
   3. Set `comm` to the path's last part.
   4. `start_thread(entry, sp)`.
+- **`do_exit` drops the task's `mm` first** (`exit_mm`, `exit.c:974`): it takes `current().mm` and drops it before the `TASKLIST` step. The table unloads itself (Decision 8).
 - **From here on, the EL0 handlers take `*mut PtRegs`** (Global Constraints).
 - **`kernel_init`** runs `hello` with `call_usermodehelper(b"/hello", &[b"hello"])` (PID 6). It prints `rust_kernel: hello[6] exited with code {c}`. `fault` and `undef` stay on `run_user`, labelled `fault[7]` and `undef[8]` (Decision 13).
 - **The old `run_user` path** still ends a run through `.Lend_user_run`. Only `fault` and `undef` reach it in this task, and they never call `exit`. `hello`'s `exit` goes to `do_exit`.
@@ -1050,13 +1056,17 @@ git commit -m "feat(exec): AddressSpace, load_elf_binary and kernel_execve; hell
   - `static DATA: AtomicU64 = AtomicU64::new(0x1234_5678)` and `static BSS: AtomicU64 = AtomicU64::new(0)`;
   - it checks both start values, stores to both and reads them back;
   - it prints `"hello: .data and .bss work\n"`.
+- **`hello`'s step 6 is aimed again.** Once `hello` is a process, `0x40_fff8` lies outside every VMA, so the step would only test an unmapped start. `user.ld` puts a symbol `__user_end` at the page-aligned end of `.bss`, and step 6 now writes 16 bytes from `__user_end - 8`.
+  - The first 8 bytes are in the RW VMA; demand paging maps that page during the copy.
+  - The next 8 bytes have no VMA, so the copy takes the fix-up and the call gives `-EFAULT`.
+  - This is Review Focus 2's "runs off a mapped page".
 
 - [ ] **Step 1: Make the scenario fail.** In `boot`, keep `hello`'s lines up to its `-EFAULT` and `-EBADF` steps and the EL0-interrupt line. Replace the rest of the program block with:
   - `"hello: .data and .bss work"` and `"rust_kernel: hello[6] exited with code 0"`;
   - `"fault: reading kernel memory at 0x40080000"`, `"fault[7]: unhandled exception: DABT (lower EL), ESR 0x"`, `"level 3 permission fault"`, `"rust_kernel: fault[7] killed by signal 11 (SIGSEGV)"`;
   - `"fault: overflowing the user stack"`, `"fault[8]: unhandled exception: DABT (lower EL), ESR 0x"`, `"translation fault"`, `"rust_kernel: fault[8] killed by signal 11 (SIGSEGV)"`;
   - `"undef[9]: unhandled exception: undefined instruction"`, `"rust_kernel: undef[9] killed by signal 4 (SIGILL)"`;
-  - then `"rust_kernel: boot OK, powering off"`.
+  - then the scheduler line and `"rust_kernel: boot OK, powering off"`, as before.
   
   Delete the `nested-run` scenario.
 - [ ] **Step 2: Run and confirm it fails.** Run `cargo xtask test`. Expected: `missing (in order): "hello: .data and .bss work"`.
@@ -1090,7 +1100,10 @@ git commit -m "feat(mm): demand-zero page faults; user faults kill the process; 
 - Produces, in `kernel::mm::mmap`: `pub fn AddressSpace::duplicate(&self) -> Result<AddressSpace, i64>`.
 - Produces, in `kernel::kernel::fork`: `pub fn sys_clone(flags: u64, newsp: u64) -> i64` (`fork.c:2727-2825`).
 - Produces, in `kernel::kernel::exit`: `pub fn sys_wait4(pid: i32, wstatus: u64, options: i32, rusage: u64) -> i64`, `sys_getpid()` and `sys_getppid()`.
-- Produces, in `user/src/sys.rs`: `fork()`, `wait4(pid, *mut i32, options) -> i64`, `getpid()`, `getppid()`, `exit(code)`, and `syscall6`.
+- Produces, in `user/src/sys.rs`:
+  - `fork()`, `wait4(pid, *mut i32, options) -> i64`, `getpid()`, `getppid()`, `exit(code)`, and `syscall6`;
+  - `read_cntvct() -> u64` and `read_cntfrq() -> u64`, for timed spins (Global Constraints);
+  - `hello`'s spin becomes 20 ms of counter time.
 
 **Rules:**
 - **`sys_clone`** (Decision 15): `flags != SIGCHLD` or `newsp != 0` → `-EINVAL`. Then:
@@ -1111,12 +1124,12 @@ git commit -m "feat(mm): demand-zero page faults; user faults kill the process; 
   2. `clone(SIGCHLD | 0x100)` (`CLONE_VM`) → `-EINVAL`.
   3. Fork. The child checks `getppid()` is the parent, sets a `.data` static to 2, and exits 42. The parent's `wait4(child, &st, 0) == child`, `st == 42 << 8`, and its own static is still 1.
   4. `wait4(-1, ..)` with no children → `-ECHILD`, and `wait4(getpid(), ..)` → `-ECHILD`.
-  5. Fork a child that spins 20M rounds. `wait4(child, &st, WNOHANG) == 0`, then a blocking `wait4` reaps it.
+  5. Fork a child that spins for 50 ms of counter time. `wait4(child, &st, WNOHANG) == 0`, then a blocking `wait4` reaps it.
   6. `wait4(-1, &st, 0x4000_0000)` → `-EINVAL`.
   7. Fork a child that exits 0. Then `wait4(child, 0x40_0000 as *mut i32, 0)` → `-EFAULT`: that is read-only text, so `STTR` takes a permission fault. Then `wait4(child, ..)` → `-ECHILD`, because it was reaped.
   8. Orphan: fork C. C forks G and exits 0. G loops until `getppid() == 1`, then exits 7. The parent reaps C with status 0.
   
-  `forktest` returns 0. With `argv[1] == "quiet"` it prints only failures (for Task 17).
+  `forktest` returns 0. With `argv[1] == "quiet"` (for Task 17's leak test), it prints only failures. It also skips step 13, which execs `hello`, and step 14, the 40 ms preemption spin, so the leak runs stay short and quiet.
 
 - [ ] **Step 1: Write the failing tests** in `syscall.rs`: `decode_clone_backwards_order`, `decode_wait4_casts` (`pid` from `u64::MAX` is −1), `decode_getpid_getppid`.
 - [ ] **Step 2: Make the scenario fail.** In `boot`, after `undef[9]`'s line, add:
@@ -1192,9 +1205,10 @@ git commit -m "feat(exec): execve from user space; a failed exec leaves the call
 - **`kernel_init`** (`init/main.c:1554-1628`), in order:
   1. the exit/wait self-test (PIDs 2–5);
   2. **the leak self-test** (Review Focus 4). `call_usermodehelper(b"/forktest", &[b"forktest", b"quiet"])` once as a warm-up, then reap orphans, then record `nr_free_pages()`. Five more runs, each followed by reaping orphans. Then the count must be equal: print `rust_kernel: leak self-test OK (5 runs of forktest, free pages unchanged)`, or panic with both numbers;
-  3. `kernel_execve(b"/init", &[b"init"], &[b"HOME=/", b"TERM=linux"])`. With `test-init-exit`, `argv` is `["init", "exit"]`;
-  4. on error, panic with Linux's "No working init found." text;
-  5. return, which drops into `/init` through `ret_from_fork`.
+  3. the scheduler self-test (Task 8);
+  4. `kernel_execve(b"/init", &[b"init"], &[b"HOME=/", b"TERM=linux"])`. With `test-init-exit`, `argv` is `["init", "exit"]`;
+  5. on error, panic with Linux's "No working init found." text;
+  6. return, which drops into `/init` through `ret_from_fork`.
 - **`/init`** runs these in order: `/hello`, `/fault kernel`, `/fault stack`, `/undef`, `/forktest`. For each:
   - fork; the child `execve`s, or exits 127;
   - then `wait4(-1, &st, 0)` until that child is reaped;
@@ -1209,7 +1223,7 @@ git commit -m "feat(exec): execve from user space; a failed exec leaves the call
 - [ ] **Step 1: Write the failing test** in `syscall.rs`: `decode_reboot`.
 - [ ] **Step 2: Make the scenarios fail.**
   - Rewrite `boot`'s tail after the exit/wait self-test line:
-    - the leak line;
+    - the leak line, then the scheduler line;
     - `hello`'s lines, `"init: hello["`, `"] exited with code 0"`;
     - both `fault` reports with `"init: fault["`, `"] killed by signal 11"` (twice);
     - `undef`'s with `"] killed by signal 4"`;
@@ -1217,6 +1231,7 @@ git commit -m "feat(exec): execve from user space; a failed exec leaves the call
     - and last `"reboot: Power down"`.
   - Replace `"boot OK"` in other scenarios' `must_not_contain` lists with `"reboot: Power down"`.
   - Add `init-exit`: `must_contain` `"Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000300"`.
+  - Set `boot`'s timeout to 60 s. Record the measured boot time in the ledger. If a run takes more than 30 s, shorten the timed spins first.
 - [ ] **Step 3: Run and confirm they fail.**
 - [ ] **Step 4: Implement.**
 - [ ] **Step 5: Run and confirm it passes.** Run `cargo test -p klib`, then `cargo xtask test`. Expected: every scenario is `ok`. Record the leak test's free-page count in the ledger.
@@ -1238,7 +1253,7 @@ git commit -m "feat(init): PID 1 execs /init, which runs the tests and calls reb
   - `el0t_64_sync_handler` and `el0t_64_irq_handler` call it last, in Rust, before the stub's `b ret_to_user`. The policy check on `ret_to_user`'s first instruction stays as it is;
   - `kernel::sched::exit_to_user_mode()`: `while need_resched() { schedule() }` (`kernel/entry/common.c:42-55`);
   - `Syscall::SchedYield` and `sys_sched_yield() -> i64` (`fair.c:10377-10414`): `yield_entity` on the current task under `RQ`, then `schedule()`, then return 0;
-  - `sys::read_cntvct() -> u64` (EL0 may read `CNTVCT_EL0`, per the M3 ruling on `CNTKCTL_EL1`).
+  - `sys::sched_yield()`. The step below also uses Task 15's `read_cntvct` and `read_cntfrq`.
 
 **Rules:**
 - **`forktest` step 14** (the test for this task):
