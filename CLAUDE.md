@@ -60,7 +60,8 @@ Every milestone goes through the steps below. Each step is its own fresh session
 - M3: done (all 3 parts built and reviewed, closed on 2026-11-29) and pushed (2026-11-30). The ledger is `.superpowers/sdd/2026-11-27-m3-exceptions/progress.md` (git-ignored; its rulings and minors are also in `docs/study/03-exceptions.md`, "What really happened"). The plan was `docs/superpowers/plans/2026-11-27-m3-exceptions.md`. Each part ended with one Important fix, made with a test that failed first (scenario `sea`, the DAIF policy check, scenario `nested-run`). In Part 1 it was a reviewer Minor that the executor raised to Important.
 - M4: step 1, Study, done (2026-11-30). The note is `docs/study/04-processes.md`. Its last table answers the M3 "Decide again before M4" list. It ends with nine open questions (Q1–Q9), each with a recommendation.
 - The user answered on 2026-11-30: option A for all of Q1–Q9. The answers are recorded in the note's "Open questions" section.
-- **Next: M4 step 2, Plan.** Write it from the M4 note and its answers.
+- M4: step 2, Plan, written (2026-11-30). The plan is `docs/superpowers/plans/2026-11-30-m4-processes.md`: 19 tasks in 5 parts. It has 18 "Proposed by Claude" decisions for the user to check.
+- **Next: the user reviews the M4 plan.** Then M4 step 3, Build Part 1 (Tasks 1–4), using the start text in the plan's "Execution in 5 parts".
 
 **Redox side step, outside the milestone cycle — done on 2026-11-27.** The release comparison and its two open questions are in [the Redox overview](docs/study/redox-overview.md). The prerequisite for the M3 study is complete.
 - **When:** after M2 closes, before the M3 study (the user chose this on 2026-11-27). The M2 Close session should end by reminding the user to start the Redox session next. If a session is asked for the M3 study while this side step is still open, it should remind the user first.
