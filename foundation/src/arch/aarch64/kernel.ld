@@ -37,6 +37,13 @@ SECTIONS
 
     __rodata_start = .;
     .rodata : { *(.rodata .rodata.*) }
+    /* The exception table (Linux: EXCEPTION_TABLE in vmlinux.lds.S): an
+     * entry for each user-access instruction, read-only. */
+    __ex_table : ALIGN(8) {
+        __start___ex_table = .;
+        KEEP(*(__ex_table))
+        __stop___ex_table = .;
+    }
     . = ALIGN(4096);
     __rodata_end = .;
 

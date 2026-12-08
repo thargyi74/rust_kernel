@@ -68,6 +68,15 @@ pub fn ioremap_va(pa: PhysAddr) -> Option<VirtAddr> {
     VirtAddr::new(IOREMAP_START + pa.as_u64())
 }
 
+/// Whether user code may pass the kernel `[addr, addr + len)`: an empty
+/// range always, otherwise one that ends at or below `TASK_SIZE`, with no
+/// wrap past `u64::MAX` (Linux `access_ok`, `asm/uaccess.h:29-50`). Whether
+/// the pages are mapped is the copy's business: an unmapped page faults,
+/// and the fault's fix-up turns it into `-EFAULT`.
+pub fn access_ok(addr: u64, len: u64) -> bool {
+    len == 0 || addr.checked_add(len).is_some_and(|end| end <= TASK_SIZE)
+}
+
 /// The bottom of stack slot `slot`, or `None` past the last slot.
 pub fn kstack_base(slot: usize) -> Option<VirtAddr> {
     if slot >= KSTACK_SLOTS {
@@ -157,52 +166,6 @@ const _: () = assert!(USER_TEXT_BASE + USER_TEXT_SIZE <= USER_STACK_BASE && USER
 pub struct UserWindow {
     pub text: PhysAddr,
     pub stack: PhysAddr,
-}
-
-impl UserWindow {
-    /// The physical address behind user address `addr`, if `[addr, addr +
-    /// len)` is not empty and lies wholly inside one part of the window
-    /// (the rule of [`user_range_ok`]). The kernel reads user memory
-    /// through this page's linear alias (M3's `copy_from_user`).
-    pub fn phys_addr(&self, addr: u64, len: u64) -> Option<PhysAddr> {
-        let (part, offset) = window_part(addr, len)?;
-        let base = match part {
-            WindowPart::Text => self.text,
-            WindowPart::Stack => self.stack,
-        };
-        base.checked_add(offset)
-    }
-}
-
-/// The two parts of the user window.
-enum WindowPart {
-    Text,
-    Stack,
-}
-
-/// The part of the window that holds all of `[addr, addr + len)`, and
-/// `addr`'s offset into it; `None` for an empty range, one that wraps past
-/// `u64::MAX`, or one not wholly inside one part.
-fn window_part(addr: u64, len: u64) -> Option<(WindowPart, u64)> {
-    let end = addr.checked_add(len).filter(|_| len != 0)?;
-    let inside = |base: u64, size: u64| addr >= base && end <= base + size;
-    if inside(USER_TEXT_BASE, USER_TEXT_SIZE) {
-        Some((WindowPart::Text, addr - USER_TEXT_BASE))
-    } else if inside(USER_STACK_BASE, USER_STACK_SIZE) {
-        Some((WindowPart::Stack, addr - USER_STACK_BASE))
-    } else {
-        None
-    }
-}
-
-/// Whether user code may hand the kernel `[addr, addr + len)`: an empty
-/// range always, otherwise a range wholly inside the text window or wholly
-/// inside the stack window, with no wrap past `u64::MAX`. Linux's
-/// `access_ok` (`arch/arm64/include/asm/uaccess.h:29-50`) only checks
-/// "below `TASK_SIZE`"; our kernel image is in the low half too, so we
-/// check against the window (M3 study note, design table).
-pub fn user_range_ok(addr: u64, len: u64) -> bool {
-    len == 0 || window_part(addr, len).is_some()
 }
 
 /// Which translation table a mapping goes into.
@@ -699,36 +662,14 @@ mod tests {
     }
 
     #[test]
-    fn user_range_ok_cases() {
-        assert!(user_range_ok(0x40_0000, 0x10));
-        assert!(user_range_ok(0x40_0000, 0x1_0000));
-        assert!(!user_range_ok(0x40_ffff, 2)); // runs off the text window
-        assert!(!user_range_ok(0x4008_0000, 16)); // the kernel image
-        assert!(!user_range_ok(u64::MAX - 1, 4)); // wraps
-        assert!(!user_range_ok(0x40_0000, u64::MAX));
-        assert!(user_range_ok(0x7f_fff0, 16));
-        assert!(!user_range_ok(0x7f_fff0, 17));
-        assert!(user_range_ok(0, 0));
-    }
-
-    #[test]
-    fn user_window_finds_the_page_behind_a_user_range() {
-        assert_eq!(USER.phys_addr(0x40_0000, 1), Some(PhysAddr::new(0x5000_0000)));
-        assert_eq!(USER.phys_addr(0x40_fff0, 16), Some(PhysAddr::new(0x5000_fff0)));
-        assert_eq!(USER.phys_addr(0x7f_c000, 0x4000), Some(PhysAddr::new(0x5001_0000)));
-        assert_eq!(USER.phys_addr(0x7f_fff8, 8), Some(PhysAddr::new(0x5001_3ff8)));
-        assert_eq!(USER.phys_addr(0x40_fff0, 17), None, "runs off the text window");
-        assert_eq!(USER.phys_addr(0x4008_0000, 16), None, "the kernel image");
-        assert_eq!(USER.phys_addr(u64::MAX - 1, 4), None, "wraps");
-        assert_eq!(USER.phys_addr(0x40_0000, 0), None, "an empty range has no page");
-    }
-
-    #[test]
-    fn user_range_ok_needs_one_window() {
-        // Between the windows, and a range that spans both, are both refused.
-        assert!(!user_range_ok(0x41_0000, 1));
-        assert!(!user_range_ok(0x7f_bfff, 2)); // starts just below the stack
-        assert!(!user_range_ok(0x40_0000, 0x40_0000));
+    fn access_ok_cases() {
+        assert!(access_ok(0, 0));
+        assert!(access_ok(0x4000_0000, 0), "an empty range is always fine");
+        assert!(access_ok(0x3fff_fff0, 16));
+        assert!(!access_ok(0x3fff_fff0, 17), "runs past TASK_SIZE");
+        assert!(!access_ok(0x4008_0000, 16), "the kernel image");
+        assert!(!access_ok(u64::MAX - 1, 4), "wraps");
+        assert!(access_ok(0x50_0000, 16), "unmapped, but below TASK_SIZE: the copy faults instead");
     }
 
     #[test]

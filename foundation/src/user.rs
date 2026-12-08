@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! User mode: the fixed user window that every program runs in (M3 plan,
-//! Decision 2), running a program there at EL0, the system-call handler
-//! slot, and reading user memory. Linux counterpart: `start_thread`
-//! (`arch/arm64/include/asm/processor.h:339-344`), `invoke_syscall`'s table
-//! (`arch/arm64/kernel/syscall.c:38-55`) and `access_ok`/`copy_from_user`
-//! (`arch/arm64/include/asm/uaccess.h`).
+//! Decision 2), running a program there at EL0, and the system-call
+//! handler slot. Linux counterpart: `start_thread`
+//! (`arch/arm64/include/asm/processor.h:339-344`) and `invoke_syscall`'s
+//! table (`arch/arm64/kernel/syscall.c:38-55`). User memory is read and
+//! written through `crate::uaccess`.
 //!
 //! One program runs at a time, on the one CPU, until it calls `exit` or a
 //! fault kills it; then [`run_user`] returns. M4 replaces this with tasks
@@ -15,9 +15,7 @@ use crate::{arch, irq};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::mm::addr::PhysAddr;
-use klib::mm::layout::{
-    LinearMap, USER_STACK_SIZE, USER_STACK_TOP, USER_TEXT_BASE, USER_TEXT_SIZE, UserWindow, user_range_ok,
-};
+use klib::mm::layout::{LinearMap, USER_STACK_SIZE, USER_STACK_TOP, USER_TEXT_BASE, USER_TEXT_SIZE, UserWindow};
 use klib::uapi::errno::ENOSYS;
 
 /// No window yet. No page-aligned address equals it.
@@ -233,40 +231,4 @@ pub fn run_user(image: &[u8]) -> Result<UserExit, UserError> {
         Some(how) => Ok(how),
         None => panic!("run_user: the program ended without an exit"),
     }
-}
-
-/// Whether user code may pass the kernel `[addr, addr + len)` (Linux
-/// `access_ok`, `uaccess.h:29-50`, checked against the window: see
-/// `klib::mm::layout::user_range_ok`).
-pub fn access_ok(addr: u64, len: u64) -> bool {
-    user_range_ok(addr, len)
-}
-
-/// A user address that [`access_ok`] refuses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BadAddress;
-
-/// Copies `dst.len()` bytes from user address `src` into `dst` (Linux
-/// `copy_from_user`). It fails, copying nothing, unless [`access_ok`]
-/// allows the whole range. M3 knows the window's physical pages, so it reads
-/// through their linear alias and cannot fault; M4's `UserPtr` reads through
-/// the user mapping, with fault fix-ups.
-pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), BadAddress> {
-    let len = dst.len() as u64;
-    if len == 0 {
-        return Ok(());
-    }
-    if !access_ok(src, len) {
-        return Err(BadAddress);
-    }
-    let (w, lm) = window().ok_or(BadAddress)?;
-    let pa = w.phys_addr(src, len).ok_or(BadAddress)?;
-    let va = lm.phys_to_virt(pa).as_u64();
-    // SAFETY: `phys_addr` checked that `[src, src + len)` lies inside one
-    // part of the window, so `[pa, pa + len)` lies inside that part's pages,
-    // which the linear map covers (MMU on: `window` is `Some`). The program
-    // is stopped in this system call, so nothing writes the pages meanwhile,
-    // and `dst` is kernel memory, apart from them.
-    unsafe { core::ptr::copy_nonoverlapping(va as usize as *const u8, dst.as_mut_ptr(), dst.len()) };
-    Ok(())
 }

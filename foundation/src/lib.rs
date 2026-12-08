@@ -18,6 +18,7 @@ pub mod mm;
 pub mod power;
 pub mod sync;
 pub mod time;
+pub mod uaccess;
 pub mod user;
 #[cfg(feature = "test-hooks")]
 pub mod testing;

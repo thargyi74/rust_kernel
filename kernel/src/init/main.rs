@@ -7,15 +7,15 @@ use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
-use crate::mm::selftest::{heap_selftest, kstack_selftest, page_alloc_selftest};
+use crate::mm::selftest::{heap_selftest, kstack_selftest, page_alloc_selftest, uaccess_selftest};
 use crate::pr_info;
 use crate::time::tick_common::{tick_selftest, time_init};
 use crate::usr::initramfs_data::PROGRAMS;
 use core::ops::Range;
 use foundation::boot::BootInfo;
 use foundation::mm::{boot_stack_unused, paging_init};
-use klib::mm::layout::THREAD_SIZE;
 use foundation::user::{UserExit, run_user, set_syscall_handler};
+use klib::mm::layout::THREAD_SIZE;
 use klib::uapi::signal::signal_name;
 
 /// The first generic kernel function, called once by the architecture's boot
@@ -76,6 +76,10 @@ pub fn start_kernel(info: BootInfo) -> ! {
     // Linux calls `paging_init` from `setup_arch`.
     let mmu = paging_init(&mut memblock).unwrap_or_else(|e| panic!("paging_init: {:?}", e));
     pr_info!("rust_kernel: MMU on");
+    // ARMv8.1's PAN and hardware dirty flags: our cortex-a72 has neither
+    // (M4 study note, "Facts about our machine").
+    let mmfr1 = foundation::arch::read_id_aa64mmfr1();
+    pr_info!("rust_kernel: ID_AA64MMFR1_EL1: PAN={} HAFDBS={}", (mmfr1 >> 20) & 0xf, mmfr1 & 0xf);
     // With the MMU on, the guard page below the boot stack is enforced.
     #[cfg(feature = "test-stack-overflow")]
     core::hint::black_box(recurse(0));
@@ -87,6 +91,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
     page_alloc_selftest();
     heap_selftest();
     kstack_selftest();
+    uaccess_selftest();
     // Linux: `init_IRQ`, after `mm_core_init` (`init/main.c:1049`, `:1094`).
     foundation::irq::init(&mmu).unwrap_or_else(|e| panic!("init_IRQ: {:?}", e));
     irq_selftest();

@@ -21,6 +21,14 @@ const EBADF: i64 = 9;
 /// The kernel's load address (`kernel.ld`): no user program may read it.
 const KERNEL_IMAGE: u64 = 0x4008_0000;
 
+/// Below `TASK_SIZE`, between the user window's text and stack, so nothing
+/// maps it.
+const UNMAPPED: u64 = 0x50_0000;
+
+/// The last 8 bytes of the window's text part (`0x40_0000`, 64 KiB): a
+/// 16-byte buffer here runs off the mapped page.
+const TEXT_END_MINUS_8: u64 = 0x40_fff8;
+
 /// Prints `hello: FAIL step <step>` and returns `step`, the exit code.
 fn fail(step: u8) -> i32 {
     sys::write(1, b"hello: FAIL step ");
@@ -44,6 +52,14 @@ fn main() -> i32 {
         return fail(4);
     }
     sys::write(1, b"hello: write to fd 3 gives -EBADF\n");
+    if sys::write_raw(1, UNMAPPED, 16) != -EFAULT {
+        return fail(5);
+    }
+    sys::write(1, b"hello: write from an unmapped address gives -EFAULT\n");
+    if sys::write_raw(1, TEXT_END_MINUS_8, 16) != -EFAULT {
+        return fail(6);
+    }
+    sys::write(1, b"hello: write running off a mapped page gives -EFAULT\n");
     for i in 0..SPIN {
         core::hint::black_box(i);
     }

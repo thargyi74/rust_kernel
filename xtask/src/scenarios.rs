@@ -31,6 +31,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Early memory node ranges",
                 "  node   0: [mem 0x0000000040000000-0x000000005fffffff]",
                 "rust_kernel: MMU on",
+                "rust_kernel: ID_AA64MMFR1_EL1: PAN=0 HAFDBS=0",
                 "rust_kernel: spinlock self-test OK",
                 // K/524288K proves the 512 MiB came from the device tree.
                 "Memory: ",
@@ -38,6 +39,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: page allocator self-test OK",
                 "rust_kernel: heap self-test OK",
                 "rust_kernel: kernel stack self-test OK",
+                "rust_kernel: uaccess self-test OK",
                 "rust_kernel: irq self-test OK (SGI 15, on the IRQ stack)",
                 // The frequency is not pinned: QEMU picks it.
                 "arch_timer: cp15 timer running at ",
@@ -49,6 +51,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: unknown system call gives -ENOSYS",
                 "hello: write from a kernel address gives -EFAULT",
                 "hello: write to fd 3 gives -EBADF",
+                "hello: write from an unmapped address gives -EFAULT",
+                "hello: write running off a mapped page gives -EFAULT",
                 "rust_kernel: hello[1] exited with code 0",
                 "rust_kernel: timer interrupts taken from EL0: ",
                 // A user fault kills only that program (Review Focus 4).

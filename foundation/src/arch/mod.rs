@@ -14,9 +14,12 @@ compile_error!("foundation supports only bare-metal aarch64 so far (build it thr
 /// Name of the CPU architecture this kernel was built for.
 pub const NAME: &str = imp::NAME;
 
+pub use imp::read_id_aa64mmfr1;
+
 pub(crate) use imp::{enable_paging, halt, image_layout, mmu_enabled, system_off};
 pub(crate) use imp::{irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wfi};
 pub(crate) use imp::{read_cntfrq, read_cntkctl, read_cntv_ctl, read_cntvct, write_cntkctl, write_cntv_ctl, write_cntv_cval};
 pub(crate) use imp::{call_on_irq_stack, current_sp, enter_user, flush_tlb_kernel_range, pte_barrier, sync_icache};
+pub(crate) use imp::{copy_from_user, copy_to_user};
 #[cfg(feature = "test-hooks")]
 pub(crate) use imp::breakpoint;

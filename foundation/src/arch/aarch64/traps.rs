@@ -19,6 +19,7 @@ use crate::user::{FaultKind, SyscallAction, UserExit, UserFault};
 use klib::arch::aarch64::esr::{
     EC_SYS64, Exception, KernelFault, MemAbortInfo, class_str, decode, fault_info, kernel_fault,
 };
+use klib::mm::layout::TASK_SIZE;
 use klib::uapi::signal::SIGILL;
 
 /// How deep we are in fatal exception paths. A fault while reporting (a
@@ -105,12 +106,23 @@ fn panic_unhandled(desc: &str, regs: &PtRegs, esr: u64) -> ! {
 }
 
 /// A synchronous exception in the kernel (`el1h_64_sync_handler`,
-/// `entry-common.c:462-509`). In M3 every case is fatal.
+/// `entry-common.c:462-509`). A data abort on a user address inside a user
+/// copy resumes at the copy's fix-up (`__do_kernel_fault` →
+/// `fixup_exception`, `fault.c:418`). That check comes before
+/// [`fatal_enter`]: it is no fatal path, and a `-EFAULT` copy must not
+/// leave `FATAL` set for the next real oops. Every other case is fatal.
 #[unsafe(no_mangle)]
 extern "C" fn el1h_64_sync_handler(regs: &mut PtRegs) {
+    let (esr, far) = (read_esr(), read_far());
+    if let Exception::DataAbort { far, .. } = decode(esr, far)
+        && far < TASK_SIZE
+        && let Some(fixup) = super::uaccess::search_exception_tables(regs.pc)
+    {
+        regs.pc = fixup;
+        return;
+    }
     fatal_enter();
-    let esr = read_esr();
-    match decode(esr, read_far()) {
+    match decode(esr, far) {
         Exception::DataAbort { far, .. } | Exception::InstrAbort { far, .. } => kernel_abort(far, esr, regs),
         // `el1_brk64` → `do_el1_brk64` (`debug-monitors.c:261-267`).
         Exception::Breakpoint { .. } => die("Oops - BRK", regs, esr),

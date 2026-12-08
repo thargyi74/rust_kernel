@@ -10,6 +10,7 @@ mod mmu;
 mod paging;
 mod psci;
 mod traps;
+mod uaccess;
 
 use core::arch::asm;
 
@@ -23,6 +24,7 @@ pub(crate) use irqflags::{
 pub(crate) use mmu::mmu_enabled;
 pub(crate) use paging::{enable_paging, image_layout};
 pub(crate) use psci::system_off;
+pub(crate) use uaccess::{copy_from_user, copy_to_user};
 
 pub const NAME: &str = "aarch64";
 
@@ -32,6 +34,15 @@ pub(crate) fn current_el() -> u8 {
     // SAFETY: reading CurrentEL has no side effects and touches no memory.
     unsafe { asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack, preserves_flags)) };
     ((el >> 2) & 3) as u8
+}
+
+/// `ID_AA64MMFR1_EL1`: PAN in bits 23:20, HAFDBS (hardware access and
+/// dirty flags) in bits 3:0 (`arch/arm64/tools/sysreg`).
+pub fn read_id_aa64mmfr1() -> u64 {
+    let v: u64;
+    // SAFETY: reading an ID register has no side effects and touches no memory.
+    unsafe { asm!("mrs {}, id_aa64mmfr1_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
 }
 
 /// Stops this CPU for good: waits for events forever (Linux: `cpu_park_loop`).
