@@ -63,8 +63,12 @@ pub enum MapError {
     ExecutableDevice,
     /// A part of the kernel image is not inside one RAM range.
     ImageOutsideRam,
+    /// A part of the kernel image, or the DTB, is not inside the kernel
+    /// slot, the one `L1` slot of `TTBR0` that every process table shares.
+    KernelOutsideSlot,
     /// The virtual range leaves its half of the address space, a physical
-    /// address passes 48 bits, or RAM lies outside the linear map.
+    /// address passes 48 bits, RAM lies outside the linear map, or a
+    /// device lies past the `ioremap` area.
     OutOfRange,
     /// Two boot mappings would share the page at `pa` with different
     /// attributes, or the UART lies in RAM.
@@ -73,6 +77,4 @@ pub enum MapError {
     UserDevice,
     /// A page behind the user window is not inside one RAM range.
     UserOutsideRam,
-    /// The user window overlaps an identity-mapped range at `va`.
-    UserWindowClash { va: u64 },
 }

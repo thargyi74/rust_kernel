@@ -7,8 +7,9 @@
 //! and `gic_handle_irq` (`drivers/irqchip/irq-gic.c:334-372`).
 //!
 //! The GIC goes through four states, one after the other: unknown, probed
-//! from the boot device tree (with the MMU off), mapped by `paging_init`,
-//! and up. Its registers are touched only once it is mapped.
+//! from the boot device tree (with the MMU off), mapped by `paging_init`
+//! (at its `ioremap` addresses in `TTBR1`), and up. Its registers are
+//! touched only once it is mapped.
 
 use crate::arch;
 use crate::boot::BootFdt;
@@ -18,7 +19,7 @@ use crate::mm::MmuOn;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::drivers::irqchip::gic::{GicError, find_gicv2, intid, sgi_to_self};
-use klib::mm::addr::{PhysAddr, PhysRange};
+use klib::mm::addr::{PhysAddr, PhysRange, VirtAddr};
 
 /// The interrupt state that [`local_irq_save`] saved. It is neither `Clone`
 /// nor `Copy`, so a saved state is restored at most once.
@@ -83,11 +84,14 @@ const UP: u8 = 3;
 /// Where the GIC is in its four states. Plain loads and stores: `probe`
 /// runs with the MMU off, and there is one CPU until M7.
 static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
-/// The distributor and CPU-interface ranges from `probe`.
+/// The distributor and CPU-interface ranges from `probe` (physical).
 static GICD_BASE: AtomicUsize = AtomicUsize::new(0);
 static GICD_SIZE: AtomicUsize = AtomicUsize::new(0);
 static GICC_BASE: AtomicUsize = AtomicUsize::new(0);
 static GICC_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Where `paging_init` mapped the two blocks, from `mark_mapped`.
+static GICD_VIRT: AtomicUsize = AtomicUsize::new(0);
+static GICC_VIRT: AtomicUsize = AtomicUsize::new(0);
 
 /// The handlers, as `fn()` addresses; 0 means none. Only
 /// [`request_irq`] writes them.
@@ -135,16 +139,20 @@ pub(crate) fn mmio_ranges() -> Option<[PhysRange; 2]> {
     Some([range(&GICD_BASE, &GICD_SIZE)?, range(&GICC_BASE, &GICC_SIZE)?])
 }
 
-/// Called by `paging_init` once the ranges from [`mmio_ranges`] are mapped.
-pub(crate) fn mark_mapped() {
+/// Called by `paging_init` once the ranges from [`mmio_ranges`] are mapped
+/// at `dist` and `cpu`. From then on the GIC is used there.
+pub(crate) fn mark_mapped(dist: VirtAddr, cpu: VirtAddr) {
     if STATE.load(Relaxed) == PROBED {
+        GICD_VIRT.store(dist.as_u64() as usize, Relaxed);
+        GICC_VIRT.store(cpu.as_u64() as usize, Relaxed);
         STATE.store(MAPPED, Relaxed);
     }
 }
 
-/// The GIC, if it is in `state` or later.
+/// The GIC, at its mapped addresses, if it is in `state` or later.
 fn gic(state: u8) -> Option<Gic> {
-    (STATE.load(Relaxed) >= state).then(|| Gic { dist: GICD_BASE.load(Relaxed), cpu: GICC_BASE.load(Relaxed) })
+    (STATE.load(Relaxed) >= state.max(MAPPED))
+        .then(|| Gic { dist: GICD_VIRT.load(Relaxed), cpu: GICC_VIRT.load(Relaxed) })
 }
 
 /// Sets up the GIC's distributor and this CPU's interface (Linux

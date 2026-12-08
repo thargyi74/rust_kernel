@@ -97,7 +97,11 @@ impl TableMemory for EarlyTables<'_> {
 }
 
 /// Builds the boot tables (layout B, see `klib::mm::layout`) in pages from
-/// `memblock`, then turns the MMU on.
+/// `memblock`, then turns the MMU on. Returns the two roots, `(low, high)`.
+///
+/// The devices are mapped only at their `ioremap` addresses in `TTBR1`, so
+/// once this returns, the console and the GIC must be used there: nothing
+/// may print through the console's physical address any more.
 ///
 /// # Safety
 ///
@@ -106,7 +110,8 @@ impl TableMemory for EarlyTables<'_> {
 ///   it still hands out belongs to nobody (the image and DTB are reserved).
 /// - `image`, `dtb` and `devices` are the real image, the DTB the kernel
 ///   still reads and the devices it drives (the console UART, the GIC), so
-///   everything in use stays mapped.
+///   everything in use stays mapped (the devices at their `ioremap`
+///   addresses).
 /// - `user`'s pages are reserved in `memblock` for the user window alone,
 ///   so opening them to EL0 exposes nothing else.
 pub(crate) unsafe fn enable_paging(
@@ -117,7 +122,7 @@ pub(crate) unsafe fn enable_paging(
     ram: &[PhysRange],
     user: &UserWindow,
     lm: &LinearMap,
-) -> Result<(), MapError> {
+) -> Result<(PhysAddr, PhysAddr), MapError> {
     let mut tables = EarlyTables { memblock, owned: [PhysAddr::new(0); MAX_TABLES], len: 0 };
     let low = tables.alloc_table().ok_or(MapError::OutOfTables)?;
     let high = tables.alloc_table().ok_or(MapError::OutOfTables)?;
@@ -130,8 +135,9 @@ pub(crate) unsafe fn enable_paging(
     })?;
     // SAFETY: the MMU is off (caller). `low` maps the running image (text,
     // with this code; rodata; data; the stack, but not its guard page), the
-    // DTB, the devices and the user window, and `high` maps all RAM, as
-    // `boot_mappings` emitted them, all without error.
+    // DTB and the user window, and `high` maps all RAM and the devices, as
+    // `boot_mappings` emitted them, all without error. Nothing runs between
+    // here and the caller's switch to the devices' `ioremap` addresses.
     unsafe { super::mmu::enable(low.as_u64(), high.as_u64()) };
-    Ok(())
+    Ok((low, high))
 }

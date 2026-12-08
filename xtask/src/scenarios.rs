@@ -131,7 +131,8 @@ pub const SCENARIOS: &[Scenario] = &[
         // A read of an address no table maps, right after the MMU is on.
         // EC 0x25 (data abort at the current EL) makes ESR start 0x96. It is
         // a level 0 fault: 0xffff_ff00_0000_0000 uses entry 0x1fe of the
-        // TTBR1 level-0 table, and only entry 0 (the linear map) is filled.
+        // TTBR1 level-0 table, and only entry 0 (the linear map) and entry
+        // 0x180 (the ioremap area) are filled.
         name: "unmapped",
         features: &["test-unmapped"],
         machine: "virt",

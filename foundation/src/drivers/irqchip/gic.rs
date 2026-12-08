@@ -37,7 +37,8 @@ const fn repeat_byte(b: u8) -> u32 {
 }
 
 /// A GICv2 that `irq` probed from the boot device tree and that
-/// `paging_init` mapped as Device memory at its physical addresses.
+/// `paging_init` mapped as Device memory at its `ioremap` addresses in
+/// `TTBR1`.
 #[derive(Clone, Copy)]
 pub(crate) struct Gic {
     /// Distributor base: 4-byte aligned, at least [`DIST_SIZE`] bytes.

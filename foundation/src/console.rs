@@ -5,18 +5,24 @@
 //!
 //! The UART is the device-tree node named by `/chosen` `stdout-path`, as in
 //! Linux's `of_console_check` / earlycon `stdout-path` handling. Until
-//! [`init`] finds it, output is dropped.
+//! [`init`] finds it, output is dropped. With the MMU off the console
+//! writes to the UART's physical address; once `paging_init` has turned
+//! the MMU on, it writes through the UART's `ioremap` address in `TTBR1`
+//! ([`remap`]).
 
 use crate::boot::BootFdt;
 use crate::drivers::pl011;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use klib::mm::addr::VirtAddr;
 
-/// UART base address; 0 means no console yet. Only plain loads and stores:
-/// this runs with the MMU off, where read-modify-write atomics are
-/// unreliable on real hardware.
+/// The address console writes go to; 0 means no console yet. Only plain
+/// loads and stores: this runs with the MMU off, where read-modify-write
+/// atomics are unreliable on real hardware.
 static UART_BASE: AtomicUsize = AtomicUsize::new(0);
-/// Size of the UART's `reg` window.
+/// The UART's physical base and the size of its `reg` window, from the
+/// device tree.
+static UART_PHYS: AtomicUsize = AtomicUsize::new(0);
 static UART_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// Why [`init`] found no console.
@@ -45,8 +51,16 @@ pub fn init(fdt: &BootFdt) -> Result<(), ConsoleError> {
         return Err(ConsoleError::NoReg);
     }
     UART_SIZE.store(size, Relaxed);
+    UART_PHYS.store(base, Relaxed);
     UART_BASE.store(base, Relaxed);
     Ok(())
+}
+
+/// From now on the console writes through `va`, where `paging_init` has
+/// just mapped the UART. Called right after the MMU comes on, before
+/// anything prints.
+pub(crate) fn remap(va: VirtAddr) {
+    UART_BASE.store(va.as_u64() as usize, Relaxed);
 }
 
 /// Aims the console at `base` without any check, so a test can make the
@@ -56,9 +70,10 @@ pub(crate) fn set_base_unchecked(base: usize) {
     UART_BASE.store(base, Relaxed);
 }
 
-/// The console UART's MMIO window as `(base, size)`, once [`init`] succeeded.
+/// The console UART's physical MMIO window as `(base, size)`, once [`init`]
+/// succeeded.
 pub fn mmio_range() -> Option<(usize, usize)> {
-    match UART_BASE.load(Relaxed) {
+    match UART_PHYS.load(Relaxed) {
         0 => None,
         base => Some((base, UART_SIZE.load(Relaxed))),
     }

@@ -11,7 +11,7 @@ use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
 use klib::mm::buddy::{BuddyAllocator, Frame, PageBlock};
-use klib::mm::layout::{ImageLayout, LinearMap, USER_STACK_SIZE, USER_TEXT_SIZE, UserWindow};
+use klib::mm::layout::{ImageLayout, LinearMap, USER_STACK_SIZE, USER_TEXT_SIZE, UserWindow, ioremap_va};
 use klib::mm::map::MapError;
 use klib::mm::memblock::{MAX_REGIONS, Memblock, MemblockError};
 
@@ -104,17 +104,32 @@ pub enum PagingError {
 /// A known value, read back through its linear alias once the MMU is on.
 static CHECK: u64 = 0x5a5a_1234_5678_a5a5;
 
+/// The kernel's own page tables and its linear map, as `paging_init` left
+/// them (Linux: `swapper_pg_dir` and `memstart_addr`). The kernel-stack
+/// code maps into `high`; each process table shares `low`'s kernel slot.
+#[derive(Debug, Clone, Copy)]
+#[expect(dead_code, reason = "read from M4 Task 2 on (kernel_pt), and by Task 11's user tables")]
+pub(crate) struct KernelRoots {
+    pub(crate) low: PhysAddr,
+    pub(crate) high: PhysAddr,
+    pub(crate) lm: LinearMap,
+}
+
+/// Set once, by [`paging_init`].
+static KERNEL_ROOTS: SpinLock<Option<KernelRoots>> = SpinLock::new(None);
+
 /// Whether the MMU is on.
 pub fn mmu_enabled() -> bool {
     arch::mmu_enabled()
 }
 
 /// Builds the kernel page tables in pages from `memblock` and turns the
-/// MMU on (Linux: `paging_init`). Afterwards the image, the device tree,
-/// the console and the GIC (if `irq::probe` found it) work as before, at
-/// the same addresses, and all RAM is also mapped at `PAGE_OFFSET`
-/// (layout B, see `klib::mm::layout`). The user window is mapped too, in
-/// pages taken from `memblock` (M3 plan, Decision 2).
+/// MMU on (Linux: `paging_init`). Afterwards the image and the device tree
+/// work as before, at the same addresses, and all RAM is also mapped at
+/// `PAGE_OFFSET` (layout B, see `klib::mm::layout`). The console and the
+/// GIC (if `irq::probe` found it) move to their `ioremap` addresses in
+/// `TTBR1`. The user window is mapped too, in pages taken from `memblock`
+/// (M3 plan, Decision 2).
 pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     if arch::mmu_enabled() {
         return Err(PagingError::AlreadyOn);
@@ -141,6 +156,14 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     for (to, from) in ram.iter_mut().zip(memblock.memory()) {
         *to = *from;
     }
+    // Where the devices will be, worked out before the MMU comes on:
+    // afterwards nothing can print until the console has moved there.
+    let io = |r: PhysRange| ioremap_va(r.start()).ok_or(PagingError::Map(MapError::OutOfRange));
+    let uart_va = io(uart)?;
+    let gic_va = match gic {
+        Some([dist, cpu]) => Some((io(dist)?, io(cpu)?)),
+        None => None,
+    };
     let image = arch::image_layout();
     let dtb = memblock.dtb;
     // SAFETY: the MMU is off (checked above) and M2 runs one CPU. The
@@ -149,13 +172,17 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     // device tree really lies, and the devices are the console's live
     // window and the GIC that `irq::probe` found in the boot device tree.
     // The user window's pages were just reserved in this memblock for it.
-    unsafe {
+    let roots = unsafe {
         arch::enable_paging(&mut memblock.memblock, &image, dtb, &devices[..n_devices], &ram[..n], &window, &lm)
+    };
+    let (low, high) = roots.map_err(PagingError::Map)?;
+    // The MMU is on, and the devices are only in `TTBR1`: move to them
+    // before anything prints.
+    console::remap(uart_va);
+    if let Some((dist, cpu)) = gic_va {
+        irq::mark_mapped(dist, cpu);
     }
-    .map_err(PagingError::Map)?;
-    if gic.is_some() {
-        irq::mark_mapped();
-    }
+    *KERNEL_ROOTS.lock() = Some(KernelRoots { low, high, lm });
     user::set_window(window, &lm);
 
     let va = lm.phys_to_virt(PhysAddr::new(&raw const CHECK as u64));
