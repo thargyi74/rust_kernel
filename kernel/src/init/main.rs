@@ -7,13 +7,14 @@ use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
-use crate::mm::selftest::{heap_selftest, page_alloc_selftest};
+use crate::mm::selftest::{heap_selftest, kstack_selftest, page_alloc_selftest};
 use crate::pr_info;
 use crate::time::tick_common::{tick_selftest, time_init};
 use crate::usr::initramfs_data::PROGRAMS;
 use core::ops::Range;
 use foundation::boot::BootInfo;
-use foundation::mm::paging_init;
+use foundation::mm::{boot_stack_unused, paging_init};
+use klib::mm::layout::THREAD_SIZE;
 use foundation::user::{UserExit, run_user, set_syscall_handler};
 use klib::uapi::signal::signal_name;
 
@@ -85,6 +86,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
     mm_core_init(memblock, &mmu);
     page_alloc_selftest();
     heap_selftest();
+    kstack_selftest();
     // Linux: `init_IRQ`, after `mm_core_init` (`init/main.c:1049`, `:1094`).
     foundation::irq::init(&mmu).unwrap_or_else(|e| panic!("init_IRQ: {:?}", e));
     irq_selftest();
@@ -109,6 +111,8 @@ pub fn start_kernel(info: BootInfo) -> ! {
     run_init_process(fault.0, fault.1, 2);
     run_init_process(undef.0, undef.1, 3);
 
+    let used = THREAD_SIZE - boot_stack_unused();
+    pr_info!("rust_kernel: boot stack: {} of {} bytes used", used, THREAD_SIZE);
     pr_info!("rust_kernel: boot OK, powering off");
     foundation::power::power_off()
 }

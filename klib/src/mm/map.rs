@@ -73,6 +73,8 @@ pub enum MapError {
     /// Two boot mappings would share the page at `pa` with different
     /// attributes, or the UART lies in RAM.
     Overlap { pa: u64 },
+    /// `unmap` found no page mapped at `va`.
+    NotMapped { va: u64 },
     /// A user mapping of device memory: EL0 never gets device registers.
     UserDevice,
     /// A page behind the user window is not inside one RAM range.

@@ -12,10 +12,14 @@
  * (Linux: SEGMENT_ALIGN). The symbols below feed image_layout().
  *
  * Since M3 the boot stack has a guard: at least one unmapped page lies
- * between __data_end and __stack_bottom. The stack is aligned to twice its
- * size (Linux: THREAD_ALIGN = 2 * THREAD_SIZE), so bit 16 of every sp
- * inside it is 0, and bit 16 of an sp in the 64 KiB below it is 1. The
- * vector slots in entry.rs test that bit, as Linux's kernel_ventry does.
+ * between __data_end and __stack_bottom. Since M4 it is a kernel stack like
+ * every other: THREAD_SIZE (64 KiB, see klib::mm::layout::THREAD_SHIFT) long
+ * and aligned to THREAD_ALIGN, twice its size (Linux: memory.h, VMAP_STACK).
+ * So bit THREAD_SHIFT (16) of every sp inside it is 0, and bit 16 of an sp
+ * in the 64 KiB below it is 1. The vector slots in entry.rs test that bit,
+ * as Linux's kernel_ventry does.
+ * The three ASSERTs below must match klib::mm::layout::THREAD_*; paging_init
+ * checks the stack again at boot.
  */
 ENTRY(_start)
 
@@ -57,11 +61,12 @@ SECTIONS
     /* Boot stack: outside .bss so zeroing .bss cannot erase it. */
     .stack (NOLOAD) : ALIGN(0x20000) {
         __stack_bottom = .;
-        . += 0x10000;           /* 64 KiB */
+        . += 0x10000;           /* THREAD_SIZE, 64 KiB */
         __stack_top = .;
     }
     ASSERT(__stack_bottom - __data_end >= 4096, "no guard page below the boot stack")
-    ASSERT(__stack_bottom % 0x20000 == 0, "the boot stack must be aligned to twice its size")
+    ASSERT(__stack_bottom % 0x20000 == 0, "the boot stack must be aligned to THREAD_ALIGN, twice its size")
+    ASSERT(__stack_top - __stack_bottom == 0x10000, "the boot stack must be THREAD_SIZE long")
 
     . = ALIGN(4096);
     __image_end = .;

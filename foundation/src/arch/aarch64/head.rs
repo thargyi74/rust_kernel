@@ -29,6 +29,16 @@ global_asm!(
     "    adrp    x1, __stack_top",
     "    add     x1, x1, :lo12:__stack_top",
     "    mov     sp, x1",
+    // Paint the boot stack, so `boot_stack_unused` can tell how deep it
+    // got. Plain `stp` stores: the MMU is off, where `dc zva` faults.
+    "    adrp    x1, __stack_bottom",
+    "    add     x1, x1, :lo12:__stack_bottom",
+    "    adrp    x2, __stack_top",
+    "    add     x2, x2, :lo12:__stack_top",
+    "    ldr     x3, ={STACK_PAINT}",
+    "4:  stp     x3, x3, [x1], #16",
+    "    cmp     x1, x2",
+    "    b.lo    4b",
     // Zero .bss 8 bytes at a time (kernel.ld aligns both ends to 16).
     // The stack lives in its own section, so this does not erase it.
     "    adrp    x1, __bss_start",
@@ -47,4 +57,5 @@ global_asm!(
     "3:  wfe",
     "    b       3b",
     ".ltorg",
+    STACK_PAINT = const crate::mm::kstack::STACK_PAINT,
 );

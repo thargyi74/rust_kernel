@@ -73,6 +73,37 @@ pub(crate) fn sync_icache(start: u64, len: u64) {
     unsafe { asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
+/// Makes a new valid table entry visible to the table walker before the
+/// next access (Linux `emit_pte_barriers`, `asm/pgtable.h:43-60`): the
+/// `dsb` orders the store before later walks, the `isb` drops any
+/// "invalid" translation already in the pipeline.
+pub(crate) fn pte_barrier() {
+    // SAFETY: barriers only; they change no memory and no register.
+    unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+}
+
+/// Flushes the TLB for every page of `[start, start + size)` of the
+/// kernel's `TTBR1` half, after their entries were cleared (Linux
+/// `flush_tlb_kernel_range`, `asm/tlbflush.h:651-670`). Linux uses
+/// `vaale1is`, last level only; `vaae1is` also drops walk-cache entries,
+/// so it is never weaker. The operand is `VA[55:12]` in bits 43:0, as
+/// `__TLBI_VADDR` builds it (`tlbflush.h:50-56`).
+pub(crate) fn flush_tlb_kernel_range(start: u64, size: u64) {
+    // SAFETY: a barrier; it changes no memory.
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+    let mut va = start & !(klib::mm::addr::PAGE_SIZE - 1);
+    let end = start.saturating_add(size);
+    while va < end {
+        let op = (va >> 12) & ((1 << 44) - 1);
+        // SAFETY: a TLB invalidate by address drops cached translations
+        // only; the next access walks the tables again.
+        unsafe { asm!("tlbi vaae1is, {}", in(reg) op, options(nostack, preserves_flags)) };
+        va += klib::mm::addr::PAGE_SIZE;
+    }
+    // SAFETY: barriers: wait for the invalidates, then refetch.
+    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+}
+
 /// A breakpoint with immediate 0x123, for the `fault` scenario.
 #[cfg(feature = "test-hooks")]
 pub(crate) fn breakpoint() {

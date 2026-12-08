@@ -11,11 +11,17 @@ use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
 use klib::mm::buddy::{BuddyAllocator, Frame, PageBlock};
-use klib::mm::layout::{ImageLayout, LinearMap, USER_STACK_SIZE, USER_TEXT_SIZE, UserWindow, ioremap_va};
+use klib::mm::layout::{
+    ImageLayout, LinearMap, THREAD_ALIGN, THREAD_SIZE, USER_STACK_SIZE, USER_TEXT_SIZE, UserWindow, ioremap_va,
+};
 use klib::mm::map::MapError;
 use klib::mm::memblock::{MAX_REGIONS, Memblock, MemblockError};
 
 pub mod heap;
+mod kernel_pt;
+pub mod kstack;
+
+pub use kernel_pt::kernel_translate;
 
 /// Set once the boot memblock exists. Only a plain load and store, because
 /// it runs with the MMU off; that is enough with one CPU and no interrupts.
@@ -99,6 +105,9 @@ pub enum PagingError {
     AlreadyOn,
     /// The boot memblock has no pages left for the user window.
     NoUserMemory,
+    /// The boot stack is not `THREAD_SIZE` long and `THREAD_ALIGN`-aligned,
+    /// so the entry code's overflow check would not work on it.
+    BadBootStack,
 }
 
 /// A known value, read back through its linear alias once the MMU is on.
@@ -108,7 +117,6 @@ static CHECK: u64 = 0x5a5a_1234_5678_a5a5;
 /// them (Linux: `swapper_pg_dir` and `memstart_addr`). The kernel-stack
 /// code maps into `high`; each process table shares `low`'s kernel slot.
 #[derive(Debug, Clone, Copy)]
-#[expect(dead_code, reason = "read from M4 Task 2 on (kernel_pt), and by Task 11's user tables")]
 pub(crate) struct KernelRoots {
     pub(crate) low: PhysAddr,
     pub(crate) high: PhysAddr,
@@ -117,6 +125,19 @@ pub(crate) struct KernelRoots {
 
 /// Set once, by [`paging_init`].
 static KERNEL_ROOTS: SpinLock<Option<KernelRoots>> = SpinLock::new(None);
+
+/// The kernel's roots.
+///
+/// # Panics
+///
+/// Before `paging_init`: nothing that needs them (a page, a kernel stack)
+/// can exist yet.
+pub(crate) fn kernel_roots() -> KernelRoots {
+    match *KERNEL_ROOTS.lock() {
+        Some(roots) => roots,
+        None => panic!("kernel page tables used before paging_init"),
+    }
+}
 
 /// Whether the MMU is on.
 pub fn mmu_enabled() -> bool {
@@ -133,6 +154,10 @@ pub fn mmu_enabled() -> bool {
 pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     if arch::mmu_enabled() {
         return Err(PagingError::AlreadyOn);
+    }
+    let stack = arch::image_layout().stack;
+    if stack.size() != THREAD_SIZE || !stack.start().is_aligned(THREAD_ALIGN) {
+        return Err(PagingError::BadBootStack);
     }
     let (base, size) = console::mmio_range().ok_or(PagingError::NoConsole)?;
     let uart = PhysRange::new(PhysAddr::new(base as u64), size as u64).ok_or(PagingError::NoConsole)?;
@@ -199,6 +224,18 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
 /// Where the kernel image lies, from the linker (for the `Memory:` line).
 pub fn image_layout() -> ImageLayout {
     arch::image_layout()
+}
+
+/// Bytes at the bottom of the boot stack never used so far: `head.rs`
+/// painted it with `kstack::STACK_PAINT` before the first Rust code ran.
+pub fn boot_stack_unused() -> u64 {
+    let stack = arch::image_layout().stack;
+    // SAFETY: the boot stack lies in the image, identity-mapped read-write
+    // in `TTBR0` (and the MMU is off before `paging_init`, where the
+    // address is the memory). The linker aligns it to `THREAD_ALIGN`, so to
+    // 8 bytes. It is the live stack: `painted_bytes` reads it word by word,
+    // volatile, and makes no reference.
+    unsafe { kstack::painted_bytes(stack.start().as_u64() as usize as *const u64, stack.size()) }
 }
 
 /// The page allocator, once [`init_page_allocator`] has run (Linux: the

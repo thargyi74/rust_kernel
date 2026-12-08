@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arch;
+pub mod bitmap;
 pub mod drivers;
 pub mod fdt;
 pub mod mm;

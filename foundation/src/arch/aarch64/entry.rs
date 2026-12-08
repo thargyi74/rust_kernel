@@ -84,9 +84,10 @@ unsafe impl Sync for KernelContext {}
 static KERNEL_CONTEXT: KernelContext =
     KernelContext(UnsafeCell::new(CpuContext { regs: [0; 10], fp: 0, sp: 0, pc: 0 }));
 
-/// log2 of twice the boot stack's size (Linux: `THREAD_SHIFT`). kernel.ld
-/// aligns the 64 KiB stack to 128 KiB, so this bit of a valid `sp` is 0.
-const STACK_SHIFT: u32 = 16;
+/// Linux's `THREAD_SHIFT`: every kernel stack, the boot stack too, is
+/// `THREAD_SIZE` long and aligned to twice that, so this bit of a valid
+/// `sp` is 0.
+const STACK_SHIFT: u32 = klib::mm::layout::THREAD_SHIFT;
 
 /// The size of the stack that reports a stack overflow.
 const OVERFLOW_STACK_SIZE: usize = 16 * 1024;

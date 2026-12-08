@@ -245,6 +245,60 @@ fn set_leaf(
     Ok(())
 }
 
+/// Takes the pages `[va, va + size)` out of the tables under `root`: clears
+/// their level-3 entries (Linux: `vunmap_range_noflush`, `mm/vmalloc.c`).
+///
+/// Every page must be mapped by a level-3 entry: a block gives
+/// `BreakBeforeMake`, and an unmapped page gives `NotMapped`, each at the
+/// first such page. On an error nothing is cleared: all pages are checked
+/// first. No table is freed, so the area's tables stay for the next
+/// mapping. The caller flushes the TLB for the range, then frees the pages.
+pub fn unmap(mem: &mut impl TableMemory, root: PhysAddr, va: VirtAddr, size: u64) -> Result<(), MapError> {
+    if !(va.as_u64() | size).is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::Misaligned);
+    }
+    if size == 0 {
+        return Ok(());
+    }
+    let last = va.as_u64().checked_add(size - 1).ok_or(MapError::OutOfRange)?;
+    if last >> 48 != va.as_u64() >> 48 {
+        return Err(MapError::OutOfRange);
+    }
+    let page = |i: u64| VirtAddr::new(va.as_u64() + i * PAGE_SIZE).ok_or(MapError::OutOfRange);
+    let pages = size / PAGE_SIZE;
+    for i in 0..pages {
+        page_slot(mem, root, page(i)?)?;
+    }
+    for i in 0..pages {
+        let (table, index) = page_slot(mem, root, page(i)?)?;
+        mem.table_mut(table)[index] = 0;
+    }
+    Ok(())
+}
+
+/// The table and index of the level-3 entry that maps `va` under `root`.
+/// `NotMapped` if any entry on the way, or the page entry, is not valid;
+/// `BreakBeforeMake` if a block maps `va`.
+fn page_slot(mem: &impl TableMemory, root: PhysAddr, va: VirtAddr) -> Result<(PhysAddr, usize), MapError> {
+    let not_mapped = MapError::NotMapped { va: va.as_u64() };
+    let mut table = root;
+    for level in 0..PAGE_LEVEL {
+        let entry = mem.table(table)[index(va, level)];
+        if entry & PTE_VALID == 0 {
+            return Err(not_mapped);
+        }
+        if entry & PTE_TYPE_MASK != PTE_TYPE_TABLE_OR_PAGE {
+            return Err(MapError::BreakBeforeMake { va: va.as_u64() });
+        }
+        table = PhysAddr::new(entry & PTE_ADDR_MASK);
+    }
+    let i = index(va, PAGE_LEVEL);
+    match mem.table(table)[i] & PTE_TYPE_MASK {
+        PTE_TYPE_TABLE_OR_PAGE => Ok((table, i)),
+        _ => Err(not_mapped),
+    }
+}
+
 /// The physical address `va` maps to under `root`, and the leaf descriptor
 /// that maps it. `None` if `va` is not mapped. Only VA bits 47:12 choose
 /// the entries; the caller picks the root for the half `va` is in.
@@ -601,5 +655,70 @@ mod tests {
             translate(&t, root, va(0xffff_0000_4000_0010)).map(|x| x.0),
             Some(PhysAddr::new(0x4000_0010))
         );
+    }
+
+    /// Maps `n` pages at `va`, one page apart, read-write, from `pa`.
+    fn map_pages(t: &mut VecTables, root: PhysAddr, va_: u64, pa: u64, n: u64) {
+        let m = Mapping { va: va(va_), pa: PhysAddr::new(pa), size: n * PAGE_SIZE, attrs: RW };
+        map(t, root, &m).unwrap();
+    }
+
+    #[test]
+    fn unmap_clears_pages_and_keeps_tables() {
+        let mut t = VecTables::new(None);
+        let root = t.alloc_table().unwrap();
+        let base = 0xffff_8000_0000_0000;
+        map_pages(&mut t, root, base, 0x4000_0000, 4);
+        let used = t.tables_used();
+        assert_eq!(unmap(&mut t, root, va(base), 4 * PAGE_SIZE), Ok(()));
+        for i in 0..4 {
+            assert_eq!(translate(&t, root, va(base + i * PAGE_SIZE)), None, "page {i}");
+        }
+        assert_eq!(t.tables_used(), used, "no table is freed or made");
+        // The tables stay, so the pages can be mapped again.
+        map_pages(&mut t, root, base, 0x4001_0000, 4);
+        assert_eq!(t.tables_used(), used);
+        assert_eq!(translate(&t, root, va(base)).map(|x| x.0), Some(PhysAddr::new(0x4001_0000)));
+    }
+
+    #[test]
+    fn unmap_of_a_hole_changes_nothing() {
+        let mut t = VecTables::new(None);
+        let root = t.alloc_table().unwrap();
+        let base = 0xffff_8000_0000_0000;
+        map_pages(&mut t, root, base, 0x4000_0000, 1);
+        map_pages(&mut t, root, base + 2 * PAGE_SIZE, 0x4000_2000, 1);
+        assert_eq!(
+            unmap(&mut t, root, va(base), 3 * PAGE_SIZE),
+            Err(MapError::NotMapped { va: base + PAGE_SIZE })
+        );
+        assert_eq!(translate(&t, root, va(base)).map(|x| x.0), Some(PhysAddr::new(0x4000_0000)));
+        assert!(translate(&t, root, va(base + 2 * PAGE_SIZE)).is_some());
+        // No table at all for the range is the same error.
+        assert_eq!(unmap(&mut t, root, va(0x1000), PAGE_SIZE), Err(MapError::NotMapped { va: 0x1000 }));
+    }
+
+    #[test]
+    fn unmap_inside_a_block_is_refused() {
+        let mut t = VecTables::new(None);
+        let root = t.alloc_table().unwrap();
+        map(&mut t, root, &identity(0x4000_0000, SZ_2M, RW)).unwrap();
+        assert_eq!(
+            unmap(&mut t, root, va(0x4000_1000), PAGE_SIZE),
+            Err(MapError::BreakBeforeMake { va: 0x4000_1000 })
+        );
+        assert!(translate(&t, root, va(0x4000_1000)).is_some());
+    }
+
+    #[test]
+    fn unmap_checks_its_arguments() {
+        let mut t = VecTables::new(None);
+        let root = t.alloc_table().unwrap();
+        map_pages(&mut t, root, 0x4000_0000, 0x4000_0000, 1);
+        assert_eq!(unmap(&mut t, root, va(0x4000_0800), PAGE_SIZE), Err(MapError::Misaligned));
+        assert_eq!(unmap(&mut t, root, va(0x4000_0000), 0x800), Err(MapError::Misaligned));
+        assert_eq!(unmap(&mut t, root, va(0x4000_0000), 0), Ok(()));
+        assert_eq!(unmap(&mut t, root, va(0x0000_ffff_ffff_f000), 2 * PAGE_SIZE), Err(MapError::OutOfRange));
+        assert!(translate(&t, root, va(0x4000_0000)).is_some());
     }
 }

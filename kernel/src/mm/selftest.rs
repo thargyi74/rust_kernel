@@ -8,7 +8,10 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use foundation::mm::{Pages, alloc_pages, free_pages, nr_free_pages};
+use foundation::mm::kstack::KernelStack;
+use foundation::mm::{Pages, alloc_pages, free_pages, kernel_translate, nr_free_pages};
+use klib::mm::addr::VirtAddr;
+use klib::mm::layout::{THREAD_ALIGN, THREAD_SIZE};
 use klib::mm::buddy::MAX_PAGE_ORDER;
 use klib::prandom::XorShift64;
 
@@ -97,4 +100,27 @@ pub fn heap_selftest() {
     assert_eq!(&*al as *const Aligned as usize % 4096, 0, "heap self-test: Box alignment");
     assert_eq!(al.0[15], 1);
     pr_info!("rust_kernel: heap self-test OK");
+}
+
+/// Checks a vmapped kernel stack: its size and alignment, the unmapped
+/// guard below it, its paint, and that dropping it gives every page back.
+pub fn kstack_selftest() {
+    // The first stack makes the area's page tables, which stay. After it,
+    // a stack costs only its own pages.
+    drop(KernelStack::new().expect("kernel stack self-test: no stack"));
+    let before = nr_free_pages();
+    let stack = KernelStack::new().expect("kernel stack self-test: no stack");
+    let (bottom, top) = (stack.bottom(), stack.top());
+    assert_eq!(top - bottom, THREAD_SIZE, "kernel stack self-test: size");
+    assert_eq!(bottom % THREAD_ALIGN, 0, "kernel stack self-test: alignment");
+    let va = |a: u64| VirtAddr::new(a).expect("kernel stack self-test: bad address");
+    assert!(kernel_translate(va(bottom)).is_some(), "kernel stack self-test: bottom not mapped");
+    assert!(kernel_translate(va(top - 8)).is_some(), "kernel stack self-test: top not mapped");
+    assert!(kernel_translate(va(bottom - 4096)).is_none(), "kernel stack self-test: guard page mapped");
+    assert_eq!(stack.unused_bytes(), THREAD_SIZE, "kernel stack self-test: not painted");
+    assert!(nr_free_pages() < before, "kernel stack self-test: no pages taken");
+    drop(stack);
+    assert!(kernel_translate(va(bottom)).is_none(), "kernel stack self-test: still mapped after drop");
+    assert_eq!(nr_free_pages(), before, "kernel stack self-test: pages not given back");
+    pr_info!("rust_kernel: kernel stack self-test OK");
 }

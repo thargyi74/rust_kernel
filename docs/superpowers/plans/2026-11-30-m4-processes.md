@@ -52,6 +52,7 @@
   7. Kernel stacks are 16 KiB, vmapped in `TTBR1` with a guard page, aligned to 32 KiB. There is one 16 KiB IRQ stack.
   8. Two spinning programs check `x19`–`x28` and `TPIDR_EL0` across ticks.
   9. `init` calls `reboot(POWER_OFF)`. If `init` exits, the kernel panics.
+- 2026-12-08, during Part 1 (Task 2): **kernel stacks are 64 KiB, `THREAD_SHIFT = 16`**, not 16 KiB. The boot stack's paint showed that the debug build uses 46,720 bytes, most of it in `memblock_init` before the MMU is on, where an overflow is silent. Decision 3's 32 KiB fallback is too small too. The user chose this over 32 KiB with `opt-level = 1` (22,832 bytes used, but the atomic check would need rework) and over keeping 16 KiB (memblock in static memory). Where this plan says 16 KiB for a kernel or IRQ stack, read `THREAD_SIZE`.
 - 2026-11-30, smaller choices (the user did not object): the list at the end of the note.
   - PIDs count up from 1 and are never reused.
   - The M3 programs become ELF programs that `init` runs.
@@ -152,7 +153,7 @@ Every Global Constraint of the main plan, the M2 plan and the M3 plan still appl
   - `TASK_SIZE = 0x4000_0000`: user space is `[0, 1 GiB)`, `L1` slot 0 of `TTBR0`;
   - the kernel slot is `[0x4000_0000, 0x8000_0000)`, `L1` slot 1. The image and the DTB must lie in it;
   - `STACK_TOP = TASK_SIZE`, and the user stack VMA is `STACK_SIZE = 0x1_0000`;
-  - `THREAD_SHIFT = 14`, `THREAD_SIZE = 1 << 14`, `THREAD_ALIGN = 2 * THREAD_SIZE` (`memory.h:115-138`). The fallback is `THREAD_SHIFT = 15` (Decision 3);
+  - `THREAD_SHIFT = 16` (the user, 2026-12-08; Linux uses 14), `THREAD_SIZE = 1 << THREAD_SHIFT`, `THREAD_ALIGN = 2 * THREAD_SIZE` (`memory.h:115-138`);
   - kernel stacks: `KSTACK_START = 0xffff_8000_0000_0000`, `KSTACK_SLOTS = 1024`. Slot `i`'s stack is `[KSTACK_START + i * THREAD_ALIGN, + THREAD_SIZE)`. The `THREAD_SIZE` above each stack is never mapped;
   - devices: `IOREMAP_START = 0xffff_c000_0000_0000`, `IOREMAP_PA_LIMIT = 1 << 40`.
 - **What a process table shares:**

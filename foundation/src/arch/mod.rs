@@ -17,6 +17,6 @@ pub const NAME: &str = imp::NAME;
 pub(crate) use imp::{enable_paging, halt, image_layout, mmu_enabled, system_off};
 pub(crate) use imp::{irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wfi};
 pub(crate) use imp::{read_cntfrq, read_cntkctl, read_cntv_ctl, read_cntvct, write_cntkctl, write_cntv_ctl, write_cntv_cval};
-pub(crate) use imp::{enter_user, sync_icache};
+pub(crate) use imp::{enter_user, flush_tlb_kernel_range, pte_barrier, sync_icache};
 #[cfg(feature = "test-hooks")]
 pub(crate) use imp::breakpoint;

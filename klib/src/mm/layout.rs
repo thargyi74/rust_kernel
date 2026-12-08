@@ -39,7 +39,13 @@ pub const STACK_SIZE: u64 = 0x1_0000;
 /// Kernel stacks are `THREAD_SIZE` bytes, aligned to `THREAD_ALIGN`, so an
 /// overflow into the unmapped `THREAD_SIZE` below shows in `sp` bit
 /// `THREAD_SHIFT` (`memory.h:115-138`, with `VMAP_STACK`).
-pub const THREAD_SHIFT: u32 = 14;
+///
+/// Linux uses 14 (16 KiB; 15 with KASAN). Ours is 16 (64 KiB), the user's
+/// choice on 2026-12-08: our unoptimised debug build uses 46,720 bytes of
+/// the boot stack, most of it in `memblock_init` before the MMU is on,
+/// where no guard page catches an overflow. Every kernel stack has this
+/// size, because one `tbnz` bit checks them all.
+pub const THREAD_SHIFT: u32 = 16;
 pub const THREAD_SIZE: u64 = 1 << THREAD_SHIFT;
 pub const THREAD_ALIGN: u64 = 2 * THREAD_SIZE;
 
@@ -783,7 +789,7 @@ mod tests {
     #[test]
     fn kstack_base_values() {
         assert_eq!(kstack_base(0).map(|v| v.as_u64()), Some(0xffff_8000_0000_0000));
-        assert_eq!(kstack_base(1).map(|v| v.as_u64()), Some(0xffff_8000_0000_8000));
+        assert_eq!(kstack_base(1).map(|v| v.as_u64()), Some(0xffff_8000_0000_0000 + THREAD_ALIGN));
         assert_eq!(kstack_base(KSTACK_SLOTS), None);
     }
 

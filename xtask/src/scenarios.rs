@@ -37,6 +37,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "K/524288K available",
                 "rust_kernel: page allocator self-test OK",
                 "rust_kernel: heap self-test OK",
+                "rust_kernel: kernel stack self-test OK",
                 "rust_kernel: irq self-test OK (SGI 15)",
                 // The frequency is not pinned: QEMU picks it.
                 "arch_timer: cp15 timer running at ",
@@ -59,6 +60,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "undef: running an undefined instruction",
                 "undef[3]: unhandled exception: undefined instruction",
                 "rust_kernel: undef[3] killed by signal 4 (SIGILL)",
+                "rust_kernel: boot stack: ",
                 "rust_kernel: boot OK, powering off",
             ],
             must_not_contain: &[
