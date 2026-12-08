@@ -344,6 +344,20 @@ global_asm!(
     "    bl      handle_bad_stack",
     "    b       .",
     //
+    // `__call_on_irq_stack(arg, f, stack_top)` (`call_on_irq_stack`,
+    // `entry.S:868-896`, without the shadow call stack and the DAIF steps:
+    // our IRQ handlers run with all of DAIF masked). A frame record keeps
+    // lr, and x29 (callee-saved) keeps the old sp across the call.
+    ".global __call_on_irq_stack",
+    "__call_on_irq_stack:",
+    "    stp     x29, x30, [sp, #-16]!",
+    "    mov     x29, sp",
+    "    mov     sp, x2",
+    "    blr     x1",
+    "    mov     sp, x29",
+    "    ldp     x29, x30, [sp], #16",
+    "    ret",
+    //
     // The overflow stack, in .bss (Linux: `overflow_stack`, 4 KiB,
     // `memory.h:142`; our debug-build panic path needs more).
     ".section .bss.overflow_stack, \"aw\", %nobits",
@@ -378,6 +392,8 @@ unsafe extern "C" {
     /// The assembly above: starts the user program whose first frame is
     /// `frame`, and returns when the EL0 sync handler ends the run.
     fn __run_user(frame: *const PtRegs);
+    /// The assembly above: runs `f(arg)` with `sp = stack_top`.
+    fn __call_on_irq_stack(arg: u64, f: extern "C" fn(u64), stack_top: u64);
     /// The table above.
     static vectors: u8;
     /// The overflow stack above: its lowest byte and one past its top.
@@ -389,6 +405,32 @@ unsafe extern "C" {
 pub(crate) fn overflow_stack_range() -> (u64, u64) {
     // Taking the address of an extern static is safe; we never read through it.
     ((&raw const overflow_stack) as u64, (&raw const overflow_stack_top) as u64)
+}
+
+/// Runs `f(arg)` on the stack whose top is `stack_top`, then returns to
+/// the current stack (Linux `call_on_irq_stack`, `entry.S:868-896`).
+///
+/// # Safety
+///
+/// - `stack_top` is the 16-byte aligned top of a mapped kernel stack
+///   (`THREAD_SIZE` long and `THREAD_ALIGN` aligned, so the entry code's
+///   overflow check works on it) that nothing else uses while `f` runs.
+/// - Interrupts are masked, and stay so until this returns, so no second
+///   interrupt can start on the same stack.
+pub(crate) unsafe fn call_on_irq_stack(arg: u64, f: extern "C" fn(u64), stack_top: u64) {
+    // SAFETY: the caller vouches for the stack and the masked interrupts.
+    // The call follows the C ABI: `__call_on_irq_stack` saves fp and lr in
+    // a frame record on this stack, keeps the old sp in x29 (callee-saved,
+    // so `f` preserves it) and restores both before it returns.
+    unsafe { __call_on_irq_stack(arg, f, stack_top) }
+}
+
+/// The current stack pointer.
+pub(crate) fn current_sp() -> u64 {
+    let sp: u64;
+    // SAFETY: reading sp has no side effects and touches no memory.
+    unsafe { asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    sp
 }
 
 /// Points `VBAR_EL1` at the table (Linux: `msr vbar_el1` in `head.S:225`).

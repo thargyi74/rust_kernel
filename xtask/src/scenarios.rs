@@ -38,7 +38,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: page allocator self-test OK",
                 "rust_kernel: heap self-test OK",
                 "rust_kernel: kernel stack self-test OK",
-                "rust_kernel: irq self-test OK (SGI 15)",
+                "rust_kernel: irq self-test OK (SGI 15, on the IRQ stack)",
                 // The frequency is not pinned: QEMU picks it.
                 "arch_timer: cp15 timer running at ",
                 "MHz (virt).",
@@ -201,6 +201,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: MMU on",
                 "Insufficient stack space to handle exception!",
                 "Task stack:     [0x",
+                "IRQ stack:      [0x",
                 "Kernel panic - not syncing: kernel stack overflow",
             ],
             must_not_contain: &["boot OK"],

@@ -128,7 +128,7 @@ extern "C" fn el1h_64_sync_handler(regs: &mut PtRegs) {
 /// `ret_to_kernel`, with DAIF still masked.
 #[unsafe(no_mangle)]
 extern "C" fn el1h_64_irq_handler(_regs: &mut PtRegs) {
-    crate::irq::handle_irq(false)
+    crate::irq::do_interrupt_handler(false)
 }
 
 /// A synchronous exception from user mode (`el0t_64_sync_handler`,
@@ -208,7 +208,7 @@ fn local_daif_mask() {
 /// still masked.
 #[unsafe(no_mangle)]
 extern "C" fn el0t_64_irq_handler(_regs: &mut PtRegs) {
-    crate::irq::handle_irq(true)
+    crate::irq::do_interrupt_handler(true)
 }
 
 /// The names of Linux's `UNHANDLED(el, regsize, vector)` handlers
@@ -242,7 +242,7 @@ extern "C" fn unhandled_handler(regs: &mut PtRegs, vector: u64) -> ! {
 
 /// The kernel `sp` ran into the guard page (`handle_bad_stack` →
 /// `panic_bad_stack`, `traps.c:903-929`). Reached from `__bad_stack`, on the
-/// overflow stack. There is no IRQ stack yet, so there is no IRQ-stack line.
+/// overflow stack. The IRQ stack is `[0..0]` before `irq::init`.
 #[unsafe(no_mangle)]
 extern "C" fn handle_bad_stack(regs: &mut PtRegs) -> ! {
     fatal_enter();
@@ -258,6 +258,8 @@ extern "C" fn handle_bad_stack(regs: &mut PtRegs) -> ! {
         task.start().as_u64(),
         task.end().as_u64()
     );
+    let (irq_start, irq_end) = crate::irq::irq_stack();
+    let _ = writeln!(Console, "IRQ stack:      [0x{irq_start:016x}..0x{irq_end:016x}]");
     let _ = writeln!(Console, "Overflow stack: [0x{ovf_start:016x}..0x{ovf_end:016x}]");
     show_regs(regs);
     panic!("kernel stack overflow")

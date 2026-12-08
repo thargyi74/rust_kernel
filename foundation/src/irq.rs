@@ -16,6 +16,7 @@ use crate::boot::BootFdt;
 use crate::console::Console;
 use crate::drivers::irqchip::gic::Gic;
 use crate::mm::MmuOn;
+use crate::mm::kstack::KernelStack;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::drivers::irqchip::gic::{GicError, find_gicv2, intid, sgi_to_self};
@@ -74,6 +75,8 @@ pub enum IrqError {
     BadIrq(u32),
     /// The INTID already has a handler.
     Busy(u32),
+    /// No kernel stack was left for the IRQ stack.
+    NoIrqStack,
 }
 
 const UNKNOWN: u8 = 0;
@@ -100,6 +103,12 @@ static HANDLERS: [AtomicUsize; NR_IRQS as usize] = [const { AtomicUsize::new(0) 
 /// Interrupts taken from user mode. One writer, the IRQ path, which runs
 /// with interrupts masked: a load and a store.
 static IRQS_FROM_USER: AtomicU64 = AtomicU64::new(0);
+
+/// The IRQ stack's bottom and top (Linux: the per-CPU `irq_stack_ptr`),
+/// both 0 until [`init`]. Written once, before interrupts can arrive, and
+/// read without a lock.
+static IRQ_STACK_BOTTOM: AtomicU64 = AtomicU64::new(0);
+static IRQ_STACK_TOP: AtomicU64 = AtomicU64::new(0);
 
 /// Finds the GICv2 in the boot device tree and remembers its ranges, for
 /// `paging_init` to map. It takes a [`BootFdt`] because the ranges become
@@ -155,10 +164,16 @@ fn gic(state: u8) -> Option<Gic> {
         .then(|| Gic { dist: GICD_VIRT.load(Relaxed), cpu: GICC_VIRT.load(Relaxed) })
 }
 
-/// Sets up the GIC's distributor and this CPU's interface (Linux
-/// `init_IRQ` → `gic_of_init`). Every interrupt starts disabled.
+/// Allocates the IRQ stack (Linux `init_irq_stacks`), then sets up the
+/// GIC's distributor and this CPU's interface (Linux `init_IRQ` →
+/// `gic_of_init`). Every interrupt starts disabled.
 pub fn init(_mmu: &MmuOn) -> Result<(), IrqError> {
     let gic = gic(MAPPED).ok_or(IrqError::NotProbed)?;
+    let stack = KernelStack::new().ok_or(IrqError::NoIrqStack)?;
+    IRQ_STACK_BOTTOM.store(stack.bottom(), Relaxed);
+    IRQ_STACK_TOP.store(stack.top(), Relaxed);
+    // The IRQ stack is never freed, as in Linux.
+    core::mem::forget(stack);
     gic.dist_init();
     gic.cpu_init();
     STATE.store(UP, Relaxed);
@@ -202,6 +217,39 @@ pub fn irqs_from_user() -> u64 {
     IRQS_FROM_USER.load(Relaxed)
 }
 
+/// The IRQ stack as `(bottom, top)`; `(0, 0)` before [`init`].
+pub fn irq_stack() -> (u64, u64) {
+    (IRQ_STACK_BOTTOM.load(Relaxed), IRQ_STACK_TOP.load(Relaxed))
+}
+
+/// The current stack pointer, so a test can tell which stack it runs on.
+pub fn current_sp() -> u64 {
+    arch::current_sp()
+}
+
+/// The interrupt entry from both vectors (Linux `do_interrupt_handler`,
+/// `entry-common.c:174-182`): [`handle_irq`] on the IRQ stack, unless this
+/// already runs there, or there is no IRQ stack yet.
+pub(crate) fn do_interrupt_handler(from_user: bool) {
+    let (bottom, top) = irq_stack();
+    let sp = arch::current_sp();
+    if top == 0 || (bottom..top).contains(&sp) {
+        handle_irq(from_user);
+        return;
+    }
+    // SAFETY: `top` is the top of the IRQ stack, a `KernelStack` that
+    // `init` made and never frees: mapped, `THREAD_SIZE` long,
+    // `THREAD_ALIGN` aligned, and used by nothing else, because this runs
+    // only from the IRQ vectors with all of DAIF masked (no nesting), and
+    // `sp` is not on it.
+    unsafe { arch::call_on_irq_stack(u64::from(from_user), irq_on_stack, top) }
+}
+
+/// [`handle_irq`] in the shape `call_on_irq_stack` calls.
+extern "C" fn irq_on_stack(from_user: u64) {
+    handle_irq(from_user != 0)
+}
+
 /// The handler installed for `intid`, if any.
 fn handler(intid: u32) -> Option<fn()> {
     let addr = HANDLERS.get(intid as usize)?.load(Relaxed);
@@ -222,7 +270,7 @@ fn handler(intid: u32) -> Option<fn()> {
 /// It runs with all of DAIF masked, as the exception left it, and never
 /// unmasks: `kernel_exit` relies on that. It takes no lock and allocates
 /// nothing, so it cannot wait on the code it interrupted.
-pub(crate) fn handle_irq(from_user: bool) {
+fn handle_irq(from_user: bool) {
     if from_user {
         IRQS_FROM_USER.store(IRQS_FROM_USER.load(Relaxed) + 1, Relaxed);
     }
