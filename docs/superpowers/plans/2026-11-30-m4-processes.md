@@ -64,7 +64,7 @@
   - Native execution, commits on `main`;
   - the sealed `BootFdt` rule.
 
-**Proposed by Claude, not yet confirmed.** Each one is cheap to change before its task runs.
+**Proposed by Claude, confirmed by the user on 2026-12-08** (all 18, unchanged).
 
 1. **A fixed `ioremap`.** A device at physical `pa` is mapped at `IOREMAP_START + pa`, for `pa < 2^40`. There is no allocator. Linux allocates `ioremap` space in the vmalloc area.
 2. **`TASK_SIZE` = 1 GiB.** User space is `L1` slot 0 of `TTBR0`. `STACK_TOP = TASK_SIZE`.
