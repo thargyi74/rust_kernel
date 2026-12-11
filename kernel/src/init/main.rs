@@ -3,8 +3,11 @@
 
 use crate::drivers::firmware::psci::psci_dt_init;
 use crate::kernel::irq::irq_selftest;
+use crate::kernel::pid::alloc_pid;
 use crate::kernel::sched::core::sched_init;
-use crate::kernel::sched::selftest::{context_switch_selftest, sched_selftest};
+use crate::kernel::sched::idle::cpu_startup_entry;
+use crate::kernel::sched::kernel_thread;
+use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, sched_selftest};
 use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
@@ -18,6 +21,7 @@ use foundation::boot::BootInfo;
 use foundation::mm::{boot_stack_unused, paging_init};
 use foundation::user::{UserExit, run_user, set_syscall_handler};
 use klib::mm::layout::THREAD_SIZE;
+use klib::process::INIT_PID;
 use klib::uapi::signal::signal_name;
 
 /// The first generic kernel function, called once by the architecture's boot
@@ -113,33 +117,49 @@ pub fn start_kernel(info: BootInfo) -> ! {
         foundation::task::switch_to(t);
     }
     sched_init();
-    sched_selftest();
-
-    // The user programs, one after the other. Linux runs `/sbin/init`
-    // from `kernel_init`. A fault kills only its program.
     #[cfg(not(feature = "test-nested-run"))]
     set_syscall_handler(invoke_syscall);
     #[cfg(feature = "test-nested-run")]
     set_syscall_handler(nested_run_syscall);
+    rest_init()
+}
+
+/// The end of the boot (`rest_init`, `init/main.c:681-732`): start
+/// `kernel_init` as PID 1, the first task ever made, then become the idle
+/// task. The boot stack's use is final here: idle needs little more.
+pub fn rest_init() -> ! {
+    let pid = kernel_thread(kernel_init, 0, "init").unwrap_or_else(|e| panic!("rest_init: kernel_init: {e}"));
+    if pid != INIT_PID {
+        panic!("rest_init: kernel_init got PID {pid}, not {INIT_PID}");
+    }
+    let used = THREAD_SIZE - boot_stack_unused();
+    pr_info!("rust_kernel: boot stack: {} of {} bytes used", used, THREAD_SIZE);
+    cpu_startup_entry()
+}
+
+/// PID 1 (`kernel_init`, `init/main.c:1554`): the self-tests that need
+/// tasks, then the user programs, one after the other (Linux runs
+/// `/sbin/init` here). A fault kills only its program.
+fn kernel_init(_: usize) {
+    exit_wait_selftest();
     let [hello, fault, undef] = PROGRAMS;
-    run_init_process(hello.0, hello.1, 1);
+    run_init_process(hello.0, hello.1, alloc_pid());
     let n = foundation::irq::irqs_from_user();
     if n == 0 {
         panic!("no timer interrupt arrived while hello ran at EL0");
     }
     pr_info!("rust_kernel: timer interrupts taken from EL0: {}", n);
-    run_init_process(fault.0, fault.1, 2);
-    run_init_process(undef.0, undef.1, 3);
-
-    let used = THREAD_SIZE - boot_stack_unused();
-    pr_info!("rust_kernel: boot stack: {} of {} bytes used", used, THREAD_SIZE);
+    run_init_process(fault.0, fault.1, alloc_pid());
+    run_init_process(undef.0, undef.1, alloc_pid());
+    // Last, so that its two threads do not shift the PIDs above.
+    sched_selftest();
     pr_info!("rust_kernel: boot OK, powering off");
     foundation::power::power_off()
 }
 
 /// Runs the user program `name` (Linux `run_init_process`,
 /// `init/main.c:1472-1485`) and reports how it ended. `pid` is only for the
-/// messages: there are no processes yet.
+/// messages: the program runs inside PID 1 until Task 13.
 ///
 /// A kill is reported as Linux's `arm64_show_signal` does
 /// (`traps.c:252-258`, with `__show_regs` cut down to pc, lr and sp). Linux

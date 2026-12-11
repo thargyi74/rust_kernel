@@ -3,16 +3,21 @@
 //! like the boot-time checks of `lib/locking-selftest.c`, run on the real
 //! code.
 
-use super::core::{cond_resched, current_runtime_ns, schedule, set_current_state};
+use super::core::{cond_resched, current, current_runtime_ns};
 use super::kernel_thread;
-use crate::kernel::task::TaskState;
+use crate::kernel::exit::{do_exit, kernel_wait};
+use crate::kernel::pid::TASKLIST;
+use crate::kernel::task::Pid;
 use crate::pr_info;
 use crate::time::tick_common::jiffies;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use foundation::irq::{local_irq_disable, local_irq_restore, local_irq_save};
 use foundation::sync::SpinLock;
-use foundation::task::{Thread, current, set_user_tls, switch_to, user_tls};
+use foundation::task::{Thread, set_user_tls, switch_to, user_tls};
+use klib::process::{INIT_PID, WaitFor, exit_status};
+use klib::uapi::errno::ECHILD;
 
 /// The boot thread, for thread A to switch back to.
 static IDLE: SpinLock<Option<Arc<Thread>>> = SpinLock::new(None);
@@ -29,7 +34,7 @@ const A_TLS: u64 = 0x2222;
 pub fn context_switch_selftest() {
     let flags = local_irq_save();
     set_user_tls(IDLE_TLS);
-    *IDLE.lock() = Some(current());
+    *IDLE.lock() = Some(foundation::task::current());
     let a = foundation::task::kernel_thread(thread_a, 0).unwrap_or_else(|| panic!("context switch self-test: no stack for thread A"));
     switch_to(a.clone());
     assert_eq!(A_STEP.load(Relaxed), 1, "context switch self-test: thread A did not run");
@@ -73,15 +78,20 @@ static SPIN_RUNTIME: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Runs two kernel threads that spin for `SPIN_JIFFIES` ticks of wall time,
 /// and checks that the tick and EEVDF shared the CPU between them: each
-/// got at least 40% of the total. Needs `sched_init`.
+/// got at least 40% of the total. The caller sleeps in `kernel_wait`
+/// until both have exited, and reaps them.
 pub fn sched_selftest() {
     SPIN_START.store(jiffies(), Relaxed);
+    let mut pids = [0; 2];
     for (i, name) in ["sched-a", "sched-b"].into_iter().enumerate() {
-        kernel_thread(spin, i, name).unwrap_or_else(|e| panic!("scheduler self-test: {name}: {e}"));
+        pids[i] = kernel_thread(spin, i, name).unwrap_or_else(|e| panic!("scheduler self-test: {name}: {e}"));
     }
-    // The boot thread is idle: it runs again only once the queue is empty,
-    // that is, once both threads sleep.
-    schedule();
+    for _ in pids {
+        match kernel_wait(WaitFor::Any) {
+            Ok((pid, 0)) if pids.contains(&pid) => {}
+            other => panic!("scheduler self-test: kernel_wait gave {other:?}"),
+        }
+    }
     let (a, b) = (SPIN_RUNTIME[0].load(Relaxed), SPIN_RUNTIME[1].load(Relaxed));
     let sum = a + b;
     if a * 10 < sum * 4 || b * 10 < sum * 4 {
@@ -91,13 +101,66 @@ pub fn sched_selftest() {
 }
 
 /// A scheduler self-test thread: spins, giving way when the tick asks,
-/// until `SPIN_JIFFIES` have passed; records its run time; sleeps for good.
+/// until `SPIN_JIFFIES` have passed; records its run time; exits.
 fn spin(i: usize) {
     while jiffies() < SPIN_START.load(Relaxed) + SPIN_JIFFIES {
         cond_resched();
     }
     SPIN_RUNTIME[i].store(current_runtime_ns(), Relaxed);
-    set_current_state(TaskState::Interruptible);
-    schedule();
-    panic!("scheduler self-test: a sleeping thread ran again");
+    do_exit(0)
+}
+
+/// The PID of the exit/wait self-test's orphan, which its parent stores.
+static ORPHAN_PID: AtomicU32 = AtomicU32::new(0);
+
+/// From PID 1: three children exit with codes 3, 5 and 9; the third first
+/// starts a child of its own, which waits until `init` has adopted it and
+/// exits with 7. PID 1 reaps all four with `kernel_wait` until `-ECHILD`.
+pub fn exit_wait_selftest() {
+    let start = |f: fn(usize), code: usize, name: &str| -> Pid {
+        kernel_thread(f, code, name).unwrap_or_else(|e| panic!("exit/wait self-test: {name}: {e}"))
+    };
+    let a = start(exit_with, 3, "exit-a");
+    let b = start(exit_with, 5, "exit-b");
+    let c = start(exit_parent, 9, "exit-c");
+    let mut reaped = Vec::new();
+    loop {
+        match kernel_wait(WaitFor::Any) {
+            Ok(r) => reaped.push(r),
+            Err(e) if e == -ECHILD => break,
+            Err(e) => panic!("exit/wait self-test: kernel_wait gave {e}"),
+        }
+    }
+    reaped.sort_unstable();
+    let d = ORPHAN_PID.load(Relaxed);
+    let want = [(a, 0x300), (b, 0x500), (c, 0x900), (d, 0x700)];
+    if (a, b, c, d) != (2, 3, 4, 5) || reaped != want {
+        panic!("exit/wait self-test: reaped {reaped:x?}, want {want:x?}");
+    }
+    pr_info!("rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)");
+}
+
+/// Exits with `code`.
+fn exit_with(code: usize) {
+    do_exit(exit_status(code as i32))
+}
+
+/// Starts the orphan, then exits with `code`.
+fn exit_parent(code: usize) {
+    let d = kernel_thread(orphan, 7, "exit-d").unwrap_or_else(|e| panic!("exit/wait self-test: exit-d: {e}"));
+    ORPHAN_PID.store(d, Relaxed);
+    do_exit(exit_status(code as i32))
+}
+
+/// Waits until `init` has adopted it, then exits with `code`.
+fn orphan(code: usize) {
+    let me = current().pid;
+    loop {
+        let parent = TASKLIST.lock().parent(me);
+        if parent == Some(INIT_PID) {
+            break;
+        }
+        cond_resched();
+    }
+    do_exit(exit_status(code as i32))
 }

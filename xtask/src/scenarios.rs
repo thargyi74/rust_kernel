@@ -46,7 +46,10 @@ pub const SCENARIOS: &[Scenario] = &[
                 "MHz (virt).",
                 "rust_kernel: tick self-test OK (HZ=250, 25 jiffies in ",
                 "rust_kernel: context switch self-test OK (4 switches, TLS kept)",
-                "rust_kernel: scheduler self-test OK (sched-a ",
+                // `rest_init` prints it before idle first runs.
+                "rust_kernel: boot stack: ",
+                // PID 1 is `kernel_init`; its children take PIDs 2-5.
+                "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
                 // The first user program, at EL0 (Review Focus 1-3).
                 "Hello from EL0!",
                 "rust_kernel: unknown system call 18446744073709551615",
@@ -55,18 +58,18 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: write to fd 3 gives -EBADF",
                 "hello: write from an unmapped address gives -EFAULT",
                 "hello: write running off a mapped page gives -EFAULT",
-                "rust_kernel: hello[1] exited with code 0",
+                "rust_kernel: hello[6] exited with code 0",
                 "rust_kernel: timer interrupts taken from EL0: ",
                 // A user fault kills only that program (Review Focus 4).
                 "fault: reading kernel memory at 0x40080000",
-                "fault[2]: unhandled exception: DABT (lower EL), ESR 0x",
+                "fault[7]: unhandled exception: DABT (lower EL), ESR 0x",
                 "level 3 permission fault",
                 "pc : 0000000000400",
-                "rust_kernel: fault[2] killed by signal 11 (SIGSEGV)",
+                "rust_kernel: fault[7] killed by signal 11 (SIGSEGV)",
                 "undef: running an undefined instruction",
-                "undef[3]: unhandled exception: undefined instruction",
-                "rust_kernel: undef[3] killed by signal 4 (SIGILL)",
-                "rust_kernel: boot stack: ",
+                "undef[8]: unhandled exception: undefined instruction",
+                "rust_kernel: undef[8] killed by signal 4 (SIGILL)",
+                "rust_kernel: scheduler self-test OK (sched-a ",
                 "rust_kernel: boot OK, powering off",
             ],
             must_not_contain: &[
@@ -257,8 +260,8 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain: &[
                 "rust_kernel: run_user inside a system call: Err(Busy)",
                 "Hello from EL0!",
-                "rust_kernel: hello[1] exited with code 0",
-                "rust_kernel: undef[3] killed by signal 4 (SIGILL)",
+                "rust_kernel: hello[6] exited with code 0",
+                "rust_kernel: undef[8] killed by signal 4 (SIGILL)",
                 "rust_kernel: boot OK, powering off",
             ],
             must_not_contain: &["Kernel panic", "Internal error", "hello: FAIL"],

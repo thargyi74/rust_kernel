@@ -4,6 +4,8 @@
 
 /// Bad file number (`errno-base.h:13`).
 pub const EBADF: i64 = 9;
+/// No child processes (`errno-base.h:14`).
+pub const ECHILD: i64 = 10;
 /// Out of memory (`errno-base.h:16`).
 pub const ENOMEM: i64 = 12;
 /// Bad address (`errno-base.h:18`).
