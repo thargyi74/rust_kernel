@@ -3,26 +3,96 @@
 //! only file in `user/` that may use `unsafe` (`cargo xtask test` checks
 //! this). Linux counterpart: nolibc, `tools/include/nolibc/arch-arm64.h`
 //! (the `svc` macros at `:25-36`, `_start` at `:146-152`) and `_sys_exit`
-//! in `tools/include/nolibc/sys.h:342-346`.
+//! in `tools/include/nolibc/sys.h:342-346`; the stack the kernel builds is
+//! read as nolibc's `_start_c` reads it (`tools/include/nolibc/crt.h`).
 //!
 //! The ABI (`arch-arm64.h:13-22`): the number in `x8`, the arguments in
 //! `x0`–`x5`, then `svc #0`; the result comes back in `x0`, a negative
 //! errno on failure. The kernel saves and restores every other register.
 
-use core::arch::asm;
+use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`).
 const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
 
-/// The first instruction of the program: the kernel enters EL0 here, with
-/// `sp` at the top of the user stack. The linker script puts it at the
-/// start of the window.
-#[unsafe(no_mangle)]
-#[unsafe(link_section = ".text._start")]
-extern "C" fn _start() -> ! {
-    exit(crate::main())
+// The first instruction of the program: the kernel enters EL0 here, with
+// `sp` at `argc` (`create_elf_tables`). The linker script puts it at the
+// start of the text. It hands `sp` to `start`, as nolibc's `_start` does
+// (`arch-arm64.h:146-152`).
+global_asm!(
+    ".pushsection .text._start, \"ax\"",
+    ".global _start",
+    ".type _start, %function",
+    "_start:",
+    "mov x0, sp",
+    "b {start}",
+    ".popsection",
+    start = sym start,
+);
+
+extern "C" fn start(sp: *const u64) -> ! {
+    exit(crate::main(&Args { sp }))
+}
+
+/// The arguments and environment on the stack the kernel built: `argc` at
+/// `sp`, then the `argv` pointers and a NULL, then the `envp` pointers and
+/// a NULL (`fs/binfmt_elf.c`, `create_elf_tables`).
+pub struct Args {
+    sp: *const u64,
+}
+
+impl Args {
+    /// The word `i` words above `sp`.
+    fn word(&self, i: usize) -> u64 {
+        // SAFETY: the kernel built the table at `sp` before the first
+        // instruction ran, and nothing writes it: `argc`, `argc + 1` argv
+        // words and the envp words up to their NULL all lie above `sp`, and
+        // callers read only those (`arg` checks `argc`, `env` stops at the
+        // NULL). The stack memory stays mapped for the life of the program.
+        unsafe { self.sp.add(i).read() }
+    }
+
+    /// `argc`.
+    pub fn argc(&self) -> usize {
+        self.word(0) as usize
+    }
+
+    /// `argv[i]` without its NUL, or `None` past the end.
+    pub fn arg(&self, i: usize) -> Option<&'static [u8]> {
+        if i >= self.argc() {
+            return None;
+        }
+        Some(c_str(self.word(1 + i)))
+    }
+
+    /// `envp[i]` without its NUL, or `None` past the end.
+    pub fn env(&self, i: usize) -> Option<&'static [u8]> {
+        let first = 1 + self.argc() + 1;
+        for k in 0..=i {
+            if self.word(first + k) == 0 {
+                return None;
+            }
+        }
+        Some(c_str(self.word(first + i)))
+    }
+}
+
+/// The NUL-terminated string at `addr`, without the NUL.
+fn c_str(addr: u64) -> &'static [u8] {
+    let p = addr as *const u8;
+    let mut len = 0;
+    // SAFETY: `addr` is an `argv` or `envp` pointer the kernel wrote; it
+    // points at a NUL-terminated string on the stack, which stays mapped
+    // and unchanged for the life of the program, so the bytes up to the NUL
+    // can be read and borrowed for `'static`.
+    unsafe {
+        while p.add(len).read() != 0 {
+            len += 1;
+        }
+        core::slice::from_raw_parts(p, len)
+    }
 }
 
 /// A system call with up to three arguments (`__nolibc_syscall3`).

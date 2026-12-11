@@ -16,6 +16,10 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::mm::addr::PhysAddr;
 use klib::mm::layout::{LinearMap, USER_STACK_SIZE, USER_STACK_TOP, USER_TEXT_BASE, USER_TEXT_SIZE, UserWindow};
+use klib::elf::{ElfError, parse};
+use klib::exec::{AuxInfo, build_initial_stack};
+use klib::mm::layout::TASK_SIZE;
+use klib::prandom::XorShift64;
 use klib::uapi::errno::ENOSYS;
 
 /// No window yet. No page-aligned address equals it.
@@ -150,10 +154,15 @@ pub enum UserExit {
 /// Why [`run_user`] could not start a program.
 #[derive(Debug)]
 pub enum UserError {
-    /// The image is larger than the window's text part.
-    TooBig { len: usize },
     /// `paging_init` has not mapped the user window.
     NoWindow,
+    /// The file is not an ELF file we can run (`klib::elf::parse`).
+    BadElf(ElfError),
+    /// A segment is writable or lies outside the window's text part: the
+    /// window runs only read-only programs (M3; M4 Task 13 lifts this).
+    Unsupported,
+    /// The arguments do not fit on the window's stack.
+    ArgsTooBig,
     /// [`set_syscall_handler`] has not run.
     NoSyscallHandler,
     /// A program is already running: `run_user` was called from inside a
@@ -176,19 +185,37 @@ pub(crate) fn end_run(how: UserExit) {
     *USER_EXIT.lock() = Some(how);
 }
 
-/// Copies the flat binary `image` to the start of the user window, clears
-/// the rest of the window, and runs it at EL0 from `USER_TEXT_BASE` with
-/// `sp = USER_STACK_TOP`, until it exits or a fault kills it. Interrupts are
-/// masked in the kernel for the whole run (the program itself runs with
-/// them on). A call while a program runs is refused with `Busy`.
-pub fn run_user(image: &[u8]) -> Result<UserExit, UserError> {
+/// Loads the ELF file `file` into the user window, builds its initial
+/// stack with `argv` (and `filename = argv[0]`, no environment) at
+/// `USER_STACK_TOP`, and runs it at EL0 from `e_entry`, until it exits or a
+/// fault kills it. Each segment, and the entry point, must be read-only
+/// and inside the window's text part (`Unsupported` otherwise); the rest of the window is cleared.
+/// Interrupts are masked in the kernel for the whole run (the program
+/// itself runs with them on). A call while a program runs is refused with
+/// `Busy`.
+pub fn run_user(file: &[u8], argv: &[&[u8]]) -> Result<UserExit, UserError> {
     if syscall_handler().is_none() {
         return Err(UserError::NoSyscallHandler);
     }
     let (w, lm) = window().ok_or(UserError::NoWindow)?;
-    if image.len() as u64 > USER_TEXT_SIZE {
-        return Err(UserError::TooBig { len: image.len() });
+    let elf = parse(file, TASK_SIZE).map_err(UserError::BadElf)?;
+    let text_end = USER_TEXT_BASE + USER_TEXT_SIZE;
+    let outside = |s: &klib::elf::LoadSegment| s.vaddr < USER_TEXT_BASE || s.vaddr + s.memsz > text_end;
+    let entry_outside = !(USER_TEXT_BASE..text_end).contains(&elf.entry);
+    if entry_outside || elf.segments.iter().any(|s| s.prot.write || outside(s)) {
+        return Err(UserError::Unsupported);
     }
+    // `AT_RANDOM`'s bytes. Nothing depends on them yet; the counter makes
+    // them differ from run to run.
+    let mut rng = XorShift64::new(crate::time::read_counter() | 1);
+    let mut random = [0u8; 16];
+    random[..8].copy_from_slice(&rng.next_u64().to_le_bytes());
+    random[8..].copy_from_slice(&rng.next_u64().to_le_bytes());
+    let aux = AuxInfo { phdr: elf.phdr_addr, phnum: u64::from(elf.phnum), entry: elf.entry };
+    let filename = argv.first().copied().unwrap_or(b"");
+    let stack_image = build_initial_stack(USER_STACK_TOP, USER_STACK_SIZE, filename, argv, &[], &aux, &random)
+        .map_err(|_| UserError::ArgsTooBig)?;
+
     // With interrupts masked, no handler can start a run between the check
     // and the store.
     let flags = irq::local_irq_save();
@@ -211,19 +238,29 @@ pub fn run_user(image: &[u8]) -> Result<UserExit, UserError> {
             core::slice::from_raw_parts_mut(stack as usize as *mut u8, USER_STACK_SIZE as usize),
         )
     };
-    let (code, rest) = text_pages.split_at_mut(image.len());
-    code.copy_from_slice(image);
-    rest.fill(0);
+    text_pages.fill(0);
+    for seg in &elf.segments {
+        // `parse` checked `offset + filesz` against the file, `filesz <=
+        // memsz`, and the check above keeps `[vaddr, vaddr + memsz)` inside
+        // the text part; the bytes past `filesz` stay zero.
+        let at = (seg.vaddr - USER_TEXT_BASE) as usize;
+        let bytes = &file[seg.offset as usize..(seg.offset + seg.filesz) as usize];
+        text_pages[at..at + bytes.len()].copy_from_slice(bytes);
+    }
     stack_pages.fill(0);
+    let sp_offset = (stack_image.sp - (USER_STACK_TOP - USER_STACK_SIZE)) as usize;
+    stack_pages[sp_offset..].copy_from_slice(&stack_image.bytes);
     // The new code was written as data; make instruction fetch see it.
     arch::sync_icache(text, USER_TEXT_SIZE);
 
     *USER_EXIT.lock() = None;
     // SAFETY: no other run is in progress (`RUNNING`, above), interrupts are
     // masked until `local_irq_restore` below, and the window is mapped for
-    // EL0 (`window` is `Some`), with `USER_TEXT_BASE` and `USER_STACK_TOP`
-    // inside it and the program just copied in.
-    unsafe { arch::enter_user(USER_TEXT_BASE, USER_STACK_TOP) };
+    // EL0 (`window` is `Some`), with the entry point inside the text part
+    // (checked above), the new `sp` inside the stack part
+    // (`build_initial_stack` stays within `USER_STACK_SIZE` below
+    // `USER_STACK_TOP`), and the program just copied in.
+    unsafe { arch::enter_user(elf.entry, stack_image.sp) };
     let how = USER_EXIT.lock().take();
     RUNNING.store(false, Relaxed);
     irq::local_irq_restore(flags);

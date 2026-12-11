@@ -9,7 +9,7 @@
 #[path = "../sys.rs"]
 mod sys;
 
-fn main() -> i32 {
+fn main(_: &sys::Args) -> i32 {
     sys::write(1, b"undef: running an undefined instruction\n");
     sys::undefined_instruction()
 }

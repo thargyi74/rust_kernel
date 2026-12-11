@@ -17,7 +17,7 @@ use crate::mm::selftest::{
 };
 use crate::pr_info;
 use crate::time::tick_common::{tick_selftest, time_init};
-use crate::usr::initramfs_data::PROGRAMS;
+use crate::usr::initramfs_data::find;
 use core::ops::Range;
 use foundation::boot::BootInfo;
 use foundation::mm::{boot_stack_unused, paging_init};
@@ -156,31 +156,35 @@ pub fn rest_init() -> ! {
 /// `/sbin/init` here). A fault kills only its program.
 fn kernel_init(_: usize) {
     exit_wait_selftest();
-    let [hello, fault, undef] = PROGRAMS;
-    run_init_process(hello.0, hello.1, alloc_pid());
+    run_init_process("hello", alloc_pid());
     let n = foundation::irq::irqs_from_user();
     if n == 0 {
         panic!("no timer interrupt arrived while hello ran at EL0");
     }
     pr_info!("rust_kernel: timer interrupts taken from EL0: {}", n);
-    run_init_process(fault.0, fault.1, alloc_pid());
-    run_init_process(undef.0, undef.1, alloc_pid());
+    run_init_process("fault", alloc_pid());
+    run_init_process("undef", alloc_pid());
     // Last, so that its two threads do not shift the PIDs above.
     sched_selftest();
     pr_info!("rust_kernel: boot OK, powering off");
     foundation::power::power_off()
 }
 
-/// Runs the user program `name` (Linux `run_init_process`,
-/// `init/main.c:1472-1485`) and reports how it ended. `pid` is only for the
-/// messages: the program runs inside PID 1 until Task 13.
+/// Runs the user program `/<name>`, with `argv = [name]` (Linux
+/// `run_init_process`, `init/main.c:1472-1485`), and reports how it ended.
+/// `pid` is only for the messages: the program runs inside PID 1 until
+/// Task 13.
 ///
 /// A kill is reported as Linux's `arm64_show_signal` does
 /// (`traps.c:252-258`, with `__show_regs` cut down to pc, lr and sp). Linux
 /// prints it only with `debug.exception-trace=1` (`traps.c:150`); we always
 /// do (M3 study note).
-fn run_init_process(name: &str, image: &[u8], pid: u32) {
-    match run_user(image) {
+fn run_init_process(name: &str, pid: u32) {
+    let path = alloc::format!("/{name}");
+    let Some(file) = find(path.as_bytes()) else {
+        panic!("run_init_process: no file {}", path);
+    };
+    match run_user(file, &[name.as_bytes()]) {
         Ok(UserExit::Exited(code)) => pr_info!("rust_kernel: {}[{}] exited with code {}", name, pid, code),
         Ok(UserExit::Killed(fault)) => {
             pr_info!("{}[{}]: unhandled exception: {}", name, pid, fault);
@@ -208,7 +212,8 @@ fn nested_run_syscall(nr: u64, args: [u64; 6]) -> foundation::user::SyscallActio
     static TRIED: AtomicBool = AtomicBool::new(false);
     if !TRIED.load(Relaxed) {
         TRIED.store(true, Relaxed);
-        let nested = run_user(PROGRAMS[0].1).map(|_| ());
+        let hello = find(b"/hello").expect("nested-run: no /hello");
+        let nested = run_user(hello, &[b"hello"]).map(|_| ());
         pr_info!("rust_kernel: run_user inside a system call: {:?}", nested);
     }
     invoke_syscall(nr, args)

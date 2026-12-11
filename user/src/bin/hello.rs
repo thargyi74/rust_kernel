@@ -29,17 +29,61 @@ const UNMAPPED: u64 = 0x50_0000;
 /// 16-byte buffer here runs off the mapped page.
 const TEXT_END_MINUS_8: u64 = 0x40_fff8;
 
+/// A line built in a stack buffer, so that it goes out in one `write`
+/// (M4 plan, Global Constraints: one line, one `write`). Bytes past the
+/// buffer are dropped.
+struct Line {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Line {
+        Line { buf: [0; 128], len: 0 }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> &mut Line {
+        for &b in bytes {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        self
+    }
+
+    /// `n` in decimal.
+    fn num(&mut self, mut n: usize) -> &mut Line {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        self.push(&digits[i..])
+    }
+
+    fn print(&self) {
+        sys::write(1, &self.buf[..self.len]);
+    }
+}
+
 /// Prints `hello: FAIL step <step>` and returns `step`, the exit code.
 fn fail(step: u8) -> i32 {
-    sys::write(1, b"hello: FAIL step ");
-    sys::write(1, &[b'0' + step, b'\n']);
+    Line::new().push(b"hello: FAIL step ").num(step as usize).push(b"\n").print();
     step as i32
 }
 
-fn main() -> i32 {
+fn main(args: &sys::Args) -> i32 {
     if sys::write(1, b"Hello from EL0!\n") != 16 {
         return fail(1);
     }
+    let argv0 = args.arg(0).unwrap_or(b"(none)");
+    Line::new().push(b"hello: argc ").num(args.argc()).push(b", argv[0] ").push(argv0).push(b"\n").print();
     if sys::syscall3(u64::MAX, 0, 0, 0) != -ENOSYS {
         return fail(2);
     }

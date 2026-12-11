@@ -126,9 +126,8 @@ fn llvm_tool(name: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Builds the user programs and turns each into a flat binary, which the
-/// kernel copies to the start of the user window. Returns the directory of
-/// the `.bin` files (Linux builds `usr/initramfs_data.cpio` the same way,
+/// Builds the user programs and copies each ELF file to `user-bin/<name>`,
+/// where the kernel build embeds it. Returns that directory (Linux builds `usr/initramfs_data.cpio` the same way,
 /// before the kernel that embeds it).
 fn build_user() -> Result<PathBuf, String> {
     let mut build = cargo();
@@ -138,11 +137,10 @@ fn build_user() -> Result<PathBuf, String> {
     let out_dir = target_dir()?.join(KERNEL_TARGET).join("debug");
     let bin_dir = out_dir.join("user-bin");
     std::fs::create_dir_all(&bin_dir).map_err(|e| format!("cannot create {}: {e}", bin_dir.display()))?;
-    let objcopy = llvm_tool("llvm-objcopy")?;
     for name in USER_PROGRAMS {
-        let mut cmd = Command::new(&objcopy);
-        cmd.arg("-O").arg("binary").arg(out_dir.join(name)).arg(bin_dir.join(format!("{name}.bin")));
-        run(cmd, "llvm-objcopy (user)")?;
+        // The kernel loads ELF files (M4), so the files go in as built.
+        let (from, to) = (out_dir.join(name), bin_dir.join(name));
+        std::fs::copy(&from, &to).map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
     }
     Ok(bin_dir)
 }

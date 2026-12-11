@@ -53,6 +53,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
                 // The first user program, at EL0 (Review Focus 1-3).
                 "Hello from EL0!",
+                "hello: argc 1, argv[0] hello",
                 "rust_kernel: unknown system call 18446744073709551615",
                 "hello: unknown system call gives -ENOSYS",
                 "hello: write from a kernel address gives -EFAULT",
