@@ -4,12 +4,15 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 pub mod arch;
 pub mod bitmap;
 pub mod drivers;
 pub mod fdt;
 pub mod mm;
 pub mod prandom;
+pub mod sched;
 pub mod syscall;
 pub mod time;
 pub mod uapi;
