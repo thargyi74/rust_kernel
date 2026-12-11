@@ -94,7 +94,8 @@ const BLOCK_SIZE: u64 = 1 << level_shift(BLOCK_LEVEL);
 /// - Kernel mappings: UXN always, PXN unless `ReadExecute`, RDONLY unless
 ///   `ReadWrite`, no nG and no software bits.
 /// - User mappings (`pgtable-prot.h:61-64`): `PTE_USER`, nG and PXN always.
-///   `UserReadExecute` adds RDONLY and leaves UXN clear; `UserReadWrite`
+///   `UserReadOnly` adds UXN and RDONLY; `UserReadExecute` adds RDONLY and
+///   leaves UXN clear; `UserReadWrite`
 ///   adds UXN and leaves RDONLY clear. Linux's `PAGE_SHARED` sets RDONLY too
 ///   and clears it on the first write (DBM or a software fault); we have
 ///   neither, so we start writable (M3 plan, Decision 9).
@@ -126,6 +127,7 @@ pub fn leaf_descriptor(pa: PhysAddr, attrs: Attrs, level: u8) -> Result<u64, Map
         Access::ReadWrite => PTE_UXN | PTE_PXN,
         Access::ReadOnly => PTE_UXN | PTE_PXN | PTE_RDONLY,
         Access::ReadExecute => PTE_UXN | PTE_RDONLY,
+        Access::UserReadOnly => PTE_USER | PTE_NG | PTE_PXN | PTE_UXN | PTE_RDONLY,
         Access::UserReadExecute => PTE_USER | PTE_NG | PTE_PXN | PTE_RDONLY,
         Access::UserReadWrite => PTE_USER | PTE_NG | PTE_PXN | PTE_UXN,
     };
@@ -450,6 +452,12 @@ mod tests {
             leaf_descriptor(pa, Attrs { access: Access::UserReadExecute, mem: MemType::Device }, 3),
             Err(MapError::UserDevice)
         );
+    }
+
+    #[test]
+    fn user_read_only_descriptor() {
+        let attrs = Attrs { access: Access::UserReadOnly, mem: MemType::Normal };
+        assert_eq!(leaf_descriptor(PhysAddr::new(0x4100_0000), attrs, 3), Ok(0x0060_0000_4100_0fc3));
     }
 
     #[test]

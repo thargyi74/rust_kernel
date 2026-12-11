@@ -2,6 +2,8 @@
 //! Error numbers. A system call returns `-errno` on failure. Linux
 //! counterpart: `include/uapi/asm-generic/errno-base.h` and `errno.h`.
 
+/// Argument list too long (`errno-base.h:11`).
+pub const E2BIG: i64 = 7;
 /// Exec format error (`errno-base.h:12`).
 pub const ENOEXEC: i64 = 8;
 /// Bad file number (`errno-base.h:13`).

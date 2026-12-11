@@ -29,6 +29,8 @@ const IL: u64 = 1 << 25;
 const ISS_MASK: u64 = (1 << 25) - 1;
 const ISV: u64 = 1 << 24;
 const WNR: u64 = 1 << 6;
+/// Cache maintenance, bit 8 (`ESR_ELx_CM`).
+const CM: u64 = 1 << 8;
 
 /// The exception class, bits 31:26 (`ESR_ELx_EC`).
 pub const fn ec(esr: u64) -> u8 {
@@ -38,6 +40,20 @@ pub const fn ec(esr: u64) -> u8 {
 /// The fault status code of an abort, bits 5:0 (`ESR_ELx_FSC`).
 pub const fn fsc(esr: u64) -> u8 {
     (esr & 0x3f) as u8
+}
+
+/// Whether an abort is a translation fault, at any level: nothing is
+/// mapped there (`esr_fsc_is_translation_fault`, `esr.h:463`, with
+/// `ESR_ELx_FSC_TYPE` and `ESR_ELx_FSC_FAULT`, `:116`, `:122`). We have no
+/// LPA2, so Linux's level -1 code (0x2b) cannot occur.
+pub const fn is_translation_fault(esr: u64) -> bool {
+    (esr & 0x3c) == 0x04
+}
+
+/// Whether a data abort was a write: WnR set, and not a cache-maintenance
+/// instruction, which reports WnR set (`is_write_abort`, `fault.c:583-586`).
+pub const fn is_write_abort(esr: u64) -> bool {
+    esr & WNR != 0 && esr & CM == 0
 }
 
 /// ISS2, bits 55:32 (`ESR_ELx_ISS2`, `esr.h:82-83`).
@@ -311,6 +327,18 @@ impl fmt::Display for MemAbortInfo {
 mod tests {
     use super::*;
     use crate::uapi::signal::{SIGBUS, SIGKILL, SIGSEGV};
+
+    #[test]
+    fn translation_and_write_helpers() {
+        let dabt = 0x9200_0000; // EC_DABT_LOW, IL
+        assert!(is_translation_fault(dabt | 0x07)); // level 3 translation
+        assert!(is_translation_fault(dabt | 0x04)); // level 0 translation
+        assert!(!is_translation_fault(dabt | 0x0f)); // level 3 permission
+        assert!(!is_translation_fault(dabt | 0x0b)); // level 3 access flag
+        assert!(!is_write_abort(dabt | 0x07));
+        assert!(is_write_abort(dabt | WNR | 0x0f));
+        assert!(!is_write_abort(dabt | WNR | CM | 0x0f));
+    }
 
     #[test]
     fn class_strings_match_linux() {

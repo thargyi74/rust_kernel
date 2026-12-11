@@ -2,13 +2,13 @@
 //! What a mapping is, independent of the CPU's table format. Linux
 //! counterpart: the `pgprot_t` values (`PAGE_KERNEL`, `PAGE_KERNEL_RO`,
 //! `PAGE_KERNEL_ROX`, `PROT_DEVICE_nGnRE`, and for user pages
-//! `PAGE_READONLY_EXEC` and `PAGE_SHARED`) passed to `__create_pgd_mapping`.
+//! `PAGE_READONLY`, `PAGE_READONLY_EXEC` and `PAGE_SHARED`) passed to `__create_pgd_mapping`.
 
 use crate::mm::addr::{PhysAddr, VirtAddr};
 
 /// Who may do what with a mapping. The first three are for the kernel
-/// alone; the `User` ones are also open to EL0 (Linux `PAGE_READONLY_EXEC`
-/// and `PAGE_SHARED`, `pgtable-prot.h:61-64`), and the kernel may never run
+/// alone; the `User` ones are also open to EL0 (Linux `PAGE_READONLY`,
+/// `PAGE_READONLY_EXEC` and `PAGE_SHARED`, `pgtable-prot.h:61-64`), and the kernel may never run
 /// them. There is no writable and executable choice: W^X holds by
 /// construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,7 @@ pub enum Access {
     ReadOnly,
     ReadWrite,
     ReadExecute,
+    UserReadOnly,
     UserReadExecute,
     UserReadWrite,
 }
@@ -23,7 +24,7 @@ pub enum Access {
 impl Access {
     /// Whether EL0 may use the mapping.
     pub fn is_user(self) -> bool {
-        matches!(self, Access::UserReadExecute | Access::UserReadWrite)
+        matches!(self, Access::UserReadOnly | Access::UserReadExecute | Access::UserReadWrite)
     }
 }
 

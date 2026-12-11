@@ -10,6 +10,7 @@ pub mod arch;
 pub mod bitmap;
 pub mod drivers;
 pub mod elf;
+pub mod exec;
 pub mod fdt;
 pub mod mm;
 pub mod prandom;
