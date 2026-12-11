@@ -102,6 +102,9 @@ unsafe extern "C" {
 ///
 /// - IRQs are masked, and nothing else reads or writes `prev` until a
 ///   switch loads it again.
+/// - The running thread's stack is its own: nothing else writes to it
+///   while the thread is stopped. (The IRQ stack, say, is not: the next
+///   interrupt would overwrite the stopped thread's frames.)
 /// - `next` was saved by an earlier switch, or made by
 ///   [`kernel_thread_context`], and its thread is not running; its stack is
 ///   still mapped.

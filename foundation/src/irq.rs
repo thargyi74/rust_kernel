@@ -184,9 +184,10 @@ pub fn init(_mmu: &MmuOn) -> Result<(), IrqError> {
 /// [`enable_irq`]: with one CPU and the interrupt still off, a load and a
 /// store are enough.
 ///
-/// The handler runs in interrupt context, with interrupts masked. It must
-/// not take a `SpinLock` (the code it interrupted may hold it), allocate,
-/// or unmask interrupts.
+/// The handler runs in interrupt context, with interrupts masked, on the
+/// one IRQ stack. It must not take a `SpinLock` (the code it interrupted
+/// may hold it), allocate, unmask interrupts, or switch threads
+/// (`schedule()`, `task::switch_to`; `switch_to` panics there).
 pub fn request_irq(intid: u32, handler: fn()) -> Result<(), IrqError> {
     let slot = HANDLERS.get(intid as usize).ok_or(IrqError::BadIrq(intid))?;
     if slot.load(Relaxed) != 0 {

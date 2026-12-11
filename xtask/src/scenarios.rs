@@ -234,6 +234,23 @@ pub const SCENARIOS: &[Scenario] = &[
         timeout: Duration::from_secs(10),
     },
     Scenario {
+        // An interrupt handler (safe code, on the shared IRQ stack) calls
+        // `switch_to`. Switching there would leave the stopped thread's
+        // frames on the IRQ stack for the next interrupt to overwrite, so
+        // `switch_to` panics, as Linux's `__schedule_bug` reports it.
+        name: "switch-in-irq",
+        features: &["test-switch-in-irq"],
+        machine: "virt",
+        expect: Expect {
+            must_contain: &[
+                "rust_kernel: context switch self-test OK",
+                "Kernel panic - not syncing: BUG: scheduling while atomic",
+            ],
+            must_not_contain: &["boot OK"],
+        },
+        timeout: Duration::from_secs(10),
+    },
+    Scenario {
         // A read where nothing answers (4 GiB, with the MMU off) takes a
         // synchronous external abort. Linux's `do_sea` dies with the fault
         // name and prints no "Unable to handle kernel" line.

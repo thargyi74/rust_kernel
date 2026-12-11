@@ -140,10 +140,21 @@ extern "C" fn kernel_thread_start(f: usize, arg: usize) {
 ///
 /// # Panics
 ///
-/// If IRQs are not masked, or before [`init_idle`].
+/// If IRQs are not masked, if it runs on the IRQ stack (from an interrupt
+/// handler; Linux's `schedule_debug` → `__schedule_bug`), or before
+/// [`init_idle`].
 pub fn switch_to(next: Arc<Thread>) {
     if !arch::irqs_disabled() {
         panic!("switch_to with IRQs on");
+    }
+    // Every interrupt handler runs on the one IRQ stack. A thread stopped
+    // there would leave its frames for the next interrupt to overwrite.
+    // Before `irq::init` the range is empty, and handlers run on the
+    // thread's own stack; `init_idle` comes later, so no switch is
+    // possible then.
+    let (irq_bottom, irq_top) = crate::irq::irq_stack();
+    if (irq_bottom..irq_top).contains(&arch::current_sp()) {
+        panic!("BUG: scheduling while atomic: switch_to from an interrupt handler");
     }
     let prev = CURRENT.load(Relaxed);
     if prev.is_null() {
@@ -164,7 +175,9 @@ pub fn switch_to(next: Arc<Thread>) {
     CURRENT.store(next.cast_mut(), Relaxed);
     // SAFETY: IRQs are masked (checked above), on the one CPU. `prev` is the
     // running thread, so only this switch writes its context, and nothing
-    // reads it until a switch loads it again. `next` is not running (it is
+    // reads it until a switch loads it again. Its saved `sp` lies on its own
+    // stack, which no other code uses while it is stopped: not the IRQ
+    // stack (checked above), and no other thread runs on it. `next` is not running (it is
     // not `prev`), so its context was saved by an earlier switch or made by
     // `kernel_thread`, and its stack stays mapped while its `Thread` lives,
     // which `CURRENT` now ensures.
