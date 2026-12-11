@@ -46,6 +46,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "MHz (virt).",
                 "rust_kernel: tick self-test OK (HZ=250, 25 jiffies in ",
                 "rust_kernel: context switch self-test OK (4 switches, TLS kept)",
+                "rust_kernel: scheduler self-test OK (sched-a ",
                 // The first user program, at EL0 (Review Focus 1-3).
                 "Hello from EL0!",
                 "rust_kernel: unknown system call 18446744073709551615",

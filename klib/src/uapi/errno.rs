@@ -4,6 +4,8 @@
 
 /// Bad file number (`errno-base.h:13`).
 pub const EBADF: i64 = 9;
+/// Out of memory (`errno-base.h:16`).
+pub const ENOMEM: i64 = 12;
 /// Bad address (`errno-base.h:18`).
 pub const EFAULT: i64 = 14;
 /// Invalid system call number (`errno.h:18`).

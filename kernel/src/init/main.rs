@@ -3,7 +3,8 @@
 
 use crate::drivers::firmware::psci::psci_dt_init;
 use crate::kernel::irq::irq_selftest;
-use crate::kernel::sched::selftest::context_switch_selftest;
+use crate::kernel::sched::core::sched_init;
+use crate::kernel::sched::selftest::{context_switch_selftest, sched_selftest};
 use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
@@ -111,6 +112,8 @@ pub fn start_kernel(info: BootInfo) -> ! {
         foundation::irq::local_irq_disable();
         foundation::task::switch_to(t);
     }
+    sched_init();
+    sched_selftest();
 
     // The user programs, one after the other. Linux runs `/sbin/init`
     // from `kernel_init`. A fault kills only its program.

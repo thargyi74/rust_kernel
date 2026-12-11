@@ -9,6 +9,7 @@
 //! enabled, and afterwards only the tick handler, which runs with
 //! interrupts masked, writes `JIFFIES` and `NEXT`.
 
+use crate::kernel::sched::core::sched_tick;
 use crate::pr_info;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use foundation::boot::BootFdt;
@@ -51,6 +52,17 @@ pub fn time_init(fdt: &BootFdt) {
     enable_irq(timer.intid).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
 }
 
+/// The counter in nanoseconds (Linux `sched_clock`,
+/// `kernel/time/sched_clock.c`), in `u128` on the way; 0 before
+/// `time_init`.
+pub fn sched_clock() -> u64 {
+    let rate = RATE.load(Relaxed);
+    if rate == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(read_counter()) * 1_000_000_000 / u128::from(rate)).unwrap_or(u64::MAX)
+}
+
 /// Ticks since the tick started (Linux `get_jiffies_64`).
 pub fn jiffies() -> u64 {
     JIFFIES.load(Relaxed)
@@ -65,7 +77,8 @@ fn do_timer(ticks: u64) {
 /// The timer's interrupt handler (`timer_handler` → `tick_handle_periodic`,
 /// `tick-common.c:108-147`). It moves the deadline on before `handle_irq`
 /// writes the EOI, which also lowers the level-triggered line. It runs in
-/// interrupt context: no lock, no allocation.
+/// interrupt context: no lock, no allocation. Last, `sched_tick` (Linux
+/// `update_process_times` → `sched_tick`).
 fn tick_handle_periodic() {
     if !ack() {
         return;
@@ -75,6 +88,7 @@ fn tick_handle_periodic() {
     do_timer(extra);
     NEXT.store(next, Relaxed);
     set_next_event(next);
+    sched_tick();
 }
 
 /// Waits, with interrupts on, until `jiffies` has grown by 25, and checks
