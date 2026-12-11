@@ -39,6 +39,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: page allocator self-test OK",
                 "rust_kernel: heap self-test OK",
                 "rust_kernel: kernel stack self-test OK",
+                "rust_kernel: user page table self-test OK",
                 "rust_kernel: uaccess self-test OK",
                 "rust_kernel: irq self-test OK (SGI 15, on the IRQ stack)",
                 // The frequency is not pinned: QEMU picks it.

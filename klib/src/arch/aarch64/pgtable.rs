@@ -139,6 +139,33 @@ pub const fn table_descriptor(next: PhysAddr) -> u64 {
     next.as_u64() | PTE_TYPE_TABLE_OR_PAGE
 }
 
+/// The next-level table a valid table descriptor (levels 0-2) points at,
+/// or `None` for an invalid entry or a block (Linux `pmd_page_paddr` and
+/// friends, after `pmd_table`).
+pub fn table_addr(desc: u64) -> Option<PhysAddr> {
+    (desc & PTE_TYPE_MASK == PTE_TYPE_TABLE_OR_PAGE).then(|| PhysAddr::new(desc & PTE_ADDR_MASK))
+}
+
+/// The page a valid level-3 page descriptor maps, or `None` (Linux
+/// `pte_pfn` after `pte_present`).
+pub fn page_addr(desc: u64) -> Option<PhysAddr> {
+    // At level 3, a table descriptor and a page descriptor have the same
+    // type bits.
+    table_addr(desc)
+}
+
+/// `desc` with its output address changed to `pa`, all other bits kept
+/// (Linux `pfn_pte(pfn, pte_pgprot(pte))`). Bits of `pa` outside the
+/// address field are dropped.
+pub fn with_page_addr(desc: u64, pa: PhysAddr) -> u64 {
+    (desc & !PTE_ADDR_MASK) | (pa.as_u64() & PTE_ADDR_MASK)
+}
+
+/// Whether a user page descriptor lets EL0 run code (UXN clear).
+pub fn user_executable(desc: u64) -> bool {
+    desc & PTE_UXN == 0
+}
+
 /// Whether a live entry may change from `old` to `new` without
 /// break-before-make: `pgattr_change_is_safe` (`arch/arm64/mm/mmu.c:119-152`).
 /// We have no Normal-Tagged type, so its Normal <-> Tagged rule is left out.
@@ -474,6 +501,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn table_and_page_addr_decode() {
+        let pa = PhysAddr::new(0x4100_0000);
+        let table = table_descriptor(pa);
+        assert_eq!(table_addr(table), Some(pa));
+        assert_eq!(table_addr(0), None);
+        assert_eq!(table_addr(table & !PTE_VALID), None);
+        // A level 1 or 2 block is not a table.
+        let block = leaf_descriptor(PhysAddr::new(0x4000_0000), RW, 2).unwrap();
+        assert_eq!(table_addr(block), None);
+        let page = leaf_descriptor(pa, Attrs { access: Access::UserReadWrite, mem: MemType::Normal }, 3).unwrap();
+        assert_eq!(page_addr(page), Some(pa));
+        assert_eq!(page_addr(0), None);
+        assert_eq!(page_addr(page & !PTE_VALID), None);
+        assert_eq!(page_addr(page & !0b10), None);
+    }
+
+    #[test]
+    fn with_page_addr_keeps_bits() {
+        let attrs = Attrs { access: Access::UserReadExecute, mem: MemType::Normal };
+        let old = leaf_descriptor(PhysAddr::new(0x4100_0000), attrs, 3).unwrap();
+        let new = with_page_addr(old, PhysAddr::new(0x5234_5000));
+        assert_eq!(new, leaf_descriptor(PhysAddr::new(0x5234_5000), attrs, 3).unwrap());
+        assert_eq!(new & !PTE_ADDR_MASK, old & !PTE_ADDR_MASK);
     }
 
     #[test]

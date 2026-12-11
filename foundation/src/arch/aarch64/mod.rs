@@ -22,7 +22,7 @@ pub(crate) use entry::{call_on_irq_stack, current_sp, enter_user};
 pub(crate) use irqflags::{
     irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wfi,
 };
-pub(crate) use mmu::mmu_enabled;
+pub(crate) use mmu::{mmu_enabled, switch_ttbr0};
 pub(crate) use paging::{enable_paging, image_layout};
 pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
 pub(crate) use psci::system_off;
@@ -93,6 +93,15 @@ pub(crate) fn sync_icache(start: u64, len: u64) {
 pub(crate) fn pte_barrier() {
     // SAFETY: barriers only; they change no memory and no register.
     unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+}
+
+/// Orders the zeroing of a new page table before the store of the
+/// descriptor that links it in, so that a table walk never sees old bytes
+/// through the new descriptor (Linux `smp_wmb()` in `__pte_alloc_kernel`,
+/// `mm/memory.c:470`, and `pmd_install`).
+pub(crate) fn table_publish_barrier() {
+    // SAFETY: a barrier only; it changes no memory and no register.
+    unsafe { asm!("dmb ishst", options(nostack, preserves_flags)) };
 }
 
 /// Flushes the TLB for every page of `[start, start + size)` of the

@@ -7,7 +7,7 @@
 use crate::arch;
 use crate::mm::{KernelRoots, alloc_pages, kernel_roots};
 use crate::sync::SpinLock;
-use klib::arch::aarch64::pgtable::{ENTRIES, Table, TableMemory, map, translate, unmap};
+use klib::arch::aarch64::pgtable::{ENTRIES, Table, TableMemory, map, table_addr, translate, unmap};
 use klib::mm::addr::{PhysAddr, VirtAddr};
 use klib::mm::layout::LinearMap;
 use klib::mm::map::{MapError, Mapping};
@@ -42,6 +42,9 @@ impl TableMemory for LinearTables {
         // only the image's text and rodata alias is read-only, and the
         // image is never handed out). The page is aligned for `Table`.
         unsafe { self.ptr(pa).cast::<u64>().write_bytes(0, ENTRIES) };
+        // The zeros must be visible before the descriptor that links the
+        // table in (the Part 1 review's deferred barrier).
+        arch::table_publish_barrier();
         // The page now belongs to the table tree for good. `Pages` has no
         // `Drop`: letting it go keeps the page allocated.
         Some(pa)
@@ -98,5 +101,18 @@ pub fn kernel_translate(va: VirtAddr) -> Option<PhysAddr> {
     with_tables(|t, roots| {
         let root = if va.as_u64() >> 63 == 1 { roots.high } else { roots.low };
         translate(t, root, va).map(|(pa, _)| pa)
+    })
+}
+
+/// The kernel's low table's `L1[1]` entry: the kernel slot, which every
+/// process table copies (Linux `pgd_alloc` copying the kernel entries,
+/// `arch/arm64/mm/pgd.c:31`). Panics if the kernel's low table has no
+/// `L1` table, which `paging_init` always makes.
+pub(crate) fn kernel_slot_entry() -> u64 {
+    with_tables(|t, roots| {
+        let Some(l1) = table_addr(t.table(roots.low)[0]) else {
+            panic!("kernel low table: L0[0] is not a table");
+        };
+        t.table(l1)[1]
     })
 }

@@ -9,6 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use foundation::mm::kstack::KernelStack;
+use foundation::mm::user_pt::{UserMapError, UserPageTable, activate_kernel_table};
 use foundation::mm::{Pages, alloc_pages, free_pages, kernel_translate, nr_free_pages};
 use foundation::uaccess::{
     BadAddress, UserPtr, copy_from_user, copy_to_user, get_user_u64, put_user_i32, strncpy_from_user,
@@ -16,6 +17,7 @@ use foundation::uaccess::{
 use klib::mm::addr::VirtAddr;
 use klib::mm::layout::{TASK_SIZE, THREAD_ALIGN, THREAD_SIZE, USER_STACK_SIZE, USER_STACK_TOP, USER_TEXT_BASE};
 use klib::mm::buddy::MAX_PAGE_ORDER;
+use klib::mm::map::Access;
 use klib::prandom::XorShift64;
 
 /// Blocks the random test holds at most.
@@ -126,6 +128,58 @@ pub fn kstack_selftest() {
     assert!(kernel_translate(va(bottom)).is_none(), "kernel stack self-test: still mapped after drop");
     assert_eq!(nr_free_pages(), before, "kernel stack self-test: pages not given back");
     pr_info!("rust_kernel: kernel stack self-test OK");
+}
+
+/// Checks a process page table: map, write and read across a page
+/// boundary, `duplicate`, and a real hardware walk with the copy loaded,
+/// read with `LDTR` through the exception-table copy. The kernel keeps
+/// running while the copy is loaded, so the shared kernel slot works.
+/// Dropping both gives every page back. Linux has no such boot test.
+pub fn user_page_table_selftest() {
+    const VA: u64 = 0x1000_0000;
+    let before = nr_free_pages();
+    let mut pt = UserPageTable::new().expect("user page table self-test: no table");
+    for page in [VA, VA + 4096] {
+        pt.map_zeroed(page, Access::UserReadWrite).expect("user page table self-test: map");
+    }
+    assert_eq!(pt.mapped_pages(), 2, "user page table self-test: mapped pages");
+    assert_eq!(
+        pt.map_zeroed(VA, Access::UserReadWrite),
+        Err(UserMapError::AlreadyMapped),
+        "user page table self-test: mapped twice"
+    );
+    assert_eq!(
+        pt.map_zeroed(VA + 8192, Access::ReadWrite),
+        Err(UserMapError::NotUser),
+        "user page table self-test: kernel access"
+    );
+    assert_eq!(pt.write(VA + 8000, &[0; 400]), Err(UserMapError::NotMapped), "user page table self-test: past the end");
+    let first: [u8; 64] = core::array::from_fn(|i| i as u8 + 1);
+    let second: [u8; 64] = core::array::from_fn(|i| 200 - i as u8);
+    let at = VA + 4096 - 32;
+    pt.write(at, &first).expect("user page table self-test: write");
+    let mut buf = [0u8; 64];
+    pt.read(at, &mut buf).expect("user page table self-test: read");
+    assert_eq!(buf, first, "user page table self-test: read back");
+
+    let copy = pt.duplicate().expect("user page table self-test: duplicate");
+    assert_eq!(copy.mapped_pages(), 2, "user page table self-test: copy's pages");
+    pt.write(at, &second).expect("user page table self-test: write");
+    copy.read(at, &mut buf).expect("user page table self-test: read the copy");
+    assert_eq!(buf, first, "user page table self-test: the copy shares a page");
+
+    copy.activate();
+    buf.fill(0);
+    let read = copy_from_user(&mut buf[..32], UserPtr(VA + 0xff0));
+    activate_kernel_table();
+    read.expect("user page table self-test: copy_from_user with the copy loaded");
+    // `at` is `VA + 0xfe0`, so the read starts 16 bytes into `first`.
+    assert_eq!(buf[..32], first[16..48], "user page table self-test: LDTR through the copy");
+
+    drop(copy);
+    drop(pt);
+    assert_eq!(nr_free_pages(), before, "user page table self-test: pages not given back");
+    pr_info!("rust_kernel: user page table self-test OK");
 }
 
 /// Checks the user copies on the M3 user window, which the kernel's own

@@ -67,3 +67,32 @@ pub(crate) unsafe fn enable(ttbr0: u64, ttbr1: u64) {
         );
     }
 }
+
+/// Loads `root` into `TTBR0_EL1` and drops every cached translation of
+/// this CPU, since we have no ASIDs (M4 plan, Decision 8). The sequence:
+/// `dsb ish` (table writes done), the switch, `isb`, `tlbi vmalle1`,
+/// `dsb nsh`, `isb`. Linux counterpart: `cpu_do_switch_mm`
+/// (`arch/arm64/mm/context.c`), which uses ASIDs instead of the flush.
+///
+/// # Safety
+///
+/// `root` must be the physical address of a complete level-0 table that
+/// maps the kernel slot (`L1` slot 1) exactly as the kernel's own low
+/// table does, so that the running code and its data stay mapped. The
+/// table must stay alive while it is loaded. Only one CPU may run.
+pub(crate) unsafe fn switch_ttbr0(root: u64) {
+    // SAFETY: the caller guarantees the new table maps all the kernel uses
+    // in the low half; everything else the kernel touches is in `TTBR1`.
+    unsafe {
+        asm!(
+            "dsb ish",
+            "msr ttbr0_el1, {}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            in(reg) root,
+            options(nostack, preserves_flags),
+        )
+    };
+}

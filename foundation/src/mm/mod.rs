@@ -20,6 +20,7 @@ use klib::mm::memblock::{MAX_REGIONS, Memblock, MemblockError};
 pub mod heap;
 mod kernel_pt;
 pub mod kstack;
+pub mod user_pt;
 
 pub use kernel_pt::kernel_translate;
 
@@ -326,6 +327,20 @@ pub fn free_pages(pages: Pages) {
     match PAGES.lock().as_mut() {
         Some(buddy) => buddy.free(pages.block),
         None => panic!("free_pages: no page allocator"),
+    }
+}
+
+/// Gives back one page known only by its physical address, such as a
+/// page table or a user page found through a descriptor. Panics if `pa`
+/// does not head an allocated order-0 block (the buddy allocator checks).
+pub(crate) fn free_page_at(pa: PhysAddr) {
+    match PAGES.lock().as_mut() {
+        Some(buddy) => {
+            if buddy.free_raw(pa.pfn(), 0).is_err() {
+                panic!("free_page_at: {:#x} is not an allocated page", pa.as_u64());
+            }
+        }
+        None => panic!("free_page_at: no page allocator"),
     }
 }
 

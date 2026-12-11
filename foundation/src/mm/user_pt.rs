@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Per-process page tables: user space is `L1` slot 0 of a `TTBR0` table,
+//! and slot 1 is the kernel slot, shared with the kernel's own low table.
+//! Linux counterpart: `pgd_alloc`/`pgd_free` (`arch/arm64/mm/pgd.c`),
+//! `copy_page_range` and `free_pgtables` (`mm/memory.c`), and
+//! `cpu_do_switch_mm` (`arch/arm64/mm/context.c`).
+//!
+//! A table owns its `L0`, `L1` and slot-0 `L2`, every level-3 table under
+//! that `L2`, and every page those map. `L1[1]` is a copy of the kernel's
+//! entry: the subtree behind it is the kernel's, and a user table never
+//! writes into it or frees it. There are no ASIDs: every `TTBR0` change
+//! flushes this CPU's TLB (M4 plan, Decision 8).
+
+use crate::arch;
+use crate::mm::kernel_pt::kernel_slot_entry;
+use crate::mm::{alloc_pages, free_page_at, kernel_roots};
+use crate::sync::SpinLock;
+use klib::arch::aarch64::pgtable::{
+    ENTRIES, Table, TableMemory, map, page_addr, table_addr, table_descriptor, translate, user_executable,
+    with_page_addr,
+};
+use klib::mm::addr::{PAGE_SIZE, PhysAddr, VirtAddr};
+use klib::mm::layout::{LinearMap, TASK_SIZE};
+use klib::mm::map::{Access, Attrs, MapError, Mapping, MemType};
+
+/// The root loaded in `TTBR0`: a user table's `L0`, or `None` for the
+/// kernel's own low table. Taken with IRQs masked, so a switch and a drop
+/// never interleave on this CPU.
+static LOADED: SpinLock<Option<PhysAddr>> = SpinLock::new(None);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserMapError {
+    /// `va` is not page-aligned.
+    Misaligned,
+    /// The range passes `TASK_SIZE`.
+    OutOfRange,
+    /// The `Access` is not a user one.
+    NotUser,
+    /// A page is already mapped at `va`.
+    AlreadyMapped,
+    /// A page of the range is not mapped.
+    NotMapped,
+    /// No page left for a table or a user page.
+    NoMemory,
+}
+
+/// One process's page table. See the module comment for what it owns.
+pub struct UserPageTable {
+    l0: PhysAddr,
+    l1: PhysAddr,
+    l2: PhysAddr,
+}
+
+/// A user table's own tables, reached through the linear map. A sibling
+/// of the kernel's `LinearTables`: it is made only by a method of the
+/// `UserPageTable` that owns the tables it is used on, and its borrows are
+/// tied to that table's `&self` or `&mut self`. A walk from `l0` for an
+/// address below `TASK_SIZE` only goes through `L1[0]`, never into the
+/// kernel's `L1[1]` subtree.
+struct UserTables {
+    lm: LinearMap,
+}
+
+impl UserTables {
+    fn new() -> UserTables {
+        UserTables { lm: kernel_roots().lm }
+    }
+
+    /// `pa` through the linear map.
+    fn ptr(&self, pa: PhysAddr) -> *mut u8 {
+        self.lm.phys_to_virt(pa).as_u64() as usize as *mut u8
+    }
+}
+
+/// A new zeroed page, or `None`. The zeros are visible to table walks
+/// before any descriptor that is stored after this returns.
+fn zeroed_page(t: &UserTables) -> Option<PhysAddr> {
+    let pages = alloc_pages(0)?;
+    let pa = pages.addr();
+    // SAFETY: `alloc_pages` just gave us this page, so nothing else uses
+    // it, and the linear map covers all RAM read-write.
+    unsafe { t.ptr(pa).write_bytes(0, PAGE_SIZE as usize) };
+    arch::table_publish_barrier();
+    // The page now belongs to the user table, which frees it with
+    // `free_page_at`. `Pages` has no `Drop`.
+    Some(pa)
+}
+
+impl TableMemory for UserTables {
+    fn alloc_table(&mut self) -> Option<PhysAddr> {
+        zeroed_page(self)
+    }
+
+    fn table(&self, pa: PhysAddr) -> &Table {
+        // SAFETY: the walker passes only the root (`l0`) and addresses it
+        // read from table descriptors under it, for addresses below
+        // `TASK_SIZE` (see `UserTables`). Every such table came from
+        // `zeroed_page` and belongs to the `UserPageTable` whose method made
+        // this value: page-aligned, in the linear map, and reached by no one
+        // else. A `&mut UserPageTable` is needed to make a `&mut Table`, so
+        // none exists while this shared borrow lives.
+        unsafe { &*self.ptr(pa).cast::<Table>() }
+    }
+
+    fn table_mut(&mut self, pa: PhysAddr) -> &mut Table {
+        // SAFETY: as in `table`; the method that made this value holds the
+        // owning table's `&mut self`, and the borrow is tied to `&mut self`
+        // here, so it is the only one.
+        unsafe { &mut *self.ptr(pa).cast::<Table>() }
+    }
+}
+
+impl UserPageTable {
+    /// An empty user table: `L0[0] → l1`, `l1[0] → l2`, and `l1[1]` the
+    /// kernel slot (Linux `pgd_alloc`).
+    pub fn new() -> Result<Self, UserMapError> {
+        let mut t = UserTables::new();
+        let l0 = zeroed_page(&t).ok_or(UserMapError::NoMemory)?;
+        let Some(l1) = zeroed_page(&t) else {
+            free_page_at(l0);
+            return Err(UserMapError::NoMemory);
+        };
+        let Some(l2) = zeroed_page(&t) else {
+            free_page_at(l1);
+            free_page_at(l0);
+            return Err(UserMapError::NoMemory);
+        };
+        t.table_mut(l1)[0] = table_descriptor(l2);
+        t.table_mut(l1)[1] = kernel_slot_entry();
+        t.table_mut(l0)[0] = table_descriptor(l1);
+        Ok(UserPageTable { l0, l1, l2 })
+    }
+
+    /// Maps a new zeroed page at `va` with `access` (a user one).
+    pub fn map_zeroed(&mut self, va: u64, access: Access) -> Result<(), UserMapError> {
+        if !va.is_multiple_of(PAGE_SIZE) {
+            return Err(UserMapError::Misaligned);
+        }
+        if va >= TASK_SIZE {
+            return Err(UserMapError::OutOfRange);
+        }
+        if !access.is_user() {
+            return Err(UserMapError::NotUser);
+        }
+        if self.is_mapped(va) {
+            return Err(UserMapError::AlreadyMapped);
+        }
+        let mut t = UserTables::new();
+        let pa = zeroed_page(&t).ok_or(UserMapError::NoMemory)?;
+        let attrs = Attrs { access, mem: MemType::Normal };
+        // `va < TASK_SIZE`, so it is a canonical low address.
+        let m = Mapping { va: VirtAddr::new(va).ok_or(UserMapError::OutOfRange)?, pa, size: PAGE_SIZE, attrs };
+        if let Err(e) = map(&mut t, self.l0, &m) {
+            // The page entry was not written, so the page is still ours. A
+            // level-3 table made before the failure stays, owned by `l2`.
+            free_page_at(pa);
+            return Err(match e {
+                MapError::OutOfTables => UserMapError::NoMemory,
+                _ => UserMapError::AlreadyMapped,
+            });
+        }
+        arch::pte_barrier();
+        Ok(())
+    }
+
+    /// The level-3 descriptor that maps `va`, if any.
+    fn leaf(&self, va: u64) -> Option<(PhysAddr, u64)> {
+        if va >= TASK_SIZE {
+            return None;
+        }
+        translate(&UserTables::new(), self.l0, VirtAddr::new(va)?)
+    }
+
+    /// Whether a page is mapped at `va`.
+    pub fn is_mapped(&self, va: u64) -> bool {
+        self.leaf(va).is_some()
+    }
+
+    /// The level-3 tables under `l2`, with their `L2` index.
+    /// (No heap: the leak checks count pages.)
+    fn l3_tables<'a>(&'a self, t: &'a UserTables) -> impl Iterator<Item = (usize, PhysAddr)> + 'a {
+        (0..ENTRIES).filter_map(move |i| table_addr(t.table(self.l2)[i]).map(|pa| (i, pa)))
+    }
+
+    /// How many pages the table maps.
+    pub fn mapped_pages(&self) -> usize {
+        let t = UserTables::new();
+        self.l3_tables(&t).map(|(_, l3)| t.table(l3).iter().filter(|&&d| page_addr(d).is_some()).count()).sum()
+    }
+
+    /// Checks that `[va, va + len)` is below `TASK_SIZE` and every page of
+    /// it is mapped, then calls `f(linear address, user descriptor, offset
+    /// into the range, length)` for each piece inside one page.
+    fn for_each_piece(&self, va: u64, len: usize, mut f: impl FnMut(*mut u8, u64, usize, usize)) -> Result<(), UserMapError> {
+        let end = va.checked_add(len as u64).filter(|&e| e <= TASK_SIZE).ok_or(UserMapError::OutOfRange)?;
+        let mut page = va & !(PAGE_SIZE - 1);
+        while page < end {
+            self.leaf(page).ok_or(UserMapError::NotMapped)?;
+            page += PAGE_SIZE;
+        }
+        let t = UserTables::new();
+        let mut at = va;
+        while at < end {
+            let piece = (PAGE_SIZE - at % PAGE_SIZE).min(end - at);
+            let (pa, desc) = self.leaf(at).ok_or(UserMapError::NotMapped)?;
+            f(t.ptr(pa), desc, (at - va) as usize, piece as usize);
+            at += piece;
+        }
+        Ok(())
+    }
+
+    /// Writes `bytes` at user address `va`, through the linear map (exec
+    /// never writes a new program with `STTR`, M4 plan, Decision 9). Every
+    /// page must be mapped; nothing is written otherwise.
+    pub fn write(&mut self, va: u64, bytes: &[u8]) -> Result<(), UserMapError> {
+        self.for_each_piece(va, bytes.len(), |dst, desc, off, len| {
+            // SAFETY: `dst` is a mapped user page of this table, through the
+            // linear map, and `len` stays inside that page. The page is
+            // owned by this table, and `&mut self` excludes other users of
+            // it in Rust; EL0 does not run while the kernel is here.
+            unsafe { dst.copy_from_nonoverlapping(bytes[off..].as_ptr(), len) };
+            if user_executable(desc) {
+                arch::sync_icache(dst as u64, len as u64);
+            }
+        })
+    }
+
+    /// Reads `buf.len()` bytes from user address `va`, through the linear
+    /// map. Every page must be mapped.
+    pub fn read(&self, va: u64, buf: &mut [u8]) -> Result<(), UserMapError> {
+        self.for_each_piece(va, buf.len(), |src, _, off, len| {
+            // SAFETY: as in `write`; reading needs only `&self`.
+            unsafe { buf[off..].as_mut_ptr().copy_from_nonoverlapping(src, len) };
+        })
+    }
+
+    /// A new table with a copy of every mapped page, with the same
+    /// descriptor bits (Linux `copy_page_range` without copy-on-write, M4
+    /// plan, Decision 3).
+    pub fn duplicate(&self) -> Result<Self, UserMapError> {
+        let copy = UserPageTable::new()?;
+        let mut t = UserTables::new();
+        for i in 0..ENTRIES {
+            let Some(l3) = table_addr(t.table(self.l2)[i]) else { continue };
+            let new_l3 = zeroed_page(&t).ok_or(UserMapError::NoMemory)?;
+            // Linked in at once, so a failure below frees it with `copy`.
+            t.table_mut(copy.l2)[i] = table_descriptor(new_l3);
+            for j in 0..ENTRIES {
+                let desc = t.table(l3)[j];
+                let Some(pa) = page_addr(desc) else { continue };
+                let new_pa = zeroed_page(&t).ok_or(UserMapError::NoMemory)?;
+                // SAFETY: two different whole pages in the linear map: `pa`
+                // is this table's (we hold `&self`), `new_pa` was just
+                // allocated.
+                unsafe { t.ptr(new_pa).copy_from_nonoverlapping(t.ptr(pa), PAGE_SIZE as usize) };
+                if user_executable(desc) {
+                    arch::sync_icache(t.ptr(new_pa) as u64, PAGE_SIZE);
+                }
+                t.table_mut(new_l3)[j] = with_page_addr(desc, new_pa);
+            }
+        }
+        // `copy` was never loaded; this only orders the stores.
+        arch::pte_barrier();
+        Ok(copy)
+    }
+
+    /// Loads this table into `TTBR0` (Linux `cpu_switch_mm`).
+    pub fn activate(&self) {
+        let mut loaded = LOADED.lock_irqsave();
+        // SAFETY: `l0` is a complete table whose `L1[1]` is the kernel's own
+        // slot entry, so the kernel's low mappings are unchanged. `Drop`
+        // loads the kernel table first if this one is still loaded, so it is
+        // never freed while loaded. One CPU until M7.
+        unsafe { arch::switch_ttbr0(self.l0.as_u64()) };
+        *loaded = Some(self.l0);
+    }
+
+    /// Frees every page and table this table owns (Linux `free_pgtables`
+    /// and `pgd_free`).
+    fn free_all(&mut self) {
+        let t = UserTables::new();
+        for i in 0..ENTRIES {
+            let Some(l3) = table_addr(t.table(self.l2)[i]) else { continue };
+            for &desc in t.table(l3).iter() {
+                if let Some(pa) = page_addr(desc) {
+                    free_page_at(pa);
+                }
+            }
+            free_page_at(l3);
+        }
+        free_page_at(self.l2);
+        free_page_at(self.l1);
+        free_page_at(self.l0);
+    }
+}
+
+/// Loads the kernel's own low table into `TTBR0`: kernel threads and idle
+/// run on it (M4 plan, Decision 8).
+pub fn activate_kernel_table() {
+    let mut loaded = LOADED.lock_irqsave();
+    load_kernel_table(&mut loaded);
+}
+
+fn load_kernel_table(loaded: &mut Option<PhysAddr>) {
+    // SAFETY: the kernel's own low table, made by `paging_init`, lives as
+    // long as the kernel and maps the kernel slot.
+    unsafe { arch::switch_ttbr0(kernel_roots().low.as_u64()) };
+    *loaded = None;
+}
+
+impl Drop for UserPageTable {
+    fn drop(&mut self) {
+        // IRQs stay masked until the table is off `TTBR0`. M7 must revisit
+        // this, when a table can be loaded on another CPU.
+        let mut loaded = LOADED.lock_irqsave();
+        if *loaded == Some(self.l0) {
+            load_kernel_table(&mut loaded);
+        }
+        drop(loaded);
+        // Not loaded, and its TLB entries went with the last `TTBR0`
+        // change (`tlbi vmalle1`), so the pages may go.
+        self.free_all();
+    }
+}

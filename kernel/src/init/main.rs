@@ -12,7 +12,9 @@ use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
-use crate::mm::selftest::{heap_selftest, kstack_selftest, page_alloc_selftest, uaccess_selftest};
+use crate::mm::selftest::{
+    heap_selftest, kstack_selftest, page_alloc_selftest, uaccess_selftest, user_page_table_selftest,
+};
 use crate::pr_info;
 use crate::time::tick_common::{tick_selftest, time_init};
 use crate::usr::initramfs_data::PROGRAMS;
@@ -97,6 +99,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
     page_alloc_selftest();
     heap_selftest();
     kstack_selftest();
+    user_page_table_selftest();
     uaccess_selftest();
     // Linux: `init_IRQ`, after `mm_core_init` (`init/main.c:1049`, `:1094`).
     foundation::irq::init(&mmu).unwrap_or_else(|e| panic!("init_IRQ: {:?}", e));
