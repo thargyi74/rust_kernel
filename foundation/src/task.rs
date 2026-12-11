@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Threads: each has its own kernel stack, its saved registers and its
+//! user thread pointer, and [`switch_to`] moves the CPU from one to the
+//! next. Linux counterpart: the `thread_struct` part of `struct
+//! task_struct` (`asm/processor.h:152-176`), `kernel_thread` and
+//! `copy_thread` (`kernel/fork.c`, `arch/arm64/kernel/process.c:440-517`),
+//! `__switch_to` (`process.c:730-778`) and `schedule_tail` →
+//! `finish_task_switch` (`kernel/sched/core.c`).
+//!
+//! `foundation` owns the running thread's `Arc` (M4 plan, Decision 7):
+//! [`CURRENT`] holds one strong count of it, made by `Arc::into_raw`. A
+//! switch moves that count into [`LAST`] and puts `next`'s in `CURRENT`;
+//! the thread that runs next drops `LAST`, once the switch has saved the
+//! old thread's registers. Both statics use plain loads and stores: only
+//! `switch_to` and `schedule_tail` write them, with IRQs masked, on the one
+//! CPU (until M7).
+
+use crate::arch::{self, CpuContext};
+use crate::mm::kstack::KernelStack;
+use alloc::sync::Arc;
+use core::cell::UnsafeCell;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+
+/// Where a thread's kernel stack is.
+enum Stack {
+    /// The boot stack in the image: the thread [`init_idle`] makes.
+    Boot,
+    /// A vmapped stack, freed with the thread.
+    Kernel(KernelStack),
+}
+
+/// A kernel thread: what the CPU needs to stop it and run it again.
+pub struct Thread {
+    stack: Stack,
+    /// The callee-saved registers, sp and pc, while the thread is not
+    /// running. Only `switch_to` reads or writes them.
+    context: UnsafeCell<CpuContext>,
+    /// `TPIDR_EL0` while the thread is not running. While it runs, the
+    /// register holds the value.
+    tls: AtomicU64,
+}
+
+// SAFETY: the only shared state behind `&Thread` that is not atomic is
+// `context`. Only `switch_to` touches it, through raw pointers: it writes
+// the running thread's context and reads the next one's, with IRQs masked,
+// on the one CPU (until M7), so no two accesses overlap. `KernelStack` and
+// `Stack::Boot` hold only addresses and the stack's pages, which `&Thread`
+// methods only read.
+unsafe impl Sync for Thread {}
+
+impl Thread {
+    /// The stack as `(bottom, top)`.
+    pub fn stack_range(&self) -> (u64, u64) {
+        match &self.stack {
+            Stack::Boot => {
+                let s = arch::image_layout().stack;
+                (s.start().as_u64(), s.end().as_u64())
+            }
+            Stack::Kernel(k) => (k.bottom(), k.top()),
+        }
+    }
+
+    /// Bytes at the bottom of the stack never used so far.
+    pub fn stack_unused(&self) -> u64 {
+        match &self.stack {
+            Stack::Boot => crate::mm::boot_stack_unused(),
+            Stack::Kernel(k) => k.unused_bytes(),
+        }
+    }
+}
+
+/// The running thread; null before [`init_idle`].
+static CURRENT: AtomicPtr<Thread> = AtomicPtr::new(ptr::null_mut());
+/// The thread that just switched away, until the next thread drops it.
+static LAST: AtomicPtr<Thread> = AtomicPtr::new(ptr::null_mut());
+
+/// Makes the boot code a [`Thread`] on the boot stack, and the current one
+/// (Linux `init_idle(current, ...)` from `sched_init`). Needs the heap.
+///
+/// # Panics
+///
+/// On a second call.
+pub fn init_idle() {
+    if !CURRENT.load(Relaxed).is_null() {
+        panic!("init_idle called twice");
+    }
+    let idle = Arc::new(Thread { stack: Stack::Boot, context: UnsafeCell::new(CpuContext::zero()), tls: AtomicU64::new(0) });
+    CURRENT.store(Arc::into_raw(idle).cast_mut(), Relaxed);
+}
+
+/// The running thread.
+///
+/// # Panics
+///
+/// Before [`init_idle`].
+pub fn current() -> Arc<Thread> {
+    let p = CURRENT.load(Relaxed);
+    if p.is_null() {
+        panic!("task::current before init_idle");
+    }
+    // SAFETY: `p` came from `Arc::into_raw`, and `CURRENT` owns one strong
+    // count of it. Only `switch_to` moves that count, and only from the
+    // running thread, which is this code; so the thread is alive here.
+    // Adding a count first gives the new `Arc` its own.
+    unsafe {
+        Arc::increment_strong_count(p);
+        Arc::from_raw(p)
+    }
+}
+
+/// A new kernel thread that will run `f(arg)` on its own stack, the first
+/// time a switch reaches it, with IRQs on. `None` if no kernel stack is
+/// left. If `f` returns, the thread's `eret` traps (M4 plan, Decision 14).
+pub fn kernel_thread(f: fn(usize), arg: usize) -> Option<Arc<Thread>> {
+    let stack = KernelStack::new()?;
+    // SAFETY: the frame goes at the top of a stack just made: mapped
+    // read-write, `THREAD_SIZE` long, its top page-aligned, and used by
+    // nothing else.
+    let context = unsafe { arch::kernel_thread_context(stack.top(), kernel_thread_start, f as usize, arg) };
+    Some(Arc::new(Thread { stack: Stack::Kernel(stack), context: UnsafeCell::new(context), tls: AtomicU64::new(0) }))
+}
+
+/// What `ret_from_fork` calls for a kernel thread: `f(arg)`. The thread
+/// function is a Rust `fn`, whose ABI is not the C one the assembly uses,
+/// so the assembly calls this instead.
+extern "C" fn kernel_thread_start(f: usize, arg: usize) {
+    // SAFETY: `f` is `f as usize` of a `fn(usize)`, stored by
+    // `kernel_thread` in the context and carried here by `ret_from_fork`
+    // unchanged. A `fn` pointer and `usize` have the same size on this
+    // target.
+    let f = unsafe { core::mem::transmute::<usize, fn(usize)>(f) };
+    f(arg)
+}
+
+/// Stops the running thread and runs `next`, which continues where it
+/// last stopped (or starts, if new). Returns when a later switch comes
+/// back to this thread. Linux `context_switch` → `__switch_to`
+/// (`process.c:730-778`): the TLS switch, then `cpu_switch_to`.
+///
+/// # Panics
+///
+/// If IRQs are not masked, or before [`init_idle`].
+pub fn switch_to(next: Arc<Thread>) {
+    if !arch::irqs_disabled() {
+        panic!("switch_to with IRQs on");
+    }
+    let prev = CURRENT.load(Relaxed);
+    if prev.is_null() {
+        panic!("switch_to before init_idle");
+    }
+    if ptr::eq(prev, Arc::as_ptr(&next)) {
+        return;
+    }
+    if !LAST.load(Relaxed).is_null() {
+        panic!("switch_to: the last switch was never finished");
+    }
+    let next = Arc::into_raw(next);
+    // SAFETY: `CURRENT`'s count keeps `prev` alive, and the count just
+    // taken from `next` keeps `next` alive.
+    let (prev_t, next_t) = unsafe { (&*prev, &*next) };
+    prev_t.tls.store(arch::tls_thread_switch(next_t.tls.load(Relaxed)), Relaxed);
+    LAST.store(prev, Relaxed);
+    CURRENT.store(next.cast_mut(), Relaxed);
+    // SAFETY: IRQs are masked (checked above), on the one CPU. `prev` is the
+    // running thread, so only this switch writes its context, and nothing
+    // reads it until a switch loads it again. `next` is not running (it is
+    // not `prev`), so its context was saved by an earlier switch or made by
+    // `kernel_thread`, and its stack stays mapped while its `Thread` lives,
+    // which `CURRENT` now ensures.
+    unsafe { arch::cpu_switch_to(prev_t.context.get(), next_t.context.get()) };
+    finish_task_switch();
+}
+
+/// Drops the thread that switched away to get here (Linux
+/// `finish_task_switch` → `put_task_struct_rcu_user`). Its registers are
+/// saved by now, so its stack may go with it.
+fn finish_task_switch() {
+    let last = LAST.load(Relaxed);
+    LAST.store(ptr::null_mut(), Relaxed);
+    if !last.is_null() {
+        // SAFETY: `last` is the count that `CURRENT` held for the thread
+        // that switched away; `switch_to` moved it here, unchanged.
+        drop(unsafe { Arc::from_raw(last) });
+    }
+}
+
+/// A new thread's first Rust code, from `ret_from_fork` (Linux
+/// `schedule_tail`, `core.c`): finish the switch, then turn IRQs on, as
+/// `finish_task_switch`'s run-queue unlock does in Linux.
+#[unsafe(no_mangle)]
+extern "C" fn schedule_tail() {
+    finish_task_switch();
+    arch::local_irq_enable();
+}
+
+/// The running thread's user thread pointer, `TPIDR_EL0`.
+pub fn user_tls() -> u64 {
+    arch::read_user_tls()
+}
+
+/// Sets the running thread's user thread pointer, `TPIDR_EL0`.
+pub fn set_user_tls(v: u64) {
+    arch::write_user_tls(v)
+}
+
+/// The running thread's stack as `(bottom, top)`, or `None` before
+/// [`init_idle`], for the bad-stack report. It takes no lock and changes
+/// no count, so it is safe on the overflow stack.
+pub(crate) fn current_stack_range_unlocked() -> Option<(u64, u64)> {
+    let p = CURRENT.load(Relaxed);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `CURRENT`'s count keeps the running thread alive; this only
+    // reads its stack's bounds.
+    Some(unsafe { &*p }.stack_range())
+}

@@ -34,19 +34,27 @@ pub fn outside_packages(cargo_lock: &str) -> Vec<String> {
     outside
 }
 
-/// The only functions that may hold atomic read-modify-write instructions.
-/// A new entry needs a reason why nothing reaches it with the MMU off.
+/// The only functions that may hold atomic read-modify-write instructions,
+/// besides those [`ALLOWED_RMW_PREFIXES`] covers. A new entry needs a
+/// reason why nothing reaches it with the MMU off.
 pub const ALLOWED_RMW: &[&str] = &[
     // `SpinLock`, which asserts the MMU is on first.
     "<core::sync::atomic::Atomic<u16>>::fetch_add",
     "core::sync::atomic::atomic_compare_exchange::<u16>",
-    // `Arc` (the heap self-test): an `Arc` exists only once the heap does,
-    // after the MMU is on; before `init_heap` every allocation fails. Each
-    // new `Arc<T>` brings its own names.
-    "<alloc::sync::Arc<u32> as core::clone::Clone>::clone",
-    "<alloc::sync::Arc<u32> as core::ops::drop::Drop>::drop",
-    "<alloc::sync::Weak<u32, &alloc::alloc::Global> as core::ops::drop::Drop>::drop",
 ];
+
+/// Name prefixes of functions that may hold atomic read-modify-write
+/// instructions: `Arc` and `Weak` (M4 plan, Decision 11). An `Arc` exists
+/// only once the heap does, after the MMU is on; before `init_heap` every
+/// allocation fails. Each new `Arc<T>` brings its own names, so a list
+/// would grow with every type.
+pub const ALLOWED_RMW_PREFIXES: &[&str] = &["<alloc::sync::Arc<", "<alloc::sync::Weak<", "alloc::sync::Arc<"];
+
+/// Whether the function `name` (demangled) may hold atomic
+/// read-modify-write instructions.
+pub fn rmw_allowed(name: &str) -> bool {
+    ALLOWED_RMW.contains(&name) || ALLOWED_RMW_PREFIXES.iter().any(|p| name.starts_with(p))
+}
 
 /// Instructions the MMU-off rule forbids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +192,28 @@ Disassembly of section .text:
         let found = functions_using(DISASM, Forbidden::Rmw);
         let want: Vec<&str> = vec!["<core::sync::atomic::Atomic<u16>>::fetch_add", "lse::user"];
         assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn arc_functions_are_allowed_by_prefix() {
+        for name in [
+            "<alloc::sync::Arc<foundation::task::Thread> as core::clone::Clone>::clone",
+            "<alloc::sync::Arc<foundation::task::Thread> as core::ops::drop::Drop>::drop",
+            "<alloc::sync::Weak<foundation::task::Thread, &alloc::alloc::Global> as core::ops::drop::Drop>::drop",
+            "alloc::sync::Arc<foundation::task::Thread>::drop_slow",
+            "alloc::sync::Arc<foundation::task::Thread>::increment_strong_count",
+        ] {
+            assert!(rmw_allowed(name), "{name}");
+        }
+        assert!(rmw_allowed("<core::sync::atomic::Atomic<u16>>::fetch_add"));
+    }
+
+    #[test]
+    fn other_rmw_is_still_reported() {
+        assert!(!rmw_allowed("<core::sync::atomic::Atomic<bool>>::swap"));
+        assert!(!rmw_allowed("kernel::kernel::sched::core::schedule"));
+        // A prefix must start the name, not appear inside it.
+        assert!(!rmw_allowed("kernel::f::<alloc::sync::Arc<u8>>"));
     }
 
     #[test]

@@ -9,6 +9,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+extern crate alloc;
+
 pub mod arch;
 pub mod boot;
 pub mod console;
@@ -17,6 +19,7 @@ pub mod irq;
 pub mod mm;
 pub mod power;
 pub mod sync;
+pub mod task;
 pub mod time;
 pub mod uaccess;
 pub mod user;

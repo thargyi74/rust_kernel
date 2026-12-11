@@ -45,6 +45,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "arch_timer: cp15 timer running at ",
                 "MHz (virt).",
                 "rust_kernel: tick self-test OK (HZ=250, 25 jiffies in ",
+                "rust_kernel: context switch self-test OK (4 switches, TLS kept)",
                 // The first user program, at EL0 (Review Focus 1-3).
                 "Hello from EL0!",
                 "rust_kernel: unknown system call 18446744073709551615",
@@ -206,6 +207,22 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Insufficient stack space to handle exception!",
                 "Task stack:     [0x",
                 "IRQ stack:      [0x",
+                "Kernel panic - not syncing: kernel stack overflow",
+            ],
+            must_not_contain: &["boot OK"],
+        },
+        timeout: Duration::from_secs(10),
+    },
+    Scenario {
+        // The same overflow on a kernel thread's vmapped stack: the guard
+        // is the unmapped THREAD_SIZE below it, in the kernel-stack area.
+        name: "kstack-overflow",
+        features: &["test-kstack-overflow"],
+        machine: "virt",
+        expect: Expect {
+            must_contain: &[
+                "Insufficient stack space to handle exception!",
+                "Task stack:     [0xffff8000",
                 "Kernel panic - not syncing: kernel stack overflow",
             ],
             must_not_contain: &["boot OK"],

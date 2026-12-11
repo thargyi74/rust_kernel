@@ -254,22 +254,22 @@ extern "C" fn unhandled_handler(regs: &mut PtRegs, vector: u64) -> ! {
 
 /// The kernel `sp` ran into the guard page (`handle_bad_stack` →
 /// `panic_bad_stack`, `traps.c:903-929`). Reached from `__bad_stack`, on the
-/// overflow stack. The IRQ stack is `[0..0]` before `irq::init`.
+/// overflow stack. The task stack is the running thread's, or the boot
+/// stack before `task::init_idle`; the IRQ stack is `[0..0]` before
+/// `irq::init`.
 #[unsafe(no_mangle)]
 extern "C" fn handle_bad_stack(regs: &mut PtRegs) -> ! {
     fatal_enter();
     let (esr, far) = (read_esr(), read_far());
-    let task = super::image_layout().stack;
+    let (task_start, task_end) = crate::task::current_stack_range_unlocked().unwrap_or_else(|| {
+        let s = super::image_layout().stack;
+        (s.start().as_u64(), s.end().as_u64())
+    });
     let (ovf_start, ovf_end) = overflow_stack_range();
     let _ = writeln!(Console, "Insufficient stack space to handle exception!");
     let _ = writeln!(Console, "ESR: 0x{esr:016x} -- {}", class_str(esr));
     let _ = writeln!(Console, "FAR: 0x{far:016x}");
-    let _ = writeln!(
-        Console,
-        "Task stack:     [0x{:016x}..0x{:016x}]",
-        task.start().as_u64(),
-        task.end().as_u64()
-    );
+    let _ = writeln!(Console, "Task stack:     [0x{task_start:016x}..0x{task_end:016x}]");
     let (irq_start, irq_end) = crate::irq::irq_stack();
     let _ = writeln!(Console, "IRQ stack:      [0x{irq_start:016x}..0x{irq_end:016x}]");
     let _ = writeln!(Console, "Overflow stack: [0x{ovf_start:016x}..0x{ovf_end:016x}]");

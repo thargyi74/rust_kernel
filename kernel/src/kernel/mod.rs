@@ -5,4 +5,5 @@ pub mod exit;
 pub mod irq;
 pub mod panic;
 pub mod printk;
+pub mod sched;
 pub mod syscall;

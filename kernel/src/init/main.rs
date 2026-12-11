@@ -3,6 +3,7 @@
 
 use crate::drivers::firmware::psci::psci_dt_init;
 use crate::kernel::irq::irq_selftest;
+use crate::kernel::sched::selftest::context_switch_selftest;
 use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
@@ -99,6 +100,17 @@ pub fn start_kernel(info: BootInfo) -> ! {
     // As in Linux (`init/main.c:1117-1118`), interrupts stay on from here.
     foundation::irq::local_irq_enable();
     tick_selftest();
+    // Linux: `init_idle(current, ...)` from `sched_init`: the boot code
+    // becomes a thread, on the boot stack.
+    foundation::task::init_idle();
+    context_switch_selftest();
+    #[cfg(feature = "test-kstack-overflow")]
+    {
+        let t = foundation::task::kernel_thread(|_| { core::hint::black_box(recurse(0)); }, 0)
+            .unwrap_or_else(|| panic!("kstack-overflow: no kernel stack"));
+        foundation::irq::local_irq_disable();
+        foundation::task::switch_to(t);
+    }
 
     // The user programs, one after the other. Linux runs `/sbin/init`
     // from `kernel_init`. A fault kills only its program.
@@ -187,10 +199,11 @@ impl core::fmt::Display for PanicsWhenShown {
     }
 }
 
-/// Recurses until the boot stack runs into its guard page, for the
-/// `stack-overflow` scenario. The `u64::MAX` exit is never taken, but the
-/// compiler cannot prove that, so it does not warn about endless recursion.
-#[cfg(feature = "test-stack-overflow")]
+/// Recurses until the stack runs into its guard page, for the
+/// `stack-overflow` (boot stack) and `kstack-overflow` (a kernel thread's
+/// stack) scenarios. The `u64::MAX` exit is never taken, but the compiler
+/// cannot prove that, so it does not warn about endless recursion.
+#[cfg(any(feature = "test-stack-overflow", feature = "test-kstack-overflow"))]
 fn recurse(depth: u64) -> u64 {
     let mut buf = [depth; 64];
     core::hint::black_box(&mut buf);

@@ -16,6 +16,7 @@
 //! handler ends the run, the EL0 sync stub reloads that context and returns
 //! to `enter_user`'s caller.
 
+use super::process::CpuContext;
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
@@ -35,11 +36,9 @@ pub(crate) struct PtRegs {
     pub pc: u64,
     /// The PSTATE `eret` restores (`SPSR_EL1`).
     pub pstate: u64,
-    /// `x0` as the system call saw it; `regs[0]` gets the result (Part 3).
-    #[allow(dead_code)] // first read by the system-call path in Part 3
+    /// `x0` as the system call saw it; `regs[0]` gets the result.
     pub orig_x0: u64,
     /// The system-call number, or `NO_SYSCALL` (-1) (`ptrace.h:93`).
-    #[allow(dead_code)] // first read by the system-call path in Part 3
     pub syscallno: u64,
 }
 
@@ -56,18 +55,7 @@ impl PtRegs {
 const PSR_MODE_EL0T: u64 = 0;
 
 /// `syscallno` when the frame is not a system call (`ptrace.h:93`).
-const NO_SYSCALL: u64 = u64::MAX;
-
-/// The callee-saved registers of the kernel code that started a user
-/// program (Linux `struct cpu_context`, `processor.h:136-150`).
-#[repr(C)]
-struct CpuContext {
-    /// `x19`–`x28`.
-    regs: [u64; 10],
-    fp: u64,
-    sp: u64,
-    pc: u64,
-}
+pub(crate) const NO_SYSCALL: u64 = u64::MAX;
 
 /// Where `__run_user` keeps the kernel's context while a user program
 /// runs. Only the assembly reads and writes it. One CPU until M7.
@@ -81,8 +69,7 @@ struct KernelContext(UnsafeCell<CpuContext>);
 // `RUNNING` flag). No Rust code makes a reference into it.
 unsafe impl Sync for KernelContext {}
 
-static KERNEL_CONTEXT: KernelContext =
-    KernelContext(UnsafeCell::new(CpuContext { regs: [0; 10], fp: 0, sp: 0, pc: 0 }));
+static KERNEL_CONTEXT: KernelContext = KernelContext(UnsafeCell::new(CpuContext::zero()));
 
 /// Linux's `THREAD_SHIFT`: every kernel stack, the boot stack too, is
 /// `THREAD_SIZE` long and aligned to twice that, so this bit of a valid
@@ -298,8 +285,10 @@ global_asm!(
     "    entry_unhandled 0, t, 32, error, 15",
     //
     // The two ways back (`ret_to_kernel`, `ret_to_user`, `entry.S:600-611`).
+    // `ret_from_fork` (process.rs) leaves through `ret_to_user` too.
     "ret_to_kernel:",
     "    kernel_exit 1",
+    ".global ret_to_user",
     "ret_to_user:",
     "    kernel_exit 0",
     //
@@ -377,11 +366,6 @@ global_asm!(
     OVERFLOW_STACK_SIZE = const OVERFLOW_STACK_SIZE,
     KERNEL_CONTEXT = sym KERNEL_CONTEXT,
 );
-
-// The assembly walks `CpuContext` in this order with 16-byte steps.
-const _: () = assert!(offset_of!(CpuContext, fp) == 10 * 8);
-const _: () = assert!(offset_of!(CpuContext, sp) == offset_of!(CpuContext, fp) + 8);
-const _: () = assert!(offset_of!(CpuContext, pc) == offset_of!(CpuContext, sp) + 8);
 
 // `stp x30, x21, [sp, #S_LR]` stores `sp` right after `regs[30]`, and
 // `stp x22, x23, [sp, #S_PC]` stores `pstate` right after `pc`.

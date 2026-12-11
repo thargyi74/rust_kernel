@@ -8,6 +8,7 @@ mod head;
 mod irqflags;
 mod mmu;
 mod paging;
+mod process;
 mod psci;
 mod traps;
 mod uaccess;
@@ -23,6 +24,7 @@ pub(crate) use irqflags::{
 };
 pub(crate) use mmu::mmu_enabled;
 pub(crate) use paging::{enable_paging, image_layout};
+pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
 pub(crate) use psci::system_off;
 pub(crate) use uaccess::{copy_from_user, copy_to_user};
 

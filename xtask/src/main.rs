@@ -233,7 +233,7 @@ fn check_mmu_off_instructions() -> Result<(), String> {
     let disasm = capture(objdump, "llvm-objdump")?;
     let rmw: Vec<String> = policy::functions_using(&disasm, policy::Forbidden::Rmw)
         .into_iter()
-        .filter(|f| !policy::ALLOWED_RMW.contains(&f.as_str()))
+        .filter(|f| !policy::rmw_allowed(f))
         .collect();
     if !rmw.is_empty() {
         return Err(format!(
