@@ -87,6 +87,12 @@ fn main(args: &sys::Args) -> i32 {
     }
     let argv0 = args.arg(0).unwrap_or(b"(none)");
     Line::new().push(b"hello: argc ").num(args.argc()).push(b", argv[0] ").push(argv0).push(b"\n").print();
+    if let Some(arg) = args.arg(1) {
+        Line::new().push(b"hello: argv[1] ").push(arg).push(b"\n").print();
+    }
+    if let Some(env) = args.env(0) {
+        Line::new().push(b"hello: envp[0] ").push(env).push(b"\n").print();
+    }
     if sys::syscall3(u64::MAX, 0, 0, 0) != -ENOSYS {
         return fail(2);
     }

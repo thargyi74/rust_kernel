@@ -14,12 +14,13 @@ use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:213-214`,
-/// `:264`, `:309`).
+/// `:264-265`, `:309`).
 const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
 const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
 const NR_CLONE: u64 = 220;
+const NR_EXECVE: u64 = 221;
 const NR_WAIT4: u64 = 260;
 
 /// The signal a child sends its parent at exit (`signal.h:28`); `fork` is
@@ -159,6 +160,13 @@ pub fn clone(flags: u64) -> i64 {
 /// only handed to the kernel.
 pub fn wait4(pid: i32, status: *mut i32, options: i32) -> i64 {
     syscall6(NR_WAIT4, [pid as i64 as u64, status as u64, options as i64 as u64, 0, 0, 0])
+}
+
+/// `execve(filename, argv, envp)`, with every argument a plain address (a
+/// NUL-ended string, and two NULL-ended arrays of string addresses), so a
+/// program can hand the kernel bad ones. Returns only on an error.
+pub fn execve(filename: u64, argv: u64, envp: u64) -> i64 {
+    syscall6(NR_EXECVE, [filename, argv, envp, 0, 0, 0])
 }
 
 /// `getpid()`.

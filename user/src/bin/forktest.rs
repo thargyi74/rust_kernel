@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Processes from user space: `fork`, `wait4`, `getpid` and `getppid`,
-//! and the errors Linux gives for them (M4 plan, Task 15). Each step
+//! Processes from user space: `fork`, `wait4`, `getpid`, `getppid` and
+//! `execve`, and the errors Linux gives for them (M4 plan, Tasks 15-16). Each step
 //! prints `forktest: <what> OK`, or `forktest: FAIL step N` and returns N.
 //! With `argv[1] == "quiet"` it prints only failures. Linux counterpart:
 //! none (the kernel's `tools/testing/selftests` has similar checks).
@@ -14,10 +14,25 @@ mod sys;
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// `EINVAL`, `ECHILD` and `EFAULT` (`errno-base.h:26`, `:14`, `:18`).
+/// `EINVAL`, `ECHILD`, `EFAULT`, `ENOENT`, `ENOEXEC`, `E2BIG`
+/// (`errno-base.h:26`, `:14`, `:18`, `:6`, `:12`, `:11`) and
+/// `ENAMETOOLONG` (`errno.h:8`).
 const EINVAL: i64 = 22;
 const ECHILD: i64 = 10;
 const EFAULT: i64 = 14;
+const ENOENT: i64 = 2;
+const ENOEXEC: i64 = 8;
+const E2BIG: i64 = 7;
+const ENAMETOOLONG: i64 = 36;
+
+/// Below `TASK_SIZE`, past the program and far below the stack: no area
+/// holds it.
+const UNMAPPED: u64 = 0x50_0000;
+
+/// More argument pointers than `execve` takes: 4200 * 8 bytes is past its
+/// 32 KiB (each points at the same short string).
+const TOO_MANY: usize = 4200;
+static MANY_ARGS: [AtomicU64; TOO_MANY + 1] = [const { AtomicU64::new(0) }; TOO_MANY + 1];
 
 /// `CLONE_VM` (`uapi/linux/sched.h:11`): refused, `clone` is only `fork`.
 const CLONE_VM: u64 = 0x100;
@@ -69,6 +84,16 @@ fn spawn(child: fn() -> i32) -> Option<i32> {
         pid if pid > 0 => Some(pid as i32),
         _ => None,
     }
+}
+
+/// The address of a NUL-ended byte string, for `execve`.
+fn addr(s: &[u8]) -> u64 {
+    s.as_ptr() as u64
+}
+
+/// Runs `execve(path, argv, envp)` and returns its error.
+fn exec(path: u64, argv: &[u64], envp: &[u64]) -> i64 {
+    sys::execve(path, argv.as_ptr() as u64, envp.as_ptr() as u64)
 }
 
 fn main(args: &sys::Args) -> i32 {
@@ -155,5 +180,41 @@ fn run() -> Result<(), u8> {
     check(sys::wait4(c, &mut st, 0) == i64::from(c), 8)?;
     check(st == 0, 8)?;
     ok(b"forktest: orphan adopted by init OK\n");
+
+    // 9-12: a failed exec returns its error, and this program goes on.
+    let argv = [addr(b"forktest\0"), 0];
+    let envp = [0u64];
+    check(exec(addr(b"/nope\0"), &argv, &envp) == -ENOENT, 9)?;
+    ok(b"forktest: execve of a missing file gives -ENOENT OK\n");
+    check(exec(addr(b"/junk\0"), &argv, &envp) == -ENOEXEC, 10)?;
+    ok(b"forktest: execve of a file that is not ELF gives -ENOEXEC OK\n");
+    check(exec(UNMAPPED, &argv, &envp) == -EFAULT, 11)?;
+    // A path with no NUL in PATH_MAX (4096) bytes.
+    let long = [b'a'; 4096];
+    check(exec(addr(&long), &argv, &envp) == -ENAMETOOLONG, 11)?;
+    ok(b"forktest: execve with a bad filename gives -EFAULT, a long one -ENAMETOOLONG OK\n");
+    check(exec(addr(b"/hello\0"), &[addr(b"hello\0"), UNMAPPED, 0], &envp) == -EFAULT, 12)?;
+    let x = addr(b"x\0");
+    for slot in &MANY_ARGS[..TOO_MANY] {
+        slot.store(x, Relaxed);
+    }
+    let many = sys::execve(addr(b"/hello\0"), MANY_ARGS.as_ptr() as u64, envp.as_ptr() as u64);
+    check(many == -E2BIG, 12)?;
+    ok(b"forktest: execve with a bad argv string gives -EFAULT, too many gives -E2BIG OK\n");
+
+    // 13: a child execs hello with an argument and an environment string.
+    if LOUD.load(Relaxed) != 0 {
+        let child = spawn(|| {
+            let argv = [addr(b"hello\0"), addr(b"from-exec\0"), 0];
+            let envp = [addr(b"K=V\0"), 0];
+            exec(addr(b"/hello\0"), &argv, &envp);
+            100
+        })
+        .ok_or(13)?;
+        let mut st = -1i32;
+        check(sys::wait4(child, &mut st, 0) == i64::from(child), 13)?;
+        check(st == 0, 13)?;
+        ok(b"forktest: fork+exec+wait OK\n");
+    }
     Ok(())
 }

@@ -1,14 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Replacing the running task's program. Linux counterpart: `fs/exec.c`
-//! (`kernel_execve` at `:1968`; `begin_new_exec` at `:1136`, which sets
-//! `point_of_no_return` at `:1161`; `exec_mmap` at `:843`, `:884-907`), with the program found in the files built into the
-//! kernel (M4 plan, answer 4).
+//! (`kernel_execve` at `:1968`; `execve` at `:2032` →
+//! `do_execveat_common` at `:1897-1965`; `begin_new_exec` at `:1136`,
+//! which sets `point_of_no_return` at `:1161`; `exec_mmap` at `:843`,
+//! `:884-907`), with the program found in the files built into the kernel
+//! (M4 plan, answer 4).
 
 use crate::fs::binfmt_elf::load_elf_binary;
 use crate::kernel::sched::core::current;
 use crate::usr::initramfs_data::find;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
 use foundation::task::start_thread;
-use klib::uapi::errno::ENOENT;
+use foundation::uaccess::{UserPtr, get_user_u64, strncpy_from_user};
+use klib::uapi::errno::{E2BIG, EFAULT, ENAMETOOLONG, ENOENT};
+
+/// The longest path, its NUL included (`uapi/linux/limits.h:13`).
+const PATH_MAX: usize = 4096;
+/// The longest single argument or environment string, its NUL included
+/// (`uapi/linux/binfmts.h:15`).
+const MAX_ARG_STRLEN: usize = 32 * 4096;
+/// The most bytes of strings (with their NULs) and pointers that `execve`
+/// takes in all: half the 64 KiB stack area, as `load_elf_binary` gives
+/// the initial stack (M4 plan; Linux allows a quarter of the stack rlimit,
+/// `bprm_stack_limits`).
+const ARG_MAX: usize = 32 * 1024;
 
 /// The last part of `path`, after its last `/` (Linux `kbasename`).
 fn kbasename(path: &[u8]) -> &[u8] {
@@ -43,4 +60,99 @@ pub fn kernel_execve(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), 
     drop(me);
     start_thread(entry, sp);
     Ok(())
+}
+
+/// `execve(filename, argv, envp)` (`exec.c:2032`): copies the path, the
+/// argument and environment pointers and their strings in from user
+/// memory, holding no lock, then runs [`kernel_execve`]. Returns 0 on
+/// success; the system-call path writes it into the new program's `x0`,
+/// as in Linux. On an error the caller's program goes on:
+/// - a path, a pointer or a string that cannot be read: `-EFAULT`;
+/// - a path with no NUL within `PATH_MAX` bytes: `-ENAMETOOLONG`;
+/// - a string with no NUL within `MAX_ARG_STRLEN`, or more than `ARG_MAX`
+///   bytes of strings and pointers in all: `-E2BIG`;
+/// - then `kernel_execve`'s errors (`-ENOENT`, `-ENOEXEC`, ...).
+///
+/// A NULL `argv` or `envp` is an empty list. An empty `argv` gets `""` as
+/// `argv[0]`, as Linux adds it (`exec.c:1950-1962`), so a program that
+/// starts at `argv[1]` cannot walk into `envp`.
+pub fn sys_execve(filename: u64, argv: u64, envp: u64) -> i64 {
+    match do_execve(filename, argv, envp) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn do_execve(filename: u64, argv: u64, envp: u64) -> Result<(), i64> {
+    let mut path = vec![0u8; PATH_MAX];
+    let len = strncpy_from_user(&mut path, UserPtr(filename)).map_err(|_| -EFAULT)?;
+    if len == PATH_MAX {
+        return Err(-ENAMETOOLONG);
+    }
+    path.truncate(len);
+    let mut args = Strings::new();
+    let argv_ptrs = args.read_pointers(argv)?;
+    let envp_ptrs = args.read_pointers(envp)?;
+    let mut argv_at: Vec<Range<usize>> = argv_ptrs.iter().map(|&p| args.copy_string(p)).collect::<Result<_, _>>()?;
+    let envp_at: Vec<Range<usize>> = envp_ptrs.iter().map(|&p| args.copy_string(p)).collect::<Result<_, _>>()?;
+    if argv_at.is_empty() {
+        argv_at.push(0..0);
+    }
+    let argv: Vec<&[u8]> = argv_at.iter().map(|r| &args.bytes[r.clone()]).collect();
+    let envp: Vec<&[u8]> = envp_at.iter().map(|r| &args.bytes[r.clone()]).collect();
+    kernel_execve(&path, &argv, &envp)
+}
+
+/// The argument and environment strings copied in so far, one after the
+/// other without their NULs, and what is left of `ARG_MAX`.
+struct Strings {
+    bytes: Vec<u8>,
+    budget: usize,
+}
+
+impl Strings {
+    fn new() -> Strings {
+        Strings { bytes: Vec::new(), budget: ARG_MAX }
+    }
+
+    /// Takes `n` bytes from the budget; `-E2BIG` if they are not there.
+    fn charge(&mut self, n: usize) -> Result<(), i64> {
+        self.budget = self.budget.checked_sub(n).ok_or(-E2BIG)?;
+        Ok(())
+    }
+
+    /// The pointers of the NULL-ended user array at `at` (Linux `count`
+    /// and `get_user_arg_ptr`), each charged 8 bytes. NULL `at` is empty.
+    fn read_pointers(&mut self, at: u64) -> Result<Vec<u64>, i64> {
+        let mut ptrs = Vec::new();
+        if at == 0 {
+            return Ok(ptrs);
+        }
+        loop {
+            let slot = at.checked_add(8 * ptrs.len() as u64).ok_or(-EFAULT)?;
+            let p = get_user_u64(UserPtr(slot)).map_err(|_| -EFAULT)?;
+            if p == 0 {
+                return Ok(ptrs);
+            }
+            self.charge(8)?;
+            ptrs.push(p);
+        }
+    }
+
+    /// Copies the string at user address `p` in, charged with its NUL
+    /// (Linux `copy_strings`), and returns where it lies in `bytes`.
+    fn copy_string(&mut self, p: u64) -> Result<Range<usize>, i64> {
+        // Room for the longest string allowed and its NUL: no NUL within
+        // that is `-E2BIG`.
+        let room = self.budget.min(MAX_ARG_STRLEN);
+        let start = self.bytes.len();
+        self.bytes.resize(start + room, 0);
+        let len = strncpy_from_user(&mut self.bytes[start..], UserPtr(p)).map_err(|_| -EFAULT)?;
+        if len == room {
+            return Err(-E2BIG);
+        }
+        self.bytes.truncate(start + len);
+        self.charge(len + 1)?;
+        Ok(start..start + len)
+    }
 }
