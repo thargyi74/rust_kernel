@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Ending a task and waiting for children. Linux counterpart:
 //! `kernel/exit.c` (`do_exit` at `:906-1029`, `check_stack_usage` at
-//! `:853-872`, `kernel_wait` and `do_wait`).
+//! `:853-872`, `kernel_wait`, `do_wait` and `kernel_wait4` at
+//! `:1857-1898`), and `getpid`/`getppid` (`kernel/sys.c:999-1022`).
 
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_process};
@@ -9,8 +10,10 @@ use crate::kernel::task::{Pid, TaskState};
 use crate::pr_info;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::mm::layout::THREAD_SIZE;
+use foundation::uaccess::{UserPtr, put_user_i32};
 use klib::process::{INIT_PID, WaitError, WaitFor, exit_status};
-use klib::uapi::errno::ECHILD;
+use klib::uapi::errno::{ECHILD, EFAULT, EINVAL, ESRCH};
+use klib::uapi::wait::WNOHANG;
 
 /// `exit(error_code)` (`kernel/exit.c:1094-1097`): only the low 8 bits of
 /// the code are kept, as `do_exit((error_code & 0xff) << 8)` keeps them.
@@ -78,6 +81,17 @@ pub fn do_exit(status: u32) -> ! {
 /// reaps it, and returns its PID and wait status (Linux `kernel_wait` →
 /// `do_wait`). `-ECHILD` if no child matches.
 pub fn kernel_wait(which: WaitFor) -> Result<(Pid, u32), i64> {
+    match do_wait(which, false)? {
+        Some(reaped) => Ok(reaped),
+        None => panic!("kernel_wait: woke with no child reaped"),
+    }
+}
+
+/// `do_wait`: reaps a child that `which` matches once one has exited, and
+/// returns its PID and wait status. With `nohang`, `Ok(None)` at once if
+/// none has exited yet; without, it sleeps until one does. `-ECHILD` if no
+/// child matches.
+fn do_wait(which: WaitFor, nohang: bool) -> Result<Option<(Pid, u32)>, i64> {
     let me = current().pid;
     loop {
         // Before the check, so that an exit after it still wakes us.
@@ -88,13 +102,59 @@ pub fn kernel_wait(which: WaitFor) -> Result<(Pid, u32), i64> {
                 set_current_state(TaskState::Running);
                 // `r` holds the child's `Task`; it goes here, after the
                 // `TASKLIST` guard (dropped above).
-                return Ok((r.pid, r.status));
+                return Ok(Some((r.pid, r.status)));
             }
             Err(WaitError::NoChild) => {
                 set_current_state(TaskState::Running);
                 return Err(-ECHILD);
             }
+            Ok(None) if nohang => {
+                set_current_state(TaskState::Running);
+                return Ok(None);
+            }
             Ok(None) => schedule(),
         }
     }
+}
+
+/// `wait4(pid, wstatus, options, rusage)` (`kernel_wait4`,
+/// `exit.c:1857-1898`), with M4's limits (Decision 15): `pid` is -1 (any
+/// child) or a PID, `options` is 0 or `WNOHANG`, and `rusage` is NULL;
+/// anything else is `-EINVAL`. Returns the reaped child's PID, or 0 with
+/// `WNOHANG` while no child has exited. The status is written after the
+/// reap, outside `TASKLIST`; if that write faults the call gives
+/// `-EFAULT`, and the child stays reaped, as in Linux.
+pub fn sys_wait4(pid: i32, wstatus: u64, options: i32, rusage: u64) -> i64 {
+    if options & !WNOHANG != 0 {
+        return -EINVAL;
+    }
+    // `-INT_MIN` is not defined.
+    if pid == i32::MIN {
+        return -ESRCH;
+    }
+    if pid == 0 || pid < -1 || rusage != 0 {
+        return -EINVAL;
+    }
+    let which = if pid == -1 { WaitFor::Any } else { WaitFor::Pid(pid as Pid) };
+    let (child, status) = match do_wait(which, options & WNOHANG != 0) {
+        Ok(Some(reaped)) => reaped,
+        Ok(None) => return 0,
+        Err(e) => return e,
+    };
+    if wstatus != 0 && put_user_i32(UserPtr(wstatus), status as i32).is_err() {
+        return -EFAULT;
+    }
+    i64::from(child)
+}
+
+/// `getpid()`.
+pub fn sys_getpid() -> i64 {
+    i64::from(current().pid)
+}
+
+/// `getppid()`: the parent in the process tree; 0 for PID 1, whose
+/// parent is idle. An orphan's parent is `init`.
+pub fn sys_getppid() -> i64 {
+    let me = current().pid;
+    i64::from(TASKLIST.lock().parent(me).unwrap_or(0))
 }

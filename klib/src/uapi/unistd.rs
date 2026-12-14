@@ -9,3 +9,11 @@ pub const NR_WRITE: u64 = 64;
 pub const NR_EXIT: u64 = 93;
 /// `exit_group(code)` (`syscall.tbl:121`).
 pub const NR_EXIT_GROUP: u64 = 94;
+/// `getpid()` (`syscall.tbl:213`).
+pub const NR_GETPID: u64 = 172;
+/// `getppid()` (`syscall.tbl:214`).
+pub const NR_GETPPID: u64 = 173;
+/// `clone(flags, newsp, parent_tid, tls, child_tid)` (`syscall.tbl:264`).
+pub const NR_CLONE: u64 = 220;
+/// `wait4(pid, wstatus, options, rusage)` (`syscall.tbl:309`).
+pub const NR_WAIT4: u64 = 260;

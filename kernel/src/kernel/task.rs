@@ -126,10 +126,17 @@ impl Task {
 #[derive(Clone, Copy)]
 pub struct Comm([u8; TASK_COMM_LEN]);
 
+impl Comm {
+    /// The name's bytes, without the NUL padding.
+    pub fn as_bytes(&self) -> &[u8] {
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(TASK_COMM_LEN);
+        &self.0[..len]
+    }
+}
+
 impl fmt::Display for Comm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let len = self.0.iter().position(|&b| b == 0).unwrap_or(TASK_COMM_LEN);
-        match core::str::from_utf8(&self.0[..len]) {
+        match core::str::from_utf8(self.as_bytes()) {
             Ok(s) => f.write_str(s),
             Err(_) => f.write_str("?"),
         }

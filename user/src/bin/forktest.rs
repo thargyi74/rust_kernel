@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Processes from user space: `fork`, `wait4`, `getpid` and `getppid`,
+//! and the errors Linux gives for them (M4 plan, Task 15). Each step
+//! prints `forktest: <what> OK`, or `forktest: FAIL step N` and returns N.
+//! With `argv[1] == "quiet"` it prints only failures. Linux counterpart:
+//! none (the kernel's `tools/testing/selftests` has similar checks).
+#![no_std]
+#![no_main]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code, dead_code)]
+#[path = "../sys.rs"]
+mod sys;
+
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// `EINVAL`, `ECHILD` and `EFAULT` (`errno-base.h:26`, `:14`, `:18`).
+const EINVAL: i64 = 22;
+const ECHILD: i64 = 10;
+const EFAULT: i64 = 14;
+
+/// `CLONE_VM` (`uapi/linux/sched.h:11`): refused, `clone` is only `fork`.
+const CLONE_VM: u64 = 0x100;
+
+/// The first byte of the text: mapped, but read-only.
+const TEXT: u64 = 0x40_0000;
+
+/// The lowest page of the 64 KiB stack area (`STACK_TOP - STACK_SIZE`):
+/// inside the area, but far below anything this program's stack reaches,
+/// so it is mapped only when something first touches it.
+const STACK_AREA_BOTTOM: u64 = 0x3fff_0000;
+
+/// A `.data` static that a child changes in its own copy (step 3).
+static SHARED: AtomicU64 = AtomicU64::new(1);
+
+/// The parent's PID, for a child to check `getppid` against (a child's
+/// code is a plain `fn`, which captures nothing).
+static PARENT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether to print the OK lines.
+static LOUD: AtomicU64 = AtomicU64::new(1);
+
+fn ok(line: &[u8]) {
+    if LOUD.load(Relaxed) != 0 {
+        sys::write(1, line);
+    }
+}
+
+/// Prints `forktest: FAIL step N` in one `write` and returns N (N < 100).
+fn fail(step: u8) -> i32 {
+    let mut line = *b"forktest: FAIL step 00\n";
+    line[20] = b'0' + step / 10;
+    line[21] = b'0' + step % 10;
+    // No leading zero: drop the tens digit for steps below 10.
+    if step < 10 {
+        line.copy_within(21.., 20);
+        sys::write(1, &line[..line.len() - 1]);
+    } else {
+        sys::write(1, &line);
+    }
+    i32::from(step)
+}
+
+/// Forks a child that runs `child` and exits with what it returns.
+/// The parent gets the child's PID; `None` if the fork failed.
+fn spawn(child: fn() -> i32) -> Option<i32> {
+    match sys::fork() {
+        0 => sys::exit(child()),
+        pid if pid > 0 => Some(pid as i32),
+        _ => None,
+    }
+}
+
+fn main(args: &sys::Args) -> i32 {
+    if args.arg(1) == Some(b"quiet") {
+        LOUD.store(0, Relaxed);
+    }
+    match run() {
+        Ok(()) => 0,
+        Err(step) => fail(step),
+    }
+}
+
+fn check(cond: bool, step: u8) -> Result<(), u8> {
+    if cond { Ok(()) } else { Err(step) }
+}
+
+fn run() -> Result<(), u8> {
+    // 1. `kernel_init` (PID 1) started us.
+    check(sys::getppid() == 1, 1)?;
+    ok(b"forktest: getppid is 1 OK\n");
+
+    // 2. Only plain `fork` is supported.
+    check(sys::clone(sys::SIGCHLD | CLONE_VM) == -EINVAL, 2)?;
+    ok(b"forktest: clone with CLONE_VM gives -EINVAL OK\n");
+
+    // 3. The child's parent is us; it has its own copy of memory; its exit
+    // code arrives.
+    PARENT.store(sys::getpid() as u64, Relaxed);
+    let child = spawn(|| {
+        if sys::getppid() != PARENT.load(Relaxed) as i64 {
+            return 99;
+        }
+        SHARED.store(2, Relaxed);
+        42
+    })
+    .ok_or(3)?;
+    let mut st = 0i32;
+    check(sys::wait4(child, &mut st, 0) == i64::from(child), 3)?;
+    check(st == 42 << 8 && SHARED.load(Relaxed) == 1, 3)?;
+    ok(b"forktest: fork, exit 42 and wait OK\n");
+
+    // 4. No children left; and we are not our own child.
+    check(sys::wait4(-1, &mut st, 0) == -ECHILD, 4)?;
+    check(sys::wait4(sys::getpid() as i32, &mut st, 0) == -ECHILD, 4)?;
+    ok(b"forktest: wait4 with no child gives -ECHILD OK\n");
+
+    // 5. WNOHANG returns 0 while the child runs; a blocking wait reaps it.
+    // The blocking wait's status goes to an untouched page of the stack
+    // area: the kernel's `STTR` takes a translation fault there, and
+    // demand paging maps the page during the copy.
+    let child = spawn(|| {
+        sys::spin_ms(50);
+        5
+    })
+    .ok_or(5)?;
+    check(sys::wait4(child, &mut st, sys::WNOHANG) == 0, 5)?;
+    check(sys::wait4(child, STACK_AREA_BOTTOM as *mut i32, 0) == i64::from(child), 5)?;
+    check(sys::peek_i32(STACK_AREA_BOTTOM) == 5 << 8, 5)?;
+    ok(b"forktest: wait4 WNOHANG OK\n");
+
+    // 6. Options outside M4's two (0x4000_0000 is Linux's `__WALL`).
+    check(sys::wait4(-1, &mut st, 0x4000_0000) == -EINVAL, 6)?;
+    ok(b"forktest: wait4 with unknown options gives -EINVAL OK\n");
+
+    // 7. A status pointer into read-only text: `STTR` takes a permission
+    // fault, the call gives -EFAULT, and the child is reaped anyway.
+    let child = spawn(|| 0).ok_or(7)?;
+    check(sys::wait4(child, TEXT as *mut i32, 0) == -EFAULT, 7)?;
+    check(sys::wait4(child, &mut st, 0) == -ECHILD, 7)?;
+    ok(b"forktest: wait4 into read-only text gives -EFAULT, child reaped OK\n");
+
+    // 8. An orphan: C forks G and exits; G waits until `init` adopts it,
+    // then exits 7 (`kernel_init` reaps it and prints its status).
+    let c = spawn(|| {
+        let g = spawn(|| {
+            while sys::getppid() != 1 {
+                core::hint::spin_loop();
+            }
+            7
+        });
+        if g.is_some() { 0 } else { 1 }
+    })
+    .ok_or(8)?;
+    check(sys::wait4(c, &mut st, 0) == i64::from(c), 8)?;
+    check(st == 0, 8)?;
+    ok(b"forktest: orphan adopted by init OK\n");
+    Ok(())
+}

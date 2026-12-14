@@ -121,6 +121,29 @@ pub fn kernel_thread(f: fn(usize), arg: usize) -> Option<Arc<Thread>> {
     Some(Arc::new(Thread { stack: Stack::Kernel(stack), context: UnsafeCell::new(context), tls: AtomicU64::new(0) }))
 }
 
+/// A copy of the running thread for `fork` (Linux `copy_thread`,
+/// `process.c:413-521`): a new stack whose user frame is a copy of the
+/// running thread's, with `x0 = 0`, so the child returns 0 from the
+/// system call; it starts in `ret_from_fork` and goes straight back to
+/// user mode. Its user thread pointer is the live `TPIDR_EL0`. `None` if
+/// no kernel stack is left.
+///
+/// # Panics
+///
+/// On the idle thread, which has no user frame.
+pub fn fork_thread() -> Option<Arc<Thread>> {
+    let parent = current_frame();
+    let stack = KernelStack::new()?;
+    // SAFETY: the new frame goes at the top of a stack just made: mapped
+    // read-write, `THREAD_SIZE` long, its top page-aligned, and used by
+    // nothing else. `parent` is the running thread's user frame: complete
+    // (the EL0 stub built it), and only read here; the EL0 handlers hold
+    // it only as a raw pointer while a kernel hook runs.
+    let context = unsafe { arch::fork_thread_context(stack.top(), parent) };
+    let tls = AtomicU64::new(arch::read_user_tls());
+    Some(Arc::new(Thread { stack: Stack::Kernel(stack), context: UnsafeCell::new(context), tls }))
+}
+
 /// What `ret_from_fork` calls for a kernel thread: `f(arg)`. The thread
 /// function is a Rust `fn`, whose ABI is not the C one the assembly uses,
 /// so the assembly calls this instead.

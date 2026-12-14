@@ -5,7 +5,8 @@
 //! decoded call has no empty slots, so it needs no bounds check.
 
 use crate::fs::read_write::sys_write;
-use crate::kernel::exit::sys_exit;
+use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
+use crate::kernel::fork::sys_clone;
 use crate::pr_info;
 use klib::syscall::{Syscall, decode};
 use klib::uapi::errno::ENOSYS;
@@ -16,6 +17,10 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
     match decode(nr, args) {
         Syscall::Write { fd, buf, count } => sys_write(fd, buf, count),
         Syscall::Exit { code } | Syscall::ExitGroup { code } => sys_exit(code),
+        Syscall::Clone { flags, newsp, .. } => sys_clone(flags, newsp),
+        Syscall::Wait4 { pid, wstatus, options, rusage } => sys_wait4(pid, wstatus, options, rusage),
+        Syscall::Getpid => sys_getpid(),
+        Syscall::Getppid => sys_getppid(),
         Syscall::Unknown { nr } => {
             pr_info!("rust_kernel: unknown system call {}", nr);
             -ENOSYS

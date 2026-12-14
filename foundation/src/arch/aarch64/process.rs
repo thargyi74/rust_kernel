@@ -155,6 +155,30 @@ pub(crate) unsafe fn kernel_thread_context(
     CpuContext { regs: saved, fp: 0, sp: frame as u64, pc }
 }
 
+/// Copies the running thread's user frame `parent` to the top of a new
+/// stack, with `x0 = 0` (fork's return value in the child), and returns
+/// the context that starts the child in `ret_from_fork`: `x19 = 0` marks
+/// a user thread, so it goes straight to `ret_to_user` (Linux
+/// `copy_thread` for a user task, `process.c:413-521`).
+///
+/// # Safety
+///
+/// - `[top - size_of::<PtRegs>(), top)` is mapped, writable, 16-byte
+///   aligned at `top`, and used by nothing else;
+/// - `parent` is a complete user frame that no one writes while this runs.
+pub(crate) unsafe fn fork_thread_context(top: u64, parent: *const PtRegs) -> CpuContext {
+    let frame = task_pt_regs(top);
+    // SAFETY: the caller vouches for both frames; they lie on different
+    // stacks, so they do not overlap.
+    unsafe {
+        frame.copy_from_nonoverlapping(parent, 1);
+        (*frame).regs[0] = 0;
+    }
+    // Taking the address of an extern static is safe; we never read through it.
+    let pc = (&raw const ret_from_fork) as u64;
+    CpuContext { regs: [0; 10], fp: 0, sp: frame as u64, pc }
+}
+
 /// Where a thread's user frame lies: the `PtRegs` at the very top of its
 /// kernel stack (Linux `task_pt_regs`, `processor.h:386-387`). Every
 /// exception from EL0 builds its frame there, because `SP_EL1` is the

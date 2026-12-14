@@ -2,6 +2,7 @@
 //! Linux counterpart: `kernel/` (the hardware-independent core).
 
 pub mod exit;
+pub mod fork;
 pub mod irq;
 pub mod panic;
 pub mod pid;

@@ -20,3 +20,8 @@ bench = false
 name = "undef"
 test = false
 bench = false
+
+[[bin]]
+name = "forktest"
+test = false
+bench = false

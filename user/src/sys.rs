@@ -13,9 +13,20 @@
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
-/// System-call numbers (`scripts/syscall.tbl:83`, `:120`).
+/// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:213-214`,
+/// `:264`, `:309`).
 const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
+const NR_GETPID: u64 = 172;
+const NR_GETPPID: u64 = 173;
+const NR_CLONE: u64 = 220;
+const NR_WAIT4: u64 = 260;
+
+/// The signal a child sends its parent at exit (`signal.h:28`); `fork` is
+/// `clone(SIGCHLD)`.
+pub const SIGCHLD: u64 = 17;
+/// `wait4`'s option: do not sleep (`wait.h:5`).
+pub const WNOHANG: i32 = 1;
 
 // The first instruction of the program: the kernel enters EL0 here, with
 // `sp` at `argc` (`create_elf_tables`). The linker script puts it at the
@@ -107,6 +118,94 @@ pub fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
         asm!("svc #0", in("x8") nr, inout("x0") a0 => ret, in("x1") a1, in("x2") a2, options(nostack));
     }
     ret as i64
+}
+
+/// A system call with up to six arguments (`__nolibc_syscall6`).
+pub fn syscall6(nr: u64, a: [u64; 6]) -> i64 {
+    let ret: u64;
+    // SAFETY: as in `syscall3`, with x3–x5 as well. A `fork` returns twice,
+    // once in each process, each with its own copy of this frame; to the
+    // code here each return looks like an ordinary one.
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            inout("x0") a[0] => ret,
+            in("x1") a[1],
+            in("x2") a[2],
+            in("x3") a[3],
+            in("x4") a[4],
+            in("x5") a[5],
+            options(nostack),
+        );
+    }
+    ret as i64
+}
+
+/// `fork()` as nolibc makes it, `clone(SIGCHLD, 0, 0, 0, 0)`
+/// (`tools/include/nolibc/sys.h`): the child's PID in the parent, 0 in the
+/// child, or a negative errno.
+pub fn fork() -> i64 {
+    clone(SIGCHLD)
+}
+
+/// `clone(flags, 0, 0, 0, 0)`, for any flags.
+pub fn clone(flags: u64) -> i64 {
+    syscall6(NR_CLONE, [flags, 0, 0, 0, 0, 0])
+}
+
+/// `wait4(pid, status, options, NULL)`: the reaped child's PID, 0 (with
+/// `WNOHANG`), or a negative errno. `status` may be any address: it is
+/// only handed to the kernel.
+pub fn wait4(pid: i32, status: *mut i32, options: i32) -> i64 {
+    syscall6(NR_WAIT4, [pid as i64 as u64, status as u64, options as i64 as u64, 0, 0, 0])
+}
+
+/// `getpid()`.
+pub fn getpid() -> i64 {
+    syscall6(NR_GETPID, [0; 6])
+}
+
+/// `getppid()`.
+pub fn getppid() -> i64 {
+    syscall6(NR_GETPPID, [0; 6])
+}
+
+/// The virtual counter, `CNTVCT_EL0` (the kernel opens it to EL0).
+pub fn read_cntvct() -> u64 {
+    let v: u64;
+    // SAFETY: reading CNTVCT_EL0 has no side effects and touches no
+    // memory; the `isb` keeps the read from being taken early, as Linux's
+    // `__arch_counter_get_cntvct` does.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// The counter's frequency in Hz, `CNTFRQ_EL0`.
+pub fn read_cntfrq() -> u64 {
+    let v: u64;
+    // SAFETY: reading CNTFRQ_EL0 has no side effects and touches no memory.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// Spins for `ms` milliseconds of counter time (M4 plan: spins are timed,
+/// not counted).
+pub fn spin_ms(ms: u64) {
+    let ticks = read_cntfrq() * ms / 1000;
+    let start = read_cntvct();
+    while read_cntvct().wrapping_sub(start) < ticks {
+        core::hint::spin_loop();
+    }
+}
+
+/// Reads the `i32` at `addr`, which the kernel wrote (a `wait4` status
+/// outside every Rust object).
+pub fn peek_i32(addr: u64) -> i32 {
+    // SAFETY: callers pass only an address the kernel has just written
+    // through a successful system call, so it is mapped and readable, and
+    // 4-byte aligned; no Rust object lives there, so nothing aliases it.
+    unsafe { core::ptr::read_volatile(addr as *const i32) }
 }
 
 /// `write(fd, buf, len)`: the bytes written, or a negative errno.

@@ -5,7 +5,7 @@
 //! 64-bit register to the C type of its argument, and the table lookup in
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
-use crate::uapi::unistd::{NR_EXIT, NR_EXIT_GROUP, NR_WRITE};
+use crate::uapi::unistd::{NR_CLONE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_WAIT4, NR_WRITE};
 
 /// A system call, with each argument in its C type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +17,18 @@ pub enum Syscall {
     Exit { code: i32 },
     /// `exit_group(int error_code)` (`kernel/exit.c:1136`).
     ExitGroup { code: i32 },
-    /// A number with no system call in M3 (`sys_ni_syscall`).
+    /// `clone(unsigned long clone_flags, unsigned long newsp, int __user
+    /// *parent_tidptr, unsigned long tls, int __user *child_tidptr)`, in
+    /// the `CLONE_BACKWARDS` order that arm64 uses (`kernel/fork.c:2891`).
+    Clone { flags: u64, newsp: u64, parent_tid: u64, tls: u64, child_tid: u64 },
+    /// `wait4(pid_t upid, int __user *stat_addr, int options, struct
+    /// rusage __user *ru)` (`kernel/exit.c:1916`).
+    Wait4 { pid: i32, wstatus: u64, options: i32, rusage: u64 },
+    /// `getpid(void)` (`kernel/sys.c:999`).
+    Getpid,
+    /// `getppid(void)` (`kernel/sys.c:1016`).
+    Getppid,
+    /// A number with no system call yet (`sys_ni_syscall`).
     Unknown { nr: u64 },
 }
 
@@ -29,6 +40,10 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_WRITE => Syscall::Write { fd: args[0] as u32, buf: args[1], count: args[2] },
         NR_EXIT => Syscall::Exit { code: args[0] as i32 },
         NR_EXIT_GROUP => Syscall::ExitGroup { code: args[0] as i32 },
+        NR_CLONE => Syscall::Clone { flags: args[0], newsp: args[1], parent_tid: args[2], tls: args[3], child_tid: args[4] },
+        NR_WAIT4 => Syscall::Wait4 { pid: args[0] as i32, wstatus: args[1], options: args[2] as i32, rusage: args[3] },
+        NR_GETPID => Syscall::Getpid,
+        NR_GETPPID => Syscall::Getppid,
         nr => Syscall::Unknown { nr },
     }
 }
@@ -50,5 +65,34 @@ mod tests {
         assert_eq!(decode(93, [0x12a, 0, 0, 0, 0, 0]), Syscall::Exit { code: 0x12a });
         assert_eq!(decode(93, [u64::MAX, 0, 0, 0, 0, 0]), Syscall::Exit { code: -1 });
         assert_eq!(decode(94, [3, 0, 0, 0, 0, 0]), Syscall::ExitGroup { code: 3 });
+    }
+
+    #[test]
+    fn decode_clone_backwards_order() {
+        // arm64 has CLONE_BACKWARDS: (flags, newsp, parent_tid, tls, child_tid).
+        assert_eq!(
+            decode(220, [17, 0x7000, 0x10, 0x20, 0x30, 99]),
+            Syscall::Clone { flags: 17, newsp: 0x7000, parent_tid: 0x10, tls: 0x20, child_tid: 0x30 }
+        );
+    }
+
+    #[test]
+    fn decode_wait4_casts() {
+        assert_eq!(
+            decode(260, [u64::MAX, 0x3fff_fff0, 1, 0, 7, 7]),
+            Syscall::Wait4 { pid: -1, wstatus: 0x3fff_fff0, options: 1, rusage: 0 }
+        );
+        // `pid_t` and `int` keep the low 32 bits.
+        assert_eq!(
+            decode(260, [0x1_0000_000a, 0, 0x1_4000_0000, 0x10, 0, 0]),
+            Syscall::Wait4 { pid: 10, wstatus: 0, options: 0x4000_0000, rusage: 0x10 }
+        );
+        assert_eq!(decode(260, [0x8000_0000, 0, 0, 0, 0, 0]), Syscall::Wait4 { pid: i32::MIN, wstatus: 0, options: 0, rusage: 0 });
+    }
+
+    #[test]
+    fn decode_getpid_getppid() {
+        assert_eq!(decode(172, [5; 6]), Syscall::Getpid);
+        assert_eq!(decode(173, [5; 6]), Syscall::Getppid);
     }
 }

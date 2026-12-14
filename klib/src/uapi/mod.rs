@@ -3,5 +3,7 @@
 //! numbers. Linux counterpart: `include/uapi/asm-generic/`.
 
 pub mod errno;
+pub mod sched;
 pub mod signal;
 pub mod unistd;
+pub mod wait;

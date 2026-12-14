@@ -12,8 +12,9 @@ mod sys;
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Loop rounds at the end, so timer interrupts arrive while we run at EL0.
-const SPIN: u64 = 5_000_000;
+/// How long to spin at the end, so timer interrupts arrive while we run
+/// at EL0.
+const SPIN_MS: u64 = 20;
 
 /// `ENOSYS`, `EFAULT` and `EBADF` (`errno.h:18`, `errno-base.h:18`, `:13`).
 const ENOSYS: i64 = 38;
@@ -117,8 +118,6 @@ fn main(args: &sys::Args) -> i32 {
         return fail(7);
     }
     sys::write(1, b"hello: .data and .bss work\n");
-    for i in 0..SPIN {
-        core::hint::black_box(i);
-    }
+    sys::spin_ms(SPIN_MS);
     0
 }

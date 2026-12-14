@@ -9,10 +9,11 @@
 //! through `cargo xtask`.
 
 /// Each program's path and ELF file, in the order `kernel_init` runs them.
-pub static FILES: [(&str, &[u8]); 3] = [
+pub static FILES: [(&str, &[u8]); 4] = [
     ("/hello", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/hello"))),
     ("/fault", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/fault"))),
     ("/undef", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/undef"))),
+    ("/forktest", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/forktest"))),
 ];
 
 /// The file at `path`, if there is one.

@@ -81,6 +81,13 @@ impl AddressSpace {
         self.pt.write(va, bytes).map_err(map_errno)
     }
 
+    /// A copy for `fork`: the same areas, and a copy of every mapped page
+    /// (Linux `dup_mm`; no copy-on-write, M4 plan, answer 3). Pages not
+    /// mapped yet stay demand-zero in the copy too.
+    pub fn duplicate(&self) -> Result<AddressSpace, i64> {
+        Ok(AddressSpace { pt: self.pt.duplicate().map_err(map_errno)?, vmas: self.vmas.clone() })
+    }
+
     /// Loads this space's table into `TTBR0` (Linux `switch_mm`).
     pub fn activate(&self) {
         self.pt.activate()

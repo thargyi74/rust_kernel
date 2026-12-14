@@ -24,7 +24,8 @@ use foundation::boot::BootInfo;
 use foundation::mm::{boot_stack_unused, paging_init};
 use foundation::user::{KernelHooks, set_kernel_hooks};
 use klib::mm::layout::THREAD_SIZE;
-use klib::process::INIT_PID;
+use crate::kernel::exit::kernel_wait;
+use klib::process::{INIT_PID, WaitFor};
 use klib::uapi::signal::signal_name;
 
 /// The first generic kernel function, called once by the architecture's boot
@@ -169,6 +170,11 @@ fn kernel_init(_: usize) {
     run_process("fault", b"/fault", &[b"fault", b"kernel"]);
     run_process("fault", b"/fault", &[b"fault", b"stack"]);
     run_process("undef", b"/undef", &[b"undef"]);
+    run_process("forktest", b"/forktest", &[b"forktest"]);
+    // Orphans that `init` adopted: reap them all.
+    while let Ok((pid, status)) = kernel_wait(WaitFor::Any) {
+        pr_info!("rust_kernel: reaped orphan [{}] status 0x{:04x}", pid, status);
+    }
     // Last, so that its two threads do not shift the PIDs above.
     sched_selftest();
     pr_info!("rust_kernel: boot OK, powering off");
