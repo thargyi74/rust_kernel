@@ -46,7 +46,7 @@ impl PtRegs {
     /// The first frame of a user program: every register 0, `pc` and `sp`
     /// as given, EL0t with all of DAIF clear, and no system call
     /// (`start_thread`, `processor.h:339-344`).
-    fn user(pc: u64, sp: u64) -> Self {
+    pub(crate) fn user(pc: u64, sp: u64) -> Self {
         PtRegs { regs: [0; 31], sp, pc, pstate: PSR_MODE_EL0T, orig_x0: 0, syscallno: NO_SYSCALL }
     }
 }

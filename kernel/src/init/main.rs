@@ -9,6 +9,7 @@ use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
 use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, sched_selftest};
 use crate::kernel::syscall::invoke_syscall;
+use crate::kernel::umh::call_usermodehelper;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
@@ -156,7 +157,10 @@ pub fn rest_init() -> ! {
 /// `/sbin/init` here). A fault kills only its program.
 fn kernel_init(_: usize) {
     exit_wait_selftest();
-    run_init_process("hello", alloc_pid());
+    pr_info!("rust_kernel: running /hello as a process");
+    let (pid, status) =
+        call_usermodehelper(b"/hello", &[b"hello"]).unwrap_or_else(|e| panic!("kernel_init: /hello: {e}"));
+    report_exit("hello", pid, status);
     let n = foundation::irq::irqs_from_user();
     if n == 0 {
         panic!("no timer interrupt arrived while hello ran at EL0");
@@ -168,6 +172,17 @@ fn kernel_init(_: usize) {
     sched_selftest();
     pr_info!("rust_kernel: boot OK, powering off");
     foundation::power::power_off()
+}
+
+/// Prints how process `name[pid]` ended, from its wait status: an exit
+/// code in bits 8-15, or the killing signal in bits 0-6 (`exit.c:1096`).
+fn report_exit(name: &str, pid: u32, status: u32) {
+    let signal = (status & 0x7f) as u8;
+    if signal == 0 {
+        pr_info!("rust_kernel: {}[{}] exited with code {}", name, pid, (status >> 8) & 0xff);
+    } else {
+        pr_info!("rust_kernel: {}[{}] killed by signal {} ({})", name, pid, signal, signal_name(signal));
+    }
 }
 
 /// Runs the user program `/<name>`, with `argv = [name]` (Linux

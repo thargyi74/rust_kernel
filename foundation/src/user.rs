@@ -166,8 +166,9 @@ pub enum UserError {
     /// [`set_syscall_handler`] has not run.
     NoSyscallHandler,
     /// A program is already running: `run_user` was called from inside a
-    /// run (a system-call or interrupt handler). There is one kernel
-    /// context and one window, so runs go one after the other.
+    /// run (a system-call or interrupt handler), or while a process's
+    /// table is loaded. There is one kernel context and one window, so
+    /// runs go one after the other.
     Busy,
 }
 
@@ -219,7 +220,9 @@ pub fn run_user(file: &[u8], argv: &[&[u8]]) -> Result<UserExit, UserError> {
     // With interrupts masked, no handler can start a run between the check
     // and the store.
     let flags = irq::local_irq_save();
-    if RUNNING.load(Relaxed) {
+    // A process's table in `TTBR0` means a program runs as a process, and
+    // its table does not map the window: refuse, as for a nested run.
+    if RUNNING.load(Relaxed) || crate::mm::user_pt::user_table_loaded() {
         irq::local_irq_restore(flags);
         return Err(UserError::Busy);
     }

@@ -3,6 +3,7 @@
 //! its name. Linux counterpart: `struct task_struct`
 //! (`include/linux/sched.h:835`), cut down.
 
+use crate::mm::mmap::AddressSpace;
 use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -59,21 +60,31 @@ pub struct Task {
     se: SpinLock<Option<Entity>>,
     /// The name, NUL-padded (Linux `comm`).
     comm: SpinLock<[u8; TASK_COMM_LEN]>,
+    /// The user address space; `None` for a kernel thread, which runs on
+    /// the kernel's own low table (Linux `mm`). The lock is never held
+    /// across a user copy, `schedule()`, or a `TASKLIST` or `RQ` lock.
+    pub mm: SpinLock<Option<AddressSpace>>,
+}
+
+/// `name` cut to 15 bytes and NUL-padded, as `strscpy` cuts it.
+fn comm_bytes(name: &[u8]) -> [u8; TASK_COMM_LEN] {
+    let mut comm = [0; TASK_COMM_LEN];
+    let n = name.len().min(TASK_COMM_LEN - 1);
+    comm[..n].copy_from_slice(&name[..n]);
+    comm
 }
 
 impl Task {
     /// A running, not yet queued task of nice 0, named `comm` (cut to 15
     /// bytes, as `strscpy` cuts it).
     pub fn new(pid: Pid, thread: Arc<Thread>, comm: &str) -> Task {
-        let mut name = [0; TASK_COMM_LEN];
-        let n = comm.len().min(TASK_COMM_LEN - 1);
-        name[..n].copy_from_slice(&comm.as_bytes()[..n]);
         Task {
             pid,
             thread,
             state: AtomicU8::new(TaskState::Running.to_u8()),
             se: SpinLock::new(Some(Entity::new(NICE_0_WEIGHT))),
-            comm: SpinLock::new(name),
+            comm: SpinLock::new(comm_bytes(comm.as_bytes())),
+            mm: SpinLock::new(None),
         }
     }
 
@@ -88,6 +99,11 @@ impl Task {
     /// The task's name.
     pub fn comm(&self) -> Comm {
         Comm(*self.comm.lock())
+    }
+
+    /// Renames the task (Linux `__set_task_comm`, from exec).
+    pub fn set_comm(&self, name: &[u8]) {
+        *self.comm.lock() = comm_bytes(name);
     }
 
     /// Takes the entity out, for queueing; `None` if it is queued.

@@ -155,6 +155,32 @@ pub(crate) unsafe fn kernel_thread_context(
     CpuContext { regs: saved, fp: 0, sp: frame as u64, pc }
 }
 
+/// Where a thread's user frame lies: the `PtRegs` at the very top of its
+/// kernel stack (Linux `task_pt_regs`, `processor.h:386-387`). Every
+/// exception from EL0 builds its frame there, because `SP_EL1` is the
+/// stack's top while the thread runs at EL0, and `ret_from_fork` leaves
+/// through the frame [`kernel_thread_context`] wrote there.
+pub(crate) fn task_pt_regs(top: u64) -> *mut PtRegs {
+    (top - size_of::<PtRegs>() as u64) as usize as *mut PtRegs
+}
+
+/// Makes `frame` the first frame of a new user program: every register 0,
+/// `pc` and `sp` as given, EL0t with nothing masked, no system call; and
+/// clears `TPIDR_EL0` (Linux `start_thread`, `processor.h:339-345`, and
+/// `tls_thread_flush`, `process.c:253-257`, from `flush_thread`).
+///
+/// # Safety
+///
+/// `frame` is [`task_pt_regs`] of the running thread's own stack, and no
+/// reference to that frame is live.
+pub(crate) unsafe fn start_thread(frame: *mut PtRegs, pc: u64, sp: u64) {
+    // SAFETY: the caller vouches that `frame` is the running thread's own
+    // user frame, mapped and 16-byte aligned (`PtRegs` is 288 bytes, under
+    // a page-aligned top), and that nothing borrows it.
+    unsafe { frame.write(PtRegs::user(pc, sp)) };
+    write_user_tls(0);
+}
+
 /// The user thread pointer, `TPIDR_EL0`, of the running thread.
 pub(crate) fn read_user_tls() -> u64 {
     let v: u64;

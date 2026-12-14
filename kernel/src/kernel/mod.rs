@@ -9,3 +9,4 @@ pub mod printk;
 pub mod sched;
 pub mod syscall;
 pub mod task;
+pub mod umh;

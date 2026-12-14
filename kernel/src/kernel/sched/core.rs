@@ -22,6 +22,7 @@ use crate::time::sched_clock;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use foundation::irq::{local_irq_restore, local_irq_save};
+use foundation::mm::user_pt::activate_kernel_table;
 use foundation::sync::SpinLock;
 use klib::sched::fair::FairQueue;
 
@@ -153,12 +154,21 @@ pub fn schedule() {
         return;
     }
     let thread = next.thread.clone();
+    let next_task = next.clone();
     let prev = core::mem::replace(&mut rq.curr, next);
     drop(guard);
     // No `Arc` may stay on this stack across the switch: a task that never
     // runs again would keep it for good. `foundation` keeps this thread
     // alive until the next one has switched away from it.
     drop(prev);
+    // The next task's address space, or the kernel's own low table for a
+    // kernel thread (`context_switch` → `switch_mm_irqs_off`), after the
+    // `RQ` guard is gone: the order is `mm`, then the loaded table.
+    match next_task.mm.lock().as_ref() {
+        Some(mm) => mm.activate(),
+        None => activate_kernel_table(),
+    }
+    drop(next_task);
     foundation::task::switch_to(thread);
     local_irq_restore(flags);
 }

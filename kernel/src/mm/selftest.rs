@@ -176,7 +176,16 @@ pub fn user_page_table_selftest() {
     // `at` is `VA + 0xfe0`, so the read starts 16 bytes into `first`.
     assert_eq!(buf[..32], first[16..48], "user page table self-test: LDTR through the copy");
 
+    // A table dropped while it is loaded loads the kernel's own first (M4
+    // plan, Decision 8): the read after the drop walks the kernel table,
+    // which maps nothing at `VA`.
+    copy.activate();
     drop(copy);
+    assert_eq!(
+        copy_from_user(&mut buf[..8], UserPtr(VA + 0xff0)),
+        Err(BadAddress),
+        "user page table self-test: a dropped table is still loaded"
+    );
     drop(pt);
     assert_eq!(nr_free_pages(), before, "user page table self-test: pages not given back");
     pr_info!("rust_kernel: user page table self-test OK");

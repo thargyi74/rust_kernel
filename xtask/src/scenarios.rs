@@ -51,7 +51,9 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: boot stack: ",
                 // PID 1 is `kernel_init`; its children take PIDs 2-5.
                 "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
-                // The first user program, at EL0 (Review Focus 1-3).
+                // The first user program, at EL0 (Review Focus 1-3), now a
+                // process: a kernel thread that execs /hello.
+                "rust_kernel: running /hello as a process",
                 "Hello from EL0!",
                 "hello: argc 1, argv[0] hello",
                 "rust_kernel: unknown system call 18446744073709551615",

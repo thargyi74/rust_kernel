@@ -267,6 +267,11 @@ impl UserPageTable {
     /// Loads this table into `TTBR0` (Linux `cpu_switch_mm`).
     pub fn activate(&self) {
         let mut loaded = LOADED.lock_irqsave();
+        // Already loaded: its TLB entries are its own (Linux's
+        // `switch_mm_irqs_off` does nothing when `prev == next`).
+        if *loaded == Some(self.l0) {
+            return;
+        }
         // SAFETY: `l0` is a complete table whose `L1[1]` is the kernel's own
         // slot entry, so the kernel's low mappings are unchanged. `Drop`
         // loads the kernel table first if this one is still loaded, so it is
@@ -298,7 +303,15 @@ impl UserPageTable {
 /// run on it (M4 plan, Decision 8).
 pub fn activate_kernel_table() {
     let mut loaded = LOADED.lock_irqsave();
-    load_kernel_table(&mut loaded);
+    if loaded.is_some() {
+        load_kernel_table(&mut loaded);
+    }
+}
+
+/// Whether a user table is loaded in `TTBR0`, rather than the kernel's
+/// own low table.
+pub(crate) fn user_table_loaded() -> bool {
+    LOADED.lock_irqsave().is_some()
 }
 
 fn load_kernel_table(loaded: &mut Option<PhysAddr>) {

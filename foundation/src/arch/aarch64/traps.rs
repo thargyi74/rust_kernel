@@ -150,8 +150,13 @@ extern "C" fn el1h_64_irq_handler(_regs: &mut PtRegs) {
 /// It is not a fatal path: a user fault ends only the program, so it does
 /// not call [`fatal_enter`]. It runs only while a program runs, after the
 /// MMU is on.
+///
+/// `regs` is the frame the stub built, at the top of the thread's stack
+/// for a process. It stays a raw pointer: a hook (exec, from M4 on) may
+/// rewrite the same frame through `task::current_frame()`, so references
+/// to it are made only between hook calls (M4 plan, Global Constraints).
 #[unsafe(no_mangle)]
-extern "C" fn el0t_64_sync_handler(regs: &mut PtRegs) -> u64 {
+extern "C" fn el0t_64_sync_handler(regs: *mut PtRegs) -> u64 {
     let esr = read_esr();
     match decode(esr, read_far()) {
         Exception::Svc { .. } => el0_svc(regs),
@@ -168,20 +173,39 @@ extern "C" fn el0t_64_sync_handler(regs: &mut PtRegs) -> u64 {
     }
 }
 
+/// A short-lived reference to the EL0 frame `regs`.
+///
+/// # Safety
+///
+/// `regs` is the frame the EL0 stub built (it lives until the stub's
+/// `kernel_exit`), and no other reference to it is live while the result
+/// is: no kernel hook runs in that time.
+unsafe fn frame<'a>(regs: *mut PtRegs) -> &'a mut PtRegs {
+    // SAFETY: the caller vouches for the frame and for exclusive access.
+    unsafe { &mut *regs }
+}
+
 /// A system call (`el0_svc` → `do_el0_svc`, `entry-common.c:752-761`,
 /// `syscall.c:38-55`, `:67-68`): save `x0` and the number, run the call with
 /// DAIF unmasked (`DAIF_PROCCTX`, `daifflags.h:15`), mask again, and put the
-/// result in `x0`.
-fn el0_svc(regs: &mut PtRegs) -> u64 {
-    regs.orig_x0 = regs.regs[0];
-    regs.syscallno = regs.regs[8];
-    let args = [regs.regs[0], regs.regs[1], regs.regs[2], regs.regs[3], regs.regs[4], regs.regs[5]];
+/// result in `x0`. The call may rewrite the frame (exec), so the result
+/// goes into whatever the frame holds then, as in Linux.
+fn el0_svc(regs: *mut PtRegs) -> u64 {
+    let (nr, args) = {
+        // SAFETY: `regs` is this exception's frame, and no hook runs while
+        // `r` lives.
+        let r = unsafe { frame(regs) };
+        r.orig_x0 = r.regs[0];
+        r.syscallno = r.regs[8];
+        (r.syscallno, [r.regs[0], r.regs[1], r.regs[2], r.regs[3], r.regs[4], r.regs[5]])
+    };
     local_daif_restore_procctx();
-    let action = crate::user::invoke_syscall(regs.syscallno, args);
+    let action = crate::user::invoke_syscall(nr, args);
     local_daif_mask();
     match action {
         SyscallAction::Return(v) => {
-            regs.regs[0] = v as u64;
+            // SAFETY: as above; the call has returned.
+            unsafe { frame(regs) }.regs[0] = v as u64;
             0
         }
         SyscallAction::Exit(code) => {
@@ -193,7 +217,10 @@ fn el0_svc(regs: &mut PtRegs) -> u64 {
 
 /// A fault that kills the program: record it, with the registers that the
 /// report prints, and end the run.
-fn user_fault(regs: &PtRegs, esr: u64, signal: u8, kind: FaultKind) -> u64 {
+fn user_fault(regs: *mut PtRegs, esr: u64, signal: u8, kind: FaultKind) -> u64 {
+    // SAFETY: `regs` is this exception's frame, and no hook runs while
+    // `regs` is borrowed.
+    let regs = unsafe { frame(regs) };
     let fault = UserFault { signal, pc: regs.pc, lr: regs.regs[30], sp: regs.sp, esr, kind };
     crate::user::end_run(UserExit::Killed(fault));
     1
@@ -219,7 +246,7 @@ fn local_daif_mask() {
 /// `entry-common.c:839-864`). It returns through `ret_to_user`, with DAIF
 /// still masked.
 #[unsafe(no_mangle)]
-extern "C" fn el0t_64_irq_handler(_regs: &mut PtRegs) {
+extern "C" fn el0t_64_irq_handler(_regs: *mut PtRegs) {
     crate::irq::do_interrupt_handler(true)
 }
 

@@ -3,4 +3,5 @@
 
 pub mod memblock;
 pub mod mm_init;
+pub mod mmap;
 pub mod selftest;

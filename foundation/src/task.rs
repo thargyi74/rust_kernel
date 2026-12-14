@@ -15,7 +15,7 @@
 //! `switch_to` and `schedule_tail` write them, with IRQs masked, on the one
 //! CPU (until M7).
 
-use crate::arch::{self, CpuContext};
+use crate::arch::{self, CpuContext, PtRegs};
 use crate::mm::kstack::KernelStack;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
@@ -205,6 +205,47 @@ fn finish_task_switch() {
 extern "C" fn schedule_tail() {
     finish_task_switch();
     arch::local_irq_enable();
+}
+
+/// The running thread's user frame: the `PtRegs` at the top of its kernel
+/// stack (Linux `current_pt_regs`). The EL0 handlers and `ret_from_fork`
+/// use the same frame, so they hold it only as a raw pointer across a
+/// kernel hook (M4 plan, Global Constraints).
+///
+/// # Panics
+///
+/// On the idle thread, whose boot stack has no user frame, and before
+/// [`init_idle`].
+pub(crate) fn current_frame() -> *mut PtRegs {
+    let p = CURRENT.load(Relaxed);
+    if p.is_null() {
+        panic!("task::current_frame before init_idle");
+    }
+    // SAFETY: `CURRENT`'s count keeps the running thread alive; this only
+    // reads where its stack is.
+    match &unsafe { &*p }.stack {
+        Stack::Boot => panic!("task::current_frame on the idle thread"),
+        Stack::Kernel(k) => arch::task_pt_regs(k.top()),
+    }
+}
+
+/// Makes the running thread start a new user program at `pc`, with its
+/// user stack at `sp`, when it next returns to user mode: its user frame
+/// is rewritten (every register 0, EL0t, no system call) and `TPIDR_EL0`
+/// is cleared (Linux `start_thread`, `processor.h:339-345`). Exec calls it
+/// after the point of no return.
+///
+/// # Panics
+///
+/// On the idle thread.
+pub fn start_thread(pc: u64, sp: u64) {
+    let frame = current_frame();
+    // SAFETY: `frame` is the running thread's own user frame
+    // (`current_frame`). No reference to it is live: the EL0 handlers hold
+    // the frame only as a raw pointer while a kernel hook runs, and a new
+    // kernel thread's frame is read only by `ret_to_user`, after its
+    // function returns.
+    unsafe { arch::start_thread(frame, pc, sp) };
 }
 
 /// The running thread's user thread pointer, `TPIDR_EL0`.
