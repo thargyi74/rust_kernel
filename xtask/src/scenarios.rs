@@ -62,17 +62,22 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: write to fd 3 gives -EBADF",
                 "hello: write from an unmapped address gives -EFAULT",
                 "hello: write running off a mapped page gives -EFAULT",
+                "hello: .data and .bss work",
                 "rust_kernel: hello[6] exited with code 0",
                 "rust_kernel: timer interrupts taken from EL0: ",
-                // A user fault kills only that program (Review Focus 4).
+                // A user fault kills only that process (Review Focus 5).
                 "fault: reading kernel memory at 0x40080000",
                 "fault[7]: unhandled exception: DABT (lower EL), ESR 0x",
                 "level 3 permission fault",
                 "pc : 0000000000400",
                 "rust_kernel: fault[7] killed by signal 11 (SIGSEGV)",
+                "fault: overflowing the user stack",
+                "fault[8]: unhandled exception: DABT (lower EL), ESR 0x",
+                "translation fault",
+                "rust_kernel: fault[8] killed by signal 11 (SIGSEGV)",
                 "undef: running an undefined instruction",
-                "undef[8]: unhandled exception: undefined instruction",
-                "rust_kernel: undef[8] killed by signal 4 (SIGILL)",
+                "undef[9]: unhandled exception: undefined instruction",
+                "rust_kernel: undef[9] killed by signal 4 (SIGILL)",
                 "rust_kernel: scheduler self-test OK (sched-a ",
                 "rust_kernel: boot OK, powering off",
             ],
@@ -270,23 +275,5 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain: &["Unable to handle kernel", "boot OK"],
         },
         timeout: Duration::from_secs(10),
-    },
-    // Safe kernel code starts a second program while one runs (from the
-    // system-call handler); `run_user` must refuse it, and the boot goes on.
-    Scenario {
-        name: "nested-run",
-        features: &["test-nested-run"],
-        machine: "virt",
-        expect: Expect {
-            must_contain: &[
-                "rust_kernel: run_user inside a system call: Err(Busy)",
-                "Hello from EL0!",
-                "rust_kernel: hello[6] exited with code 0",
-                "rust_kernel: undef[8] killed by signal 4 (SIGILL)",
-                "rust_kernel: boot OK, powering off",
-            ],
-            must_not_contain: &["Kernel panic", "Internal error", "hello: FAIL"],
-        },
-        timeout: Duration::from_secs(20),
     },
 ];

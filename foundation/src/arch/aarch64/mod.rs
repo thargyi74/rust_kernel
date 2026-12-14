@@ -18,7 +18,7 @@ use core::arch::asm;
 pub(crate) use arch_timer::{
     read_cntfrq, read_cntkctl, read_cntv_ctl, read_cntvct, write_cntkctl, write_cntv_ctl, write_cntv_cval,
 };
-pub(crate) use entry::{call_on_irq_stack, current_sp, enter_user};
+pub(crate) use entry::{call_on_irq_stack, current_sp};
 pub(crate) use irqflags::{
     irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wfi,
 };

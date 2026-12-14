@@ -3,26 +3,26 @@
 
 use crate::drivers::firmware::psci::psci_dt_init;
 use crate::kernel::irq::irq_selftest;
-use crate::kernel::pid::alloc_pid;
 use crate::kernel::sched::core::sched_init;
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
 use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, sched_selftest};
+use crate::kernel::signal::user_fault_kill;
 use crate::kernel::syscall::invoke_syscall;
 use crate::kernel::umh::call_usermodehelper;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
+use crate::mm::memory::handle_mm_fault;
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
 use crate::mm::selftest::{
     heap_selftest, kstack_selftest, page_alloc_selftest, uaccess_selftest, user_page_table_selftest,
 };
 use crate::pr_info;
 use crate::time::tick_common::{tick_selftest, time_init};
-use crate::usr::initramfs_data::find;
 use core::ops::Range;
 use foundation::boot::BootInfo;
 use foundation::mm::{boot_stack_unused, paging_init};
-use foundation::user::{UserExit, run_user, set_syscall_handler};
+use foundation::user::{KernelHooks, set_kernel_hooks};
 use klib::mm::layout::THREAD_SIZE;
 use klib::process::INIT_PID;
 use klib::uapi::signal::signal_name;
@@ -132,10 +132,12 @@ pub fn start_kernel(info: BootInfo) -> ! {
         wait_for_interrupt();
     }
     sched_init();
-    #[cfg(not(feature = "test-nested-run"))]
-    set_syscall_handler(invoke_syscall);
-    #[cfg(feature = "test-nested-run")]
-    set_syscall_handler(nested_run_syscall);
+    // How the exception code reaches the kernel (M4 plan, Decision 10).
+    set_kernel_hooks(KernelHooks {
+        syscall: invoke_syscall,
+        page_fault: handle_mm_fault,
+        user_fault: user_fault_kill,
+    });
     rest_init()
 }
 
@@ -153,21 +155,20 @@ pub fn rest_init() -> ! {
 }
 
 /// PID 1 (`kernel_init`, `init/main.c:1554`): the self-tests that need
-/// tasks, then the user programs, one after the other (Linux runs
-/// `/sbin/init` here). A fault kills only its program.
+/// tasks, then the user programs, each as a process, one after the other
+/// (Linux runs `/sbin/init` here). A fault kills only its process.
 fn kernel_init(_: usize) {
     exit_wait_selftest();
     pr_info!("rust_kernel: running /hello as a process");
-    let (pid, status) =
-        call_usermodehelper(b"/hello", &[b"hello"]).unwrap_or_else(|e| panic!("kernel_init: /hello: {e}"));
-    report_exit("hello", pid, status);
+    run_process("hello", b"/hello", &[b"hello"]);
     let n = foundation::irq::irqs_from_user();
     if n == 0 {
         panic!("no timer interrupt arrived while hello ran at EL0");
     }
     pr_info!("rust_kernel: timer interrupts taken from EL0: {}", n);
-    run_init_process("fault", alloc_pid());
-    run_init_process("undef", alloc_pid());
+    run_process("fault", b"/fault", &[b"fault", b"kernel"]);
+    run_process("fault", b"/fault", &[b"fault", b"stack"]);
+    run_process("undef", b"/undef", &[b"undef"]);
     // Last, so that its two threads do not shift the PIDs above.
     sched_selftest();
     pr_info!("rust_kernel: boot OK, powering off");
@@ -185,53 +186,11 @@ fn report_exit(name: &str, pid: u32, status: u32) {
     }
 }
 
-/// Runs the user program `/<name>`, with `argv = [name]` (Linux
-/// `run_init_process`, `init/main.c:1472-1485`), and reports how it ended.
-/// `pid` is only for the messages: the program runs inside PID 1 until
-/// Task 13.
-///
-/// A kill is reported as Linux's `arm64_show_signal` does
-/// (`traps.c:252-258`, with `__show_regs` cut down to pc, lr and sp). Linux
-/// prints it only with `debug.exception-trace=1` (`traps.c:150`); we always
-/// do (M3 study note).
-fn run_init_process(name: &str, pid: u32) {
-    let path = alloc::format!("/{name}");
-    let Some(file) = find(path.as_bytes()) else {
-        panic!("run_init_process: no file {}", path);
-    };
-    match run_user(file, &[name.as_bytes()]) {
-        Ok(UserExit::Exited(code)) => pr_info!("rust_kernel: {}[{}] exited with code {}", name, pid, code),
-        Ok(UserExit::Killed(fault)) => {
-            pr_info!("{}[{}]: unhandled exception: {}", name, pid, fault);
-            pr_info!("pc : {:016x}", fault.pc);
-            pr_info!("lr : {:016x}", fault.lr);
-            pr_info!("sp : {:016x}", fault.sp);
-            pr_info!(
-                "rust_kernel: {}[{}] killed by signal {} ({})",
-                name,
-                pid,
-                fault.signal,
-                signal_name(fault.signal)
-            );
-        }
-        Err(e) => panic!("run_init_process {}: {:?}", name, e),
-    }
-}
-
-/// The system-call handler of the `nested-run` scenario: on the first call,
-/// it tries to start a second program while the first one runs, which
-/// `run_user` must refuse; then it handles the call as usual.
-#[cfg(feature = "test-nested-run")]
-fn nested_run_syscall(nr: u64, args: [u64; 6]) -> foundation::user::SyscallAction {
-    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    static TRIED: AtomicBool = AtomicBool::new(false);
-    if !TRIED.load(Relaxed) {
-        TRIED.store(true, Relaxed);
-        let hello = find(b"/hello").expect("nested-run: no /hello");
-        let nested = run_user(hello, &[b"hello"]).map(|_| ());
-        pr_info!("rust_kernel: run_user inside a system call: {:?}", nested);
-    }
-    invoke_syscall(nr, args)
+/// Runs the program at `path` with `argv` as a child process, waits for
+/// it, and reports how it ended under `name`.
+fn run_process(name: &str, path: &'static [u8], argv: &'static [&'static [u8]]) {
+    let (pid, status) = call_usermodehelper(path, argv).unwrap_or_else(|e| panic!("kernel_init: {name}: {e}"));
+    report_exit(name, pid, status);
 }
 
 /// Zeroing .bss or growing the stack would corrupt a device tree that lies

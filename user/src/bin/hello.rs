@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The first user program: it prints from EL0 and checks the system-call
-//! errors that Linux gives (M3 plan, Task 9). Linux counterpart: none; it
-//! plays the part of `/sbin/init` (`init/main.c:1472-1485`).
+//! The first user program: it prints from EL0, checks the system-call
+//! errors that Linux gives (M3 plan, Task 9) and its own `.data` and
+//! `.bss` (M4). Linux counterpart: none.
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
@@ -9,6 +9,8 @@
 #[allow(unsafe_code, dead_code)]
 #[path = "../sys.rs"]
 mod sys;
+
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Loop rounds at the end, so timer interrupts arrive while we run at EL0.
 const SPIN: u64 = 5_000_000;
@@ -21,13 +23,13 @@ const EBADF: i64 = 9;
 /// The kernel's load address (`kernel.ld`): no user program may read it.
 const KERNEL_IMAGE: u64 = 0x4008_0000;
 
-/// Below `TASK_SIZE`, between the user window's text and stack, so nothing
-/// maps it.
+/// Below `TASK_SIZE`, past the program and far below the stack, so no area
+/// holds it.
 const UNMAPPED: u64 = 0x50_0000;
 
-/// The last 8 bytes of the window's text part (`0x40_0000`, 64 KiB): a
-/// 16-byte buffer here runs off the mapped page.
-const TEXT_END_MINUS_8: u64 = 0x40_fff8;
+/// A writable static in `.data`, and one in `.bss` (step 7).
+static DATA: AtomicU64 = AtomicU64::new(0x1234_5678);
+static BSS: AtomicU64 = AtomicU64::new(0);
 
 /// A line built in a stack buffer, so that it goes out in one `write`
 /// (M4 plan, Global Constraints: one line, one `write`). Bytes past the
@@ -100,10 +102,21 @@ fn main(args: &sys::Args) -> i32 {
         return fail(5);
     }
     sys::write(1, b"hello: write from an unmapped address gives -EFAULT\n");
-    if sys::write_raw(1, TEXT_END_MINUS_8, 16) != -EFAULT {
+    // The last 8 bytes of `.bss`'s area, then 8 bytes past every area: the
+    // kernel's copy demand-maps the first page, then takes the fix-up.
+    if sys::write_raw(1, sys::user_end() - 8, 16) != -EFAULT {
         return fail(6);
     }
     sys::write(1, b"hello: write running off a mapped page gives -EFAULT\n");
+    if DATA.load(Relaxed) != 0x1234_5678 || BSS.load(Relaxed) != 0 {
+        return fail(7);
+    }
+    DATA.store(0xdead_beef, Relaxed);
+    BSS.store(0xfeed_f00d, Relaxed);
+    if DATA.load(Relaxed) != 0xdead_beef || BSS.load(Relaxed) != 0xfeed_f00d {
+        return fail(7);
+    }
+    sys::write(1, b"hello: .data and .bss work\n");
     for i in 0..SPIN {
         core::hint::black_box(i);
     }

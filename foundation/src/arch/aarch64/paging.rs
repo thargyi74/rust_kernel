@@ -5,7 +5,7 @@
 
 use klib::arch::aarch64::pgtable::{ENTRIES, Table, TableMemory, map};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
-use klib::mm::layout::{ImageLayout, LinearMap, Root, UserWindow, boot_mappings};
+use klib::mm::layout::{ImageLayout, LinearMap, Root, boot_mappings};
 use klib::mm::map::MapError;
 use klib::mm::memblock::Memblock;
 
@@ -112,21 +112,18 @@ impl TableMemory for EarlyTables<'_> {
 ///   still reads and the devices it drives (the console UART, the GIC), so
 ///   everything in use stays mapped (the devices at their `ioremap`
 ///   addresses).
-/// - `user`'s pages are reserved in `memblock` for the user window alone,
-///   so opening them to EL0 exposes nothing else.
 pub(crate) unsafe fn enable_paging(
     memblock: &mut Memblock,
     image: &ImageLayout,
     dtb: PhysRange,
     devices: &[PhysRange],
     ram: &[PhysRange],
-    user: &UserWindow,
     lm: &LinearMap,
 ) -> Result<(PhysAddr, PhysAddr), MapError> {
     let mut tables = EarlyTables { memblock, owned: [PhysAddr::new(0); MAX_TABLES], len: 0 };
     let low = tables.alloc_table().ok_or(MapError::OutOfTables)?;
     let high = tables.alloc_table().ok_or(MapError::OutOfTables)?;
-    boot_mappings(image, dtb, devices, ram, user, lm, |root, m| {
+    boot_mappings(image, dtb, devices, ram, lm, |root, m| {
         let root = match root {
             Root::Low => low,
             Root::High => high,
@@ -134,8 +131,8 @@ pub(crate) unsafe fn enable_paging(
         map(&mut tables, root, &m)
     })?;
     // SAFETY: the MMU is off (caller). `low` maps the running image (text,
-    // with this code; rodata; data; the stack, but not its guard page), the
-    // DTB and the user window, and `high` maps all RAM and the devices, as
+    // with this code; rodata; data; the stack, but not its guard page) and
+    // the DTB, and `high` maps all RAM and the devices, as
     // `boot_mappings` emitted them, all without error. Nothing runs between
     // here and the caller's switch to the devices' `ioremap` addresses.
     unsafe { super::mmu::enable(low.as_u64(), high.as_u64()) };

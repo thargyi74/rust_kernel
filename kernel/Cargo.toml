@@ -27,5 +27,3 @@ test-kstack-overflow = []
 # An interrupt handler calls switch_to, which must refuse it.
 test-switch-in-irq = []
 test-sea = ["foundation/test-hooks"]
-# The system-call handler tries to start a second program inside the first.
-test-nested-run = []

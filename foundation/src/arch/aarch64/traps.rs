@@ -15,11 +15,13 @@ use crate::power;
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
-use crate::user::{FaultKind, SyscallAction, UserExit, UserFault};
+use crate::user::{FaultKind, UserFault};
 use klib::arch::aarch64::esr::{
-    EC_SYS64, Exception, KernelFault, MemAbortInfo, class_str, decode, fault_info, kernel_fault,
+    EC_SYS64, Exception, KernelFault, MemAbortInfo, class_str, decode, fault_info, is_translation_fault,
+    is_write_abort, kernel_fault,
 };
 use klib::mm::layout::TASK_SIZE;
+use klib::mm::vma::FaultAccess;
 use klib::uapi::signal::SIGILL;
 
 /// How deep we are in fatal exception paths. A fault while reporting (a
@@ -107,10 +109,13 @@ fn panic_unhandled(desc: &str, regs: &PtRegs, esr: u64) -> ! {
 
 /// A synchronous exception in the kernel (`el1h_64_sync_handler`,
 /// `entry-common.c:462-509`). A data abort on a user address inside a user
-/// copy resumes at the copy's fix-up (`__do_kernel_fault` →
-/// `fixup_exception`, `fault.c:418`). That check comes before
-/// [`fatal_enter`]: it is no fatal path, and a `-EFAULT` copy must not
-/// leave `FATAL` set for the next real oops. Every other case is fatal.
+/// copy is a user fault, as `do_page_fault` sees it: a translation fault
+/// first asks the kernel for a page (demand paging), and the copy tries
+/// again if one is mapped now; otherwise it resumes at the copy's fix-up
+/// (`__do_kernel_fault` → `fixup_exception`, `fault.c:418`). That check
+/// comes before [`fatal_enter`]: it is no fatal path, and a `-EFAULT` copy
+/// must not leave `FATAL` set for the next real oops. Every other case is
+/// fatal.
 #[unsafe(no_mangle)]
 extern "C" fn el1h_64_sync_handler(regs: &mut PtRegs) {
     let (esr, far) = (read_esr(), read_far());
@@ -118,6 +123,10 @@ extern "C" fn el1h_64_sync_handler(regs: &mut PtRegs) {
         && far < TASK_SIZE
         && let Some(fixup) = super::uaccess::search_exception_tables(regs.pc)
     {
+        let access = if is_write_abort(esr) { FaultAccess::Write } else { FaultAccess::Read };
+        if is_translation_fault(esr) && crate::user::handle_page_fault(far, access) {
+            return;
+        }
         regs.pc = fixup;
         return;
     }
@@ -144,28 +153,24 @@ extern "C" fn el1h_64_irq_handler(_regs: &mut PtRegs) {
 }
 
 /// A synchronous exception from user mode (`el0t_64_sync_handler`,
-/// `entry-common.c:771-837`). Returns 0 to go back to EL0 and 1 when the
-/// program has ended: then the stub returns to `enter_user`'s caller.
+/// `entry-common.c:771-837`). It returns to EL0 through `ret_to_user`,
+/// unless a hook ends the process.
 ///
-/// It is not a fatal path: a user fault ends only the program, so it does
-/// not call [`fatal_enter`]. It runs only while a program runs, after the
+/// It is not a fatal path: a user fault ends only the process, so it does
+/// not call [`fatal_enter`]. It runs only while a process runs, after the
 /// MMU is on.
 ///
-/// `regs` is the frame the stub built, at the top of the thread's stack
-/// for a process. It stays a raw pointer: a hook (exec, from M4 on) may
-/// rewrite the same frame through `task::current_frame()`, so references
-/// to it are made only between hook calls (M4 plan, Global Constraints).
+/// `regs` is the frame the stub built, at the top of the thread's stack.
+/// It stays a raw pointer: a hook (exec, fork) may read or rewrite the
+/// same frame through `task::current_frame()`, so references to it are
+/// made only between hook calls (M4 plan, Global Constraints).
 #[unsafe(no_mangle)]
-extern "C" fn el0t_64_sync_handler(regs: *mut PtRegs) -> u64 {
+extern "C" fn el0t_64_sync_handler(regs: *mut PtRegs) {
     let esr = read_esr();
     match decode(esr, read_far()) {
         Exception::Svc { .. } => el0_svc(regs),
-        // `el0_da`/`el0_ia` → `do_mem_abort` (`fault.c:984-1001`): the
-        // signal and the name come from `fault_info`.
-        Exception::DataAbort { .. } | Exception::InstrAbort { .. } => {
-            let info = fault_info(esr);
-            user_fault(regs, esr, info.signal, FaultKind::Abort { class: class_str(esr), name: info.name })
-        }
+        Exception::DataAbort { far, .. } => el0_abort(regs, esr, far, false),
+        Exception::InstrAbort { far, .. } => el0_abort(regs, esr, far, true),
         // `el0_undef` → `do_el0_undef` (`traps.c:455-474`).
         Exception::Undefined => user_fault(regs, esr, SIGILL, FaultKind::Undefined),
         // `el0_inv` → `bad_el0_sync` (`traps.c:889-898`).
@@ -185,12 +190,35 @@ unsafe fn frame<'a>(regs: *mut PtRegs) -> &'a mut PtRegs {
     unsafe { &mut *regs }
 }
 
+/// A data or instruction abort from EL0 (`el0_da`/`el0_ia` →
+/// `do_mem_abort` → `do_page_fault`, `fault.c:984-1001`, `:560-713`), with
+/// DAIF unmasked as in Linux (`DAIF_PROCCTX`). A translation fault asks
+/// the kernel for a page first; if one is mapped now, the instruction runs
+/// again. Otherwise, and for every other fault, the process is killed with
+/// the signal and the name that `fault_info` gives.
+fn el0_abort(regs: *mut PtRegs, esr: u64, far: u64, instr: bool) {
+    let access = if instr {
+        FaultAccess::Exec
+    } else if is_write_abort(esr) {
+        FaultAccess::Write
+    } else {
+        FaultAccess::Read
+    };
+    local_daif_restore_procctx();
+    if is_translation_fault(esr) && crate::user::handle_page_fault(far, access) {
+        local_daif_mask();
+        return;
+    }
+    let info = fault_info(esr);
+    user_fault(regs, esr, info.signal, FaultKind::Abort { class: class_str(esr), name: info.name })
+}
+
 /// A system call (`el0_svc` → `do_el0_svc`, `entry-common.c:752-761`,
 /// `syscall.c:38-55`, `:67-68`): save `x0` and the number, run the call with
 /// DAIF unmasked (`DAIF_PROCCTX`, `daifflags.h:15`), mask again, and put the
 /// result in `x0`. The call may rewrite the frame (exec), so the result
 /// goes into whatever the frame holds then, as in Linux.
-fn el0_svc(regs: *mut PtRegs) -> u64 {
+fn el0_svc(regs: *mut PtRegs) {
     let (nr, args) = {
         // SAFETY: `regs` is this exception's frame, and no hook runs while
         // `r` lives.
@@ -200,30 +228,24 @@ fn el0_svc(regs: *mut PtRegs) -> u64 {
         (r.syscallno, [r.regs[0], r.regs[1], r.regs[2], r.regs[3], r.regs[4], r.regs[5]])
     };
     local_daif_restore_procctx();
-    let action = crate::user::invoke_syscall(nr, args);
+    let ret = crate::user::invoke_syscall(nr, args);
     local_daif_mask();
-    match action {
-        SyscallAction::Return(v) => {
-            // SAFETY: as above; the call has returned.
-            unsafe { frame(regs) }.regs[0] = v as u64;
-            0
-        }
-        SyscallAction::Exit(code) => {
-            crate::user::end_run(UserExit::Exited(code));
-            1
-        }
-    }
+    // SAFETY: as above; the call has returned.
+    unsafe { frame(regs) }.regs[0] = ret as u64;
 }
 
-/// A fault that kills the program: record it, with the registers that the
-/// report prints, and end the run.
-fn user_fault(regs: *mut PtRegs, esr: u64, signal: u8, kind: FaultKind) -> u64 {
-    // SAFETY: `regs` is this exception's frame, and no hook runs while
-    // `regs` is borrowed.
-    let regs = unsafe { frame(regs) };
-    let fault = UserFault { signal, pc: regs.pc, lr: regs.regs[30], sp: regs.sp, esr, kind };
-    crate::user::end_run(UserExit::Killed(fault));
-    1
+/// A fault that kills the process: hand it, with the registers that the
+/// report prints, to the kernel's hook, with DAIF unmasked as Linux's
+/// signal delivery has it. The process never comes back.
+fn user_fault(regs: *mut PtRegs, esr: u64, signal: u8, kind: FaultKind) -> ! {
+    let fault = {
+        // SAFETY: `regs` is this exception's frame, and no hook runs while
+        // `r` lives.
+        let r = unsafe { frame(regs) };
+        UserFault { signal, pc: r.pc, lr: r.regs[30], sp: r.sp, esr, kind }
+    };
+    local_daif_restore_procctx();
+    crate::user::kill_for(fault)
 }
 
 /// Unmasks all of DAIF (`local_daif_restore(DAIF_PROCCTX)`,

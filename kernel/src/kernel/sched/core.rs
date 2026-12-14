@@ -211,6 +211,11 @@ pub fn current() -> Arc<Task> {
     with_rq(|rq| rq.curr.clone())
 }
 
+/// The running task, or `None` before [`sched_init`].
+pub fn try_current() -> Option<Arc<Task>> {
+    RQ.lock_irqsave().as_ref().map(|rq| rq.curr.clone())
+}
+
 /// The running task's run time so far, in nanoseconds, the part since its
 /// last charge included (Linux `task_sched_runtime`).
 pub fn current_runtime_ns() -> u64 {

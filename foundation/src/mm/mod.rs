@@ -6,14 +6,12 @@
 
 use crate::boot::BootFdt;
 use crate::sync::SpinLock;
-use crate::{arch, console, irq, user};
+use crate::{arch, console, irq};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
 use klib::mm::buddy::{BuddyAllocator, Frame, PageBlock};
-use klib::mm::layout::{
-    ImageLayout, LinearMap, THREAD_ALIGN, THREAD_SIZE, USER_STACK_SIZE, USER_TEXT_SIZE, UserWindow, ioremap_va,
-};
+use klib::mm::layout::{ImageLayout, LinearMap, THREAD_ALIGN, THREAD_SIZE, ioremap_va};
 use klib::mm::map::MapError;
 use klib::mm::memblock::{MAX_REGIONS, Memblock, MemblockError};
 
@@ -104,8 +102,6 @@ pub enum PagingError {
     LinearMapCheckFailed,
     /// The MMU is already on, so `paging_init` ran before.
     AlreadyOn,
-    /// The boot memblock has no pages left for the user window.
-    NoUserMemory,
     /// The boot stack is not `THREAD_SIZE` long and `THREAD_ALIGN`-aligned,
     /// so the entry code's overflow check would not work on it.
     BadBootStack,
@@ -150,8 +146,7 @@ pub fn mmu_enabled() -> bool {
 /// work as before, at the same addresses, and all RAM is also mapped at
 /// `PAGE_OFFSET` (layout B, see `klib::mm::layout`). The console and the
 /// GIC (if `irq::probe` found it) move to their `ioremap` addresses in
-/// `TTBR1`. The user window is mapped too, in pages taken from `memblock`
-/// (M3 plan, Decision 2).
+/// `TTBR1`. Nothing is mapped for EL0: each process has its own table.
 pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     if arch::mmu_enabled() {
         return Err(PagingError::AlreadyOn);
@@ -172,8 +167,6 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
         }
         None => 1,
     };
-    let mut user_pages = |size| memblock.memblock.alloc(size, PAGE_SIZE).ok_or(PagingError::NoUserMemory);
-    let window = UserWindow { text: user_pages(USER_TEXT_SIZE)?, stack: user_pages(USER_STACK_SIZE)? };
     let lowest = memblock.memory().iter().map(|r| r.start()).min();
     let lm = LinearMap::new(lowest.ok_or(PagingError::Map(MapError::ImageOutsideRam))?);
     // `enable_paging` borrows the memblock mutably, so copy the RAM list.
@@ -197,9 +190,8 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     // The image layout comes from the linker, `dtb` is where the boot
     // device tree really lies, and the devices are the console's live
     // window and the GIC that `irq::probe` found in the boot device tree.
-    // The user window's pages were just reserved in this memblock for it.
     let roots = unsafe {
-        arch::enable_paging(&mut memblock.memblock, &image, dtb, &devices[..n_devices], &ram[..n], &window, &lm)
+        arch::enable_paging(&mut memblock.memblock, &image, dtb, &devices[..n_devices], &ram[..n], &lm)
     };
     let (low, high) = roots.map_err(PagingError::Map)?;
     // The MMU is on, and the devices are only in `TTBR1`: move to them
@@ -209,7 +201,6 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
         irq::mark_mapped(dist, cpu);
     }
     *KERNEL_ROOTS.lock() = Some(KernelRoots { low, high, lm });
-    user::set_window(window, &lm);
 
     let va = lm.phys_to_virt(PhysAddr::new(&raw const CHECK as u64));
     // SAFETY: the MMU is on and the linear map covers all RAM, which holds

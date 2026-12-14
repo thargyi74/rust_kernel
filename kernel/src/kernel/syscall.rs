@@ -7,18 +7,18 @@
 use crate::fs::read_write::sys_write;
 use crate::kernel::exit::sys_exit;
 use crate::pr_info;
-use foundation::user::SyscallAction;
 use klib::syscall::{Syscall, decode};
 use klib::uapi::errno::ENOSYS;
 
-/// Runs system call `nr` with the argument registers `args`.
-pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> SyscallAction {
+/// Runs system call `nr` with the argument registers `args`, and returns
+/// what goes to `x0`.
+pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
     match decode(nr, args) {
-        Syscall::Write { fd, buf, count } => SyscallAction::Return(sys_write(fd, buf, count)),
+        Syscall::Write { fd, buf, count } => sys_write(fd, buf, count),
         Syscall::Exit { code } | Syscall::ExitGroup { code } => sys_exit(code),
         Syscall::Unknown { nr } => {
             pr_info!("rust_kernel: unknown system call {}", nr);
-            SyscallAction::Return(-ENOSYS)
+            -ENOSYS
         }
     }
 }

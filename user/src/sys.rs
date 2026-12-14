@@ -129,6 +129,20 @@ pub fn exit(code: i32) -> ! {
     }
 }
 
+unsafe extern "C" {
+    /// The page-aligned end of the program's memory (`user.ld`); only its
+    /// address is used.
+    static __user_end: u8;
+}
+
+/// The page-aligned end of the program's memory: the end of the area that
+/// holds `.data` and `.bss`. Nothing is mapped at or above it (until the
+/// stack, near the top of user space).
+pub fn user_end() -> u64 {
+    // Taking the address of an extern static is safe; we never read it.
+    (&raw const __user_end) as u64
+}
+
 /// Reads 8 bytes at `addr`, for the user-fault test.
 pub fn read_u64(addr: u64) -> u64 {
     // SAFETY: the program calls this only with an address it may not read

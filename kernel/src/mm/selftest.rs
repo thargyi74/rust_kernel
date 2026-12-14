@@ -15,7 +15,7 @@ use foundation::uaccess::{
     BadAddress, UserPtr, copy_from_user, copy_to_user, get_user_u64, put_user_i32, strncpy_from_user,
 };
 use klib::mm::addr::VirtAddr;
-use klib::mm::layout::{TASK_SIZE, THREAD_ALIGN, THREAD_SIZE, USER_STACK_SIZE, USER_STACK_TOP, USER_TEXT_BASE};
+use klib::mm::layout::{TASK_SIZE, THREAD_ALIGN, THREAD_SIZE};
 use klib::mm::buddy::MAX_PAGE_ORDER;
 use klib::mm::map::Access;
 use klib::prandom::XorShift64;
@@ -191,14 +191,23 @@ pub fn user_page_table_selftest() {
     pr_info!("rust_kernel: user page table self-test OK");
 }
 
-/// Checks the user copies on the M3 user window, which the kernel's own
-/// low table maps for EL0 (no program runs yet, and `run_user` clears the
-/// window before each one): round trips through `LDTR`/`STTR`, and faults
-/// that come back as `BadAddress` through the exception table, not as an
-/// oops. Linux has no such boot test; `lib/test_user_copy.c` is close.
+/// Checks the user copies on a process table of its own, loaded for the
+/// test: a read-write page at `0x7f_f000` with nothing above it, and a
+/// read-execute page at `0x40_0000`. Round trips through `LDTR`/`STTR`,
+/// and faults that come back as `BadAddress` through the exception table,
+/// not as an oops. It runs before the kernel's hooks are installed, so a
+/// translation fault goes straight to the fix-up. Linux has no such boot
+/// test; `lib/test_user_copy.c` is close.
 pub fn uaccess_selftest() {
-    let stack = UserPtr(USER_STACK_TOP - USER_STACK_SIZE);
-    let last = UserPtr(USER_STACK_TOP - 8);
+    const RW_PAGE: u64 = 0x7f_f000;
+    const TEXT: u64 = 0x40_0000;
+    let before = nr_free_pages();
+    let mut pt = UserPageTable::new().expect("uaccess self-test: no table");
+    pt.map_zeroed(RW_PAGE, Access::UserReadWrite).expect("uaccess self-test: map");
+    pt.map_zeroed(TEXT, Access::UserReadExecute).expect("uaccess self-test: map");
+    pt.activate();
+    let stack = UserPtr(RW_PAGE);
+    let last = UserPtr(RW_PAGE + 4096 - 8);
     put_user_i32(last, -5).expect("uaccess self-test: put_user");
     assert_eq!(get_user_u64(last).map(|v| v as u32 as i32), Ok(-5), "uaccess self-test: get_user");
     copy_to_user(stack, b"hello\0").expect("uaccess self-test: copy_to_user");
@@ -214,11 +223,14 @@ pub fn uaccess_selftest() {
     let unmapped = UserPtr(0x50_0000);
     assert_eq!(copy_from_user(&mut buf[..1], unmapped), Err(BadAddress), "uaccess self-test: LDTR fault");
     assert_eq!(copy_to_user(unmapped, b"x"), Err(BadAddress), "uaccess self-test: STTR fault");
-    assert_eq!(put_user_i32(UserPtr(USER_TEXT_BASE), 1), Err(BadAddress), "uaccess self-test: read-only text");
+    assert_eq!(put_user_i32(UserPtr(TEXT), 1), Err(BadAddress), "uaccess self-test: read-only text");
     assert_eq!(copy_to_user(last, &[0; 16]), Err(BadAddress), "uaccess self-test: off the end");
     assert_eq!(strncpy_from_user(&mut buf, unmapped), Err(BadAddress), "uaccess self-test: strncpy fault");
     // `access_ok` refuses these before any access.
     assert_eq!(get_user_u64(UserPtr(0x4008_0000)), Err(BadAddress), "uaccess self-test: kernel address");
     assert_eq!(strncpy_from_user(&mut buf, UserPtr(TASK_SIZE)), Err(BadAddress), "uaccess self-test: TASK_SIZE");
+    activate_kernel_table();
+    drop(pt);
+    assert_eq!(nr_free_pages(), before, "uaccess self-test: pages not given back");
     pr_info!("rust_kernel: uaccess self-test OK");
 }

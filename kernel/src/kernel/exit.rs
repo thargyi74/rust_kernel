@@ -8,22 +8,15 @@ use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_p
 use crate::kernel::task::{Pid, TaskState};
 use crate::pr_info;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use foundation::user::SyscallAction;
 use klib::mm::layout::THREAD_SIZE;
 use klib::process::{INIT_PID, WaitError, WaitFor, exit_status};
 use klib::uapi::errno::ECHILD;
 
 /// `exit(error_code)` (`kernel/exit.c:1094-1097`): only the low 8 bits of
 /// the code are kept, as `do_exit((error_code & 0xff) << 8)` keeps them.
-/// Each process has one thread, so `exit_group` does the same. A process
-/// ends in `do_exit`; a program that `run_user` runs inside PID 1 (it has
-/// no address space of its own) ends its run.
-pub fn sys_exit(code: i32) -> SyscallAction {
-    let is_process = current().mm.lock().is_some();
-    if is_process {
-        do_exit(exit_status(code));
-    }
-    SyscallAction::Exit((code & 0xff) as u8)
+/// Each process has one thread, so `exit_group` does the same.
+pub fn sys_exit(code: i32) -> ! {
+    do_exit(exit_status(code))
 }
 
 /// The fewest unused stack bytes any task has left at its exit (Linux

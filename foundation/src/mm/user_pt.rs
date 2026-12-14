@@ -308,12 +308,6 @@ pub fn activate_kernel_table() {
     }
 }
 
-/// Whether a user table is loaded in `TTBR0`, rather than the kernel's
-/// own low table.
-pub(crate) fn user_table_loaded() -> bool {
-    LOADED.lock_irqsave().is_some()
-}
-
 fn load_kernel_table(loaded: &mut Option<PhysAddr>) {
     // SAFETY: the kernel's own low table, made by `paging_init`, lives as
     // long as the kernel and maps the kernel slot.

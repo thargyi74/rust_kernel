@@ -38,10 +38,16 @@ impl AddressSpace {
         self.vmas.insert(v).map_err(|_| -EINVAL)
     }
 
+    /// The area that holds `addr` (Linux `find_vma` with its callers'
+    /// `vm_start` check).
+    pub fn find_vma(&self, addr: u64) -> Option<Vma> {
+        self.vmas.find(addr).copied()
+    }
+
     /// Maps a zeroed page at `page` (page-aligned) with its area's rights,
     /// unless one is mapped there already. `-EFAULT` if no area holds it,
     /// or the area allows no mapping (W+X, or no rights).
-    fn map_page(&mut self, page: u64) -> Result<(), i64> {
+    pub fn map_page(&mut self, page: u64) -> Result<(), i64> {
         let prot = self.vmas.find(page).ok_or(-EFAULT)?.prot;
         let access = page_access(prot).ok_or(-EFAULT)?;
         match self.pt.map_zeroed(page, access) {

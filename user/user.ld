@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Linker script for the user programs, which the kernel loads as ELF
- * files (M4). Each output section group starts on its own page, so that
- * no two PT_LOAD segments share a page (the kernel refuses that) and the
- * text is the only executable one. Until M4 Task 13 the kernel still runs
- * them in the M3 user window, whose code part is 64 KiB at 0x400000, so
- * everything must stay below 0x410000 and a program may have no writable
- * statics.
+ * files, each into its own address space. Each output section group
+ * starts on its own page, so that no two PT_LOAD segments share a page
+ * (the kernel refuses that) and the text is the only executable one.
+ * .bss starts on a page of its own too: exec writes only the file bytes,
+ * so the .bss pages are demand-zero, mapped by the first fault on them.
+ * __user_end is the page-aligned end of the program's memory.
  */
 
 ENTRY(_start)
@@ -19,15 +19,13 @@ SECTIONS
     . = ALIGN(4096);
     .rodata : { *(.rodata .rodata.*) }
     . = ALIGN(4096);
-    .data : {
-        __user_data_start = .;
-        *(.data .data.*) *(.bss .bss.*) *(COMMON)
-        __user_data_end = .;
-    }
+    .data : { *(.data .data.*) }
+    . = ALIGN(4096);
+    .bss : { *(.bss .bss.*) *(COMMON) }
+    . = ALIGN(4096);
+    __user_end = .;
 
-    ASSERT(_start == 0x400000, "_start must be the first byte of the user window")
-    ASSERT(__user_data_end == __user_data_start, "user programs may not have writable statics until M4 Task 13")
-    ASSERT(. <= 0x410000, "larger than the 64 KiB user window")
+    ASSERT(_start == 0x400000, "_start must be the first byte of the text, at 0x400000")
 
     /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note*) }
 }

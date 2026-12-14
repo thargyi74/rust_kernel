@@ -16,10 +16,11 @@ use klib::uapi::errno::EINVAL;
 const STACK_PROT: Prot = Prot { read: true, write: true, exec: false };
 
 /// Builds the address space of the program in `file`: an area for each
-/// segment, with its file bytes written in and every page mapped; the
-/// stack area `[STACK_TOP - STACK_SIZE, STACK_TOP)`, mapped; and the
-/// initial stack with `argv`, `envp` and `filename` (`AT_EXECFN`), in at
-/// most half the stack. Returns the space, the entry point and the new
+/// segment, with its file bytes written in; the stack area
+/// `[STACK_TOP - STACK_SIZE, STACK_TOP)`; and the initial stack with `argv`, `envp` and `filename` (`AT_EXECFN`), in at
+/// most half the stack. Only the pages those writes touch are mapped: the
+/// rest (`.bss`, the stack below the initial one) are demand-zero, mapped
+/// by the first fault on them (`kernel::mm::memory`). Returns the space, the entry point and the new
 /// `sp`. Nothing of the running task changes: the caller decides whether
 /// to switch to it (the point of no return is in `kernel_execve`).
 pub fn load_elf_binary(
@@ -42,11 +43,9 @@ pub fn load_elf_binary(
         let end = (seg.vaddr + seg.memsz).next_multiple_of(PAGE_SIZE);
         mm.add_vma(Vma { start, end, prot: seg.prot })?;
         mm.write(seg.vaddr, &file[seg.offset as usize..(seg.offset + seg.filesz) as usize])?;
-        mm.populate(start, end)?;
     }
     let stack_bottom = STACK_TOP - STACK_SIZE;
     mm.add_vma(Vma { start: stack_bottom, end: STACK_TOP, prot: STACK_PROT })?;
-    mm.populate(stack_bottom, STACK_TOP)?;
 
     // `AT_RANDOM`'s bytes. Nothing depends on them yet; the counter makes
     // them differ from run to run.
