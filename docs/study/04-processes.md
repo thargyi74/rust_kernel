@@ -261,3 +261,171 @@ M4 is the largest milestone so far. With the recommended answers, it is probably
 - The file part of each `PT_LOAD` is copied in at exec time (the files are tiny). The rest (`.bss`) and the stack are demand-zero.
 - The user stack is a fixed-size VMA (for example 64 KiB) below the top of user space. It does not grow.
 - `wait4` supports `pid = -1` and `pid > 0`, `options = 0` or `WNOHANG`, and `rusage = NULL`.
+
+## What really happened (M4 built 2026-12-08 to 2026-12-16)
+
+**The real boot log** (QEMU 11.1.3 `virt`, `cortex-a72`, 512 MiB, debug build), from the boot stack line on. Only the lines of the `hello` that `forktest` execs are cut. `README.md` has the whole log.
+
+```
+rust_kernel: boot stack: 46320 of 65536 bytes used
+exit-a (2) used greatest stack depth: 64144 bytes left
+exit-c (4) used greatest stack depth: 61792 bytes left
+rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)
+forktest (7) used greatest stack depth: 61176 bytes left
+forktest (10) used greatest stack depth: 59704 bytes left
+forktest (12) used greatest stack depth: 53064 bytes left
+rust_kernel: leak self-test OK (5 runs of forktest, free pages unchanged): 129237 pages free
+rust_kernel: scheduler self-test OK (sched-a 96 ms, sched-b 98 ms)
+Hello from EL0!
+hello: argc 1, argv[0] hello
+hello: envp[0] HOME=/
+rust_kernel: unknown system call 18446744073709551615
+hello: unknown system call gives -ENOSYS
+hello: write from a kernel address gives -EFAULT
+hello: write to fd 3 gives -EBADF
+hello: write from an unmapped address gives -EFAULT
+hello: write running off a mapped page gives -EFAULT
+hello: .data and .bss work
+init: hello[56] exited with code 0
+fault: reading kernel memory at 0x40080000
+fault[57]: unhandled exception: DABT (lower EL), ESR 0x000000009200000f, level 3 permission fault
+pc : 00000000004006a0
+lr : 000000000040069c
+sp : 000000003ffffe80
+init: fault[57] killed by signal 11
+fault: overflowing the user stack
+fault[58]: unhandled exception: DABT (lower EL), ESR 0x0000000092000007, level 3 translation fault
+pc : 0000000000400220
+lr : 00000000004002a0
+sp : 000000003ffefc90
+init: fault[58] killed by signal 11
+undef: running an undefined instruction
+undef[59]: unhandled exception: undefined instruction
+pc : 0000000000400008
+lr : 000000000040013c
+sp : 000000003ffffee0
+init: undef[59] killed by signal 4
+forktest: getppid is 1 OK
+forktest: clone with CLONE_VM gives -EINVAL OK
+forktest: fork, exit 42 and wait OK
+forktest: wait4 with no child gives -ECHILD OK
+forktest: wait4 WNOHANG OK
+forktest: wait4 with unknown options gives -EINVAL OK
+forktest: wait4 into read-only text gives -EFAULT, child reaped OK
+forktest: orphan adopted by init OK
+init: reaped orphan [65]
+forktest: execve of a missing file gives -ENOENT OK
+forktest: execve of a file that is not ELF gives -ENOEXEC OK
+forktest: execve with a bad filename gives -EFAULT, a long one -ENAMETOOLONG OK
+forktest: execve with a bad argv string gives -EFAULT, too many gives -E2BIG OK
+...  (the exec'd hello prints its lines here)
+forktest: fork+exec+wait OK
+forktest: a spinning child preempted its parent OK
+init: forktest[60] exited with code 0
+spin 1: round 1 OK
+spin 2: round 1 OK
+spin 2: round 2 OK
+spin 1: round 2 OK
+spin 2: round 3 OK
+spin 1: round 3 OK
+spin 2: round 4 OK
+spin 1: round 4 OK
+spin 1: round 5 OK
+spin 2: round 5 OK
+spin 1: round 6 OK
+spin 2: round 6 OK
+spin 2: round 7 OK
+spin 1: round 7 OK
+spin 2: round 8 OK
+spin 2: done
+spin 1: round 8 OK
+spin 1: done
+init: spin[68] exited with code 0
+init: spin[69] exited with code 0
+reboot: Power down
+```
+
+**The numbers:**
+- **The boot stack:** 46,320 of 65,536 bytes used (46,720 when Part 1 measured it). Most of it is `memblock_init`, before the MMU is on. Decision 3's 16 KiB boot stack hung, and its 32 KiB fallback was too small too. On 2026-12-08 the user chose 64 KiB stacks (`THREAD_SHIFT = 16`) for every kernel stack and the IRQ stack.
+- **A process's kernel stack:** the deepest task left 53,064 bytes unused, so about 12 KiB of the 64 KiB is used.
+- **The scheduler self-test:** sched-a and sched-b each get 96–101 ms of a 200 ms run.
+- **The leak self-test:** the free-page count stays the same over five runs of `forktest` (129,429 after Task 17; 129,237 after Task 19, because the image grew). A mutation that leaks 64 KiB in each `fork` made it panic (129,349 before, 128,949 after).
+- **`spin`:** `ITERATIONS = 16_000_000`. One round takes about 19 ms of CPU, about 5 ticks (the plan asks for at least 3). While both copies run, a round takes about 39 ms of counter time.
+- **The whole default boot** takes about 2 s in QEMU (M3: 0.7 s). Every scenario still uses a fixed timeout; `boot` and `init-exit` get 60 s.
+
+**How it was built.** Five parts, 19 tasks, and a fresh Opus review at the end of each part.
+- Part 1 (devices in `TTBR1`, vmapped stacks, the IRQ stack, `LDTR`/`STTR` copies): no Critical or Important issue.
+- Part 2 (threads and the switch, EEVDF, the run queue, exit/wait): one Important issue. Safe code in an interrupt handler could call `switch_to` and leave a stopped thread's frames on the shared IRQ stack. `switch_to` now panics with `BUG: scheduling while atomic` (new scenario `switch-in-irq`).
+- Part 3 (the ELF parser, VMAs and the exec stack, `UserPageTable`, ELF programs): no Critical or Important issue. The reviewer fuzzed the ELF parser, the stack builder and the VMA set (about 400,000 inputs): no panic and no wrong accept.
+- Part 4 (exec, demand paging and kills, `clone`/`wait4`, `execve`): no Critical or Important issue.
+- Part 5 (`/init` and `reboot`, preemption, the register test): one Important issue. The leak test's five runs had no successful `execve` from user space (the `hello` exec ran only in loud mode, and the helper thread's exec has no old address space). So a leak of the old address space on exec went unseen: the reviewer showed it with `forget(old)` in `kernel_execve`. `forktest` step 13 now runs in quiet mode too, and execs `forktest exit`. With the same mutation, the leak test now panics.
+
+**Changes made while building** (the full list, with what each costs if wrong, is in the plan's ledger, `.superpowers/sdd/2026-11-30-m4-processes/progress.md`, which git ignores):
+- **Stacks.** Every kernel stack and the IRQ stack are 64 KiB (above). The slot bitmap hands out the lowest free slot, so a slot's level-3 table is reused.
+- **Page tables.** A new table is zeroed, then `dmb ishst`, then published (Linux `smp_wmb` in `__pte_alloc_kernel`). User tables have their own table memory type, whose safety rests on the owning `UserPageTable`. `activate` skips the `TTBR0` write when that table is already loaded, as `switch_mm_irqs_off` does. Freeing a loaded table is tested.
+- **The user link script** puts `.bss` on its own page, so its zeros are not file bytes that exec would copy in.
+- **Exceptions.** EL0 aborts unmask DAIF before the page-fault and kill hooks, as Linux's `el0_da` does. The hooks are one `Copy` struct in a `SpinLock<Option<…>>`. The exit-to-user hook runs `schedule()` with DAIF still masked. Linux enables interrupts around it, because its other work may sleep; ours has no other work.
+- **The scheduler.** `schedule()` resets `exec_start` at every charge, so a task that keeps the CPU is not charged twice. A placement before 0 is clamped (our times are `u64` and never wrap). `sched_yield` charges the task first, as `yield_task_fair` does.
+- **Processes.** `call_usermodehelper` passes its request through a keyed map (the thread function takes only a `usize`). `exec` refuses `e_entry >= TASK_SIZE` (`-EINVAL`, Linux's `BAD_ADDR`). An empty `argv` gets `""` as `argv[0]`, as in Linux. `execve` takes at most 32 KiB of strings and pointers.
+- **`init`.** `/init` reaps orphans until `-ECHILD` before it calls `reboot`. `reboot` has no `CAP_SYS_BOOT` check: M4 has no credentials, so any process may power off.
+- **The scenarios.** `bootlog` has a list of lines that may appear anywhere. `/init` reaps as it goes, so forktest's orphan line can come before or after forktest's own line. `spin 1` may end before or after `spin 2`'s last round. Real runs showed both orders, so these lines are not pinned in order. The PIDs of `init`'s children are not pinned either: the leak test uses up a number of them that depends on `forktest`.
+- **`forktest` step 14** counts a gap of half a tick between two counter reads as a switch (the plan said a full tick). The gap is one tick period plus the difference of two interrupt latencies, which can be a little under one period.
+- **`cargo xtask test` now boots fourteen scenarios.** `kstack-overflow`, `switch-in-irq` and `init-exit` are new; `nested-run` went with `run_user`.
+- **Mutation checks** showed that the tests can fail: the leak test (a leak in `fork`; after the Part 5 fix, a leak in `exec`), `forktest` step 14 (no exit-to-user hook), `spin` (`TPIDR_EL0` or the saved `x28` changed after a switch), and the EL1 copy path (the page-fault hook off in `el1h_64_sync_handler`).
+
+**Checked only on QEMU** (limits on real hardware):
+- **Cache maintenance for user code.** QEMU models no caches. Demand-zero executable pages skip the I-cache sync, so on a core with `CTR_EL0.DIC = 0` a jump there could run the page's old code (Part 4 minor). Fix it before real hardware.
+- **The TLB sequences:** the `TTBR0` change (with `tlbi vmalle1`, no ASIDs), the per-page `tlbi vaae1is` when a mapping goes, and the table publish barrier. QEMU TCG does not keep stale entries the way hardware can.
+- **The boot-stack paint** runs with the MMU off; we rely on the boot protocol for the caches.
+- **Preemption timing.** The tick and the spins use QEMU's 62.5 MHz counter, and a QEMU stall can make step 14 pass wrongly (never fail).
+
+**Before later milestones:**
+- **Decide again before M5 and M6** (the plan's list):
+  - copy-on-write `fork` (Q3 B), with page counts and break-before-make;
+  - ASIDs instead of a full TLB flush on each switch, and lazy TLB for kernel threads;
+  - moving the kernel image into the high half (Q1 B);
+  - `brk`, `mmap` and `munmap`, which M6's C library needs;
+  - signals: `SIGCHLD`, `-ERESTARTSYS`, and a default action for each signal (EL0 `brk` gives SIGILL today; Linux gives SIGTRAP);
+  - FP/SIMD state per task (busybox's C library uses it);
+  - wake-up preemption (`check_preempt_wakeup_fair`);
+  - credentials, then `CAP_SYS_BOOT` for `reboot`;
+  - kernel threads run with SError (and debug) masked: boot clears only I and F. Decide whether they should run with all of DAIF clear.
+- **M7** makes `CURRENT`, `LAST`, `NEED_RESCHED`, the run queue and the loaded-table record per CPU. `current` moves into `SP_EL0` or `TPIDR_EL1`; the `RQ` lock is handed across the switch as Linux does (`core.c:5229-5265`); `UserPageTable::drop` must handle a table that is loaded on another CPU; the IRQ stack becomes per CPU.
+
+**Small issues the reviews found and we did not fix (minors):**
+- Part 1:
+  - `access_ok(addr, 0)` is true for any address; Linux still needs `addr <= TASK_SIZE`, so `write(1, kernel_addr, 0)` gives 0 here and `-EFAULT` in Linux.
+  - The EL1 fix-up is taken for any data-abort FSC below `TASK_SIZE`, a synchronous external abort included (Linux's `do_sea` dies).
+  - Test gaps: no scenario does an `-EFAULT` copy and then a real oops; `sys_write`'s partial-write branch never runs; `kstack_selftest` checks only `bottom - 4096`.
+  - No budget check on the boot stack's use (an overflow before the MMU is on is silent); a panic above about 56 KiB would catch growth.
+  - Stale plan text: Task 2's fallback and Decision 3 still say 16 KiB; the dated 2026-12-08 note supersedes them.
+  - Citations: `irq.rs` cites `entry-common.c:174-182` (it is `:172-183`); `uaccess.rs` cites `strncpy_from_user.c:113-152` (it ends at `:155`). A SAFETY comment in `paging.rs` says "nothing runs" where it means "nothing prints or can fail".
+- Part 2:
+  - Wake-ups place a task against a stale average: `wake_up_new_task` and `wake_up_process` do not charge `curr` first (Linux calls `update_curr` before `place_entity`), so a woken task can get up to one tick of credit.
+  - The bad-stack report can name `next`'s stack if an overflow hits in the middle of `__cpu_switch_to` (report text only).
+  - The `kstack-overflow` pin matches any slot's stack, not the thread's own.
+  - A `SpinLock` held across `schedule()` hangs silently; a held-lock count checked in `switch_to` would report it.
+  - Test gaps: the kernel's wake-init path on an orphan's exit runs only in a host test; no scenario for a kernel thread that returns without exec (Decision 14).
+  - Citations: `init/main.rs` cites `init/main.c:681-732` (it ends at `:733`); `process.rs` cites `tls_thread_switch` as `process.c:528-542` (it starts at `:530`).
+- Part 3:
+  - `elf::parse` can overflow `end + PAGE_MASK` for a caller's `task_size` near `u64::MAX` (a debug panic); document or assert the limit.
+  - `free_page_at` is a safe `pub(crate)` function that can free any order-0 page; it should be an `unsafe fn` with an ownership contract.
+  - `map_zeroed` turns every map error but `OutOfTables` into `AlreadyMapped`; impossible errors should panic.
+  - The `UserTables` SAFETY comments say a `&mut Table` needs the owner's `&mut self`, but `new()` and `duplicate(&self)` write a table they own by value.
+  - `AT_PHDR` is 0 for every program (the headers are in no `PT_LOAD`). That is faithful to Linux, but a C library reading it would break.
+  - Citations: `smp_wmb` is `mm/memory.c:471` (the comment says `:470`); arm64 `pgd_alloc` copies nothing (`pgd.c:31-39`); `create_elf_tables` ends at `binfmt_elf.c:361`, not `:358`.
+- Part 4:
+  - Demand-zero executable pages skip I-cache maintenance (above).
+  - `execve` checks the argument arrays before it looks for the file; Linux opens the file first, so `execve("/nope", <bad argv>)` is `-ENOENT` there and `-EFAULT` here.
+  - `Strings::copy_string` zero-fills the arena by the whole remaining budget for every string: about 3,300 one-byte strings cost about 53 MB of memset in kernel time that cannot be preempted.
+  - `AddressSpace::populate` has had no caller since Task 14.
+  - The real lock order (`mm` → the loaded table → the buddy allocator; nothing the page-fault path takes may be held across a user copy) lives only in code comments, not in the plan's Global Constraints.
+  - Test gaps: `wait4` with `pid == 0`, `pid < -1`, `INT_MIN` and `rusage != 0`; `execve` with a bad `envp` string or a NULL `argv`.
+  - `fork_thread`'s SAFETY note says the parent frame came from the EL0 stub, which is not so when a kernel thread calls it (still sound).
+  - A future `TTBR0` mismatch would hang, not panic: `handle_mm_fault` counts `AlreadyMapped` as handled.
+  - Citation: `traps.rs` cites `fault.c:560-713` for `do_page_fault`; it is `:605-840`.
+- Part 5:
+  - Slab-sized leaks are unseen by the leak test: slab pages never go back to the page allocator, so a leak of small objects (up to 1024 bytes) shows only when it needs a new slab page. `Task` and `Thread` leaks are caught, because each holds a 64 KiB stack. A follow-up: count allocations minus frees in the heap, and compare that too.
+  - `ret_from_fork` goes straight to `ret_to_user` without the exit-to-user check (Linux goes through `syscall_exit_to_user_mode`). Harmless today; revisit with signals.
+  - `check_registers`'s SAFETY comment gives the wrong reason for its registers: what makes it safe is that they are declared operands.
+  - `foundation::irq::irqs_from_user` has no caller since `init` took over the programs.

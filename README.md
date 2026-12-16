@@ -12,7 +12,7 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 - **M1** (ARM64 boot to the serial console): done.
 - **M2** (memory): done. See [`docs/superpowers/plans/2026-11-25-m2-memory.md`](docs/superpowers/plans/2026-11-25-m2-memory.md) and [`docs/study/02-memory.md`](docs/study/02-memory.md).
 - **M3** (exceptions, interrupts, timer, first system calls): done. Kernel faults get Linux's reports; a GICv2 and the virtual timer give a 250 Hz tick; three Rust programs run at EL0, call `write` and `exit` by Linux's numbers, and a user fault kills only its program. See [`docs/superpowers/plans/2026-11-27-m3-exceptions.md`](docs/superpowers/plans/2026-11-27-m3-exceptions.md) and [`docs/study/03-exceptions.md`](docs/study/03-exceptions.md).
-- **M4** (processes, scheduling, `fork`/`exec`/`exit`, address spaces, page faults): built (all five parts); the close step comes next. Each task has its own vmapped kernel stack with a guard page. An EEVDF scheduler preempts user code on the tick. Each process has its own address space, loaded from an ELF file, with demand-zero pages. User memory is read and written only through `LDTR`/`STTR` copies. `clone`, `execve`, `wait4`, `exit`, `getpid`, `getppid`, `sched_yield` and `reboot` work by Linux's numbers. PID 1 execs `/init`, which runs the tests and powers off. See [`docs/superpowers/plans/2026-11-30-m4-processes.md`](docs/superpowers/plans/2026-11-30-m4-processes.md) and [`docs/study/04-processes.md`](docs/study/04-processes.md).
+- **M4** (processes, scheduling, `fork`/`exec`/`exit`, address spaces, page faults): done. Each task has its own vmapped kernel stack with a guard page. An EEVDF scheduler preempts user code on the tick. Each process has its own address space, loaded from an ELF file, with demand-zero pages. User memory is read and written only through `LDTR`/`STTR` copies. `clone`, `execve`, `wait4`, `exit`, `getpid`, `getppid`, `sched_yield` and `reboot` work by Linux's numbers. PID 1 execs `/init`, which runs the tests and powers off. See [`docs/superpowers/plans/2026-11-30-m4-processes.md`](docs/superpowers/plans/2026-11-30-m4-processes.md) and [`docs/study/04-processes.md`](docs/study/04-processes.md).
 
 ## Prerequisites (macOS, Apple Silicon)
 
@@ -96,9 +96,9 @@ exit-c (4) used greatest stack depth: 61792 bytes left
 rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)
 forktest (7) used greatest stack depth: 61176 bytes left
 forktest (10) used greatest stack depth: 59704 bytes left
-forktest (6) used greatest stack depth: 54824 bytes left
+forktest (12) used greatest stack depth: 53064 bytes left
 rust_kernel: leak self-test OK (5 runs of forktest, free pages unchanged): 129237 pages free
-rust_kernel: scheduler self-test OK (sched-a 98 ms, sched-b 96 ms)
+rust_kernel: scheduler self-test OK (sched-a 96 ms, sched-b 98 ms)
 Hello from EL0!
 hello: argc 1, argv[0] hello
 hello: envp[0] HOME=/
@@ -109,26 +109,25 @@ hello: write to fd 3 gives -EBADF
 hello: write from an unmapped address gives -EFAULT
 hello: write running off a mapped page gives -EFAULT
 hello: .data and .bss work
-hello (50) used greatest stack depth: 53064 bytes left
-init: hello[50] exited with code 0
+init: hello[56] exited with code 0
 fault: reading kernel memory at 0x40080000
-fault[51]: unhandled exception: DABT (lower EL), ESR 0x000000009200000f, level 3 permission fault
+fault[57]: unhandled exception: DABT (lower EL), ESR 0x000000009200000f, level 3 permission fault
 pc : 00000000004006a0
 lr : 000000000040069c
 sp : 000000003ffffe80
-init: fault[51] killed by signal 11
+init: fault[57] killed by signal 11
 fault: overflowing the user stack
-fault[52]: unhandled exception: DABT (lower EL), ESR 0x0000000092000007, level 3 translation fault
+fault[58]: unhandled exception: DABT (lower EL), ESR 0x0000000092000007, level 3 translation fault
 pc : 0000000000400220
 lr : 00000000004002a0
 sp : 000000003ffefc90
-init: fault[52] killed by signal 11
+init: fault[58] killed by signal 11
 undef: running an undefined instruction
-undef[53]: unhandled exception: undefined instruction
+undef[59]: unhandled exception: undefined instruction
 pc : 0000000000400008
 lr : 000000000040013c
 sp : 000000003ffffee0
-init: undef[53] killed by signal 4
+init: undef[59] killed by signal 4
 forktest: getppid is 1 OK
 forktest: clone with CLONE_VM gives -EINVAL OK
 forktest: fork, exit 42 and wait OK
@@ -137,8 +136,8 @@ forktest: wait4 WNOHANG OK
 forktest: wait4 with unknown options gives -EINVAL OK
 forktest: wait4 into read-only text gives -EFAULT, child reaped OK
 forktest: orphan adopted by init OK
+init: reaped orphan [65]
 forktest: execve of a missing file gives -ENOENT OK
-init: reaped orphan [59]
 forktest: execve of a file that is not ELF gives -ENOEXEC OK
 forktest: execve with a bad filename gives -EFAULT, a long one -ENAMETOOLONG OK
 forktest: execve with a bad argv string gives -EFAULT, too many gives -E2BIG OK
@@ -155,27 +154,27 @@ hello: write running off a mapped page gives -EFAULT
 hello: .data and .bss work
 forktest: fork+exec+wait OK
 forktest: a spinning child preempted its parent OK
-init: forktest[54] exited with code 0
-spin 2: round 1 OK
+init: forktest[60] exited with code 0
 spin 1: round 1 OK
+spin 2: round 1 OK
 spin 2: round 2 OK
 spin 1: round 2 OK
-spin 1: round 3 OK
 spin 2: round 3 OK
-spin 1: round 4 OK
+spin 1: round 3 OK
 spin 2: round 4 OK
-spin 2: round 5 OK
+spin 1: round 4 OK
 spin 1: round 5 OK
-spin 2: round 6 OK
+spin 2: round 5 OK
 spin 1: round 6 OK
+spin 2: round 6 OK
 spin 2: round 7 OK
 spin 1: round 7 OK
-spin 1: round 8 OK
-spin 1: done
-init: spin[62] exited with code 0
 spin 2: round 8 OK
 spin 2: done
-init: spin[63] exited with code 0
+spin 1: round 8 OK
+spin 1: done
+init: spin[68] exited with code 0
+init: spin[69] exited with code 0
 reboot: Power down
 ```
 
