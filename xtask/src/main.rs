@@ -18,7 +18,7 @@ const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
 /// The user programs that the kernel embeds (`user/src/bin`): `init`, then
 /// the programs in the order `init` runs them.
-const USER_PROGRAMS: [&str; 5] = ["init", "hello", "fault", "undef", "forktest"];
+const USER_PROGRAMS: [&str; 6] = ["init", "hello", "fault", "undef", "forktest", "spin"];
 
 /// The environment variable that tells the kernel crate where the user
 /// programs' flat binaries are (`kernel/src/usr/initramfs_data.rs`).

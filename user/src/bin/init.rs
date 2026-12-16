@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `/init`, PID 1 (M4 plan, Task 17): runs each test program as its child,
 //! reaps it and any orphan it has adopted, prints how each one ended, and
-//! powers the machine off with `reboot`. With `argv[1] == "exit"` it exits
+//! powers the machine off with `reboot`. Last, it runs `spin 1` and
+//! `spin 2` at the same time (Task 19). With `argv[1] == "exit"` it exits
 //! at once, which the kernel must refuse (the `init-exit` scenario).
 //! Linux counterpart: none in the kernel tree; it is what `kernel_init`
 //! execs (`init/main.c:1554-1628`).
@@ -32,7 +33,10 @@ const PROGRAMS: [(&[u8], &[&[u8]]); 5] = [
     (b"/forktest\0", &[b"forktest\0"]),
 ];
 
-/// The most `argv` strings a program in `PROGRAMS` has.
+/// The two register-test processes, started together after `PROGRAMS`.
+const SPINNERS: [(&[u8], &[&[u8]]); 2] = [(b"/spin\0", &[b"spin\0", b"1\0"]), (b"/spin\0", &[b"spin\0", b"2\0"])];
+
+/// The most `argv` strings a program in `PROGRAMS` or `SPINNERS` has.
 const MAX_ARGS: usize = 3;
 /// The most of `init`'s own environment strings passed on to a child.
 const MAX_ENV: usize = 8;
@@ -51,9 +55,17 @@ fn main(args: &sys::Args) -> i32 {
         }
     }
     for (path, argv) in PROGRAMS {
-        if !run(path, argv, &envp) {
+        let Some(child) = start(path, argv, &envp) else { return 1 };
+        if !wait_for(&mut [child]) {
             return 1;
         }
+    }
+    let (Some(a), Some(b)) = (start(SPINNERS[0].0, SPINNERS[0].1, &envp), start(SPINNERS[1].0, SPINNERS[1].1, &envp))
+    else {
+        return 1;
+    };
+    if !wait_for(&mut [a, b]) {
+        return 1;
     }
     // An orphan that exits after the last program is still ours to reap.
     if !reap_orphans() {
@@ -64,10 +76,16 @@ fn main(args: &sys::Args) -> i32 {
     1
 }
 
-/// Forks a child that execs `path` with `argv` and `envp` (or exits 127),
-/// then waits until that child is reaped, reporting any orphan reaped on
-/// the way. False if a call failed.
-fn run(path: &[u8], argv: &[&[u8]], envp: &[u64]) -> bool {
+/// A child that has not been reaped yet: its name and PID (0 once reaped).
+#[derive(Clone, Copy)]
+struct Child<'a> {
+    name: &'a [u8],
+    pid: i64,
+}
+
+/// Forks a child that execs `path` with `argv` and `envp`, or exits 127.
+/// `None` if the fork failed.
+fn start<'a>(path: &[u8], argv: &[&'a [u8]], envp: &[u64]) -> Option<Child<'a>> {
     let name = argv[0].strip_suffix(b"\0").unwrap_or(argv[0]);
     let mut argp = [0u64; MAX_ARGS + 1];
     for (slot, arg) in argp.iter_mut().zip(argv) {
@@ -80,22 +98,30 @@ fn run(path: &[u8], argv: &[&[u8]], envp: &[u64]) -> bool {
     }
     if pid < 0 {
         Line::new().push(b"init: FAIL: fork gave ").int(pid).push(b"\n").print();
-        return false;
+        return None;
     }
-    loop {
+    Some(Child { name, pid })
+}
+
+/// Waits until every child in `children` is reaped, reporting each one,
+/// and any orphan reaped on the way. False if `wait4` failed.
+fn wait_for(children: &mut [Child<'_>]) -> bool {
+    while children.iter().any(|c| c.pid != 0) {
         let mut status = 0i32;
         let r = sys::wait4(-1, &mut status, 0);
-        if r == pid {
-            report(name, pid, status);
-            return true;
+        if r <= 0 {
+            Line::new().push(b"init: FAIL: wait4 gave ").int(r).push(b"\n").print();
+            return false;
         }
-        if r > 0 {
-            Line::new().push(b"init: reaped orphan [").int(r).push(b"]\n").print();
-            continue;
+        match children.iter_mut().find(|c| c.pid == r) {
+            Some(c) => {
+                report(c.name, r, status);
+                c.pid = 0;
+            }
+            None => Line::new().push(b"init: reaped orphan [").int(r).push(b"]\n").print(),
         }
-        Line::new().push(b"init: FAIL: wait4 gave ").int(r).push(b"\n").print();
-        return false;
     }
+    true
 }
 
 /// Prints how child `name[pid]` ended, from its wait status: an exit code

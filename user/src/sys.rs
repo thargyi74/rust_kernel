@@ -322,6 +322,105 @@ pub fn user_end() -> u64 {
     (&raw const __user_end) as u64
 }
 
+/// The register test (M4 plan, Task 19, Q8): loads `x19 + k` (k = 0..9)
+/// with `(id << 32) | (0x1900 + k)` and `TPIDR_EL0` with
+/// `(id << 32) | 0x7e1d`, counts `rounds` down in a tight loop (where the
+/// tick may switch this process out), then returns how many of the eleven
+/// values changed. Rust may not name `x19` as an operand, so the block
+/// saves and restores `x19`-`x28` on the stack itself. It leaves
+/// `TPIDR_EL0` set.
+pub fn check_registers(id: u64, rounds: u64) -> u64 {
+    let mismatches: u64;
+    // SAFETY: the block saves x19-x28 below `sp` (80 bytes, so `sp` stays
+    // 16-byte aligned) and restores them and `sp` before it ends; every
+    // other register it writes is an operand (x0, x9-x12, all in the
+    // caller-saved x0-x17, so the compiler keeps nothing of its own
+    // there). It writes only that stack space and `TPIDR_EL0`, which no
+    // Rust code in the user programs reads. The flags are clobbered (no
+    // `preserves_flags`), and it uses the stack (no `nostack`).
+    unsafe {
+        asm!(
+            "sub sp, sp, #80",
+            "stp x19, x20, [sp, #0]",
+            "stp x21, x22, [sp, #16]",
+            "stp x23, x24, [sp, #32]",
+            "stp x25, x26, [sp, #48]",
+            "stp x27, x28, [sp, #64]",
+            // x19 = base | 0x1900, and x20..x28 count up from it.
+            "mov x11, #0x1900",
+            "add x19, x9, x11",
+            "add x20, x19, #1",
+            "add x21, x19, #2",
+            "add x22, x19, #3",
+            "add x23, x19, #4",
+            "add x24, x19, #5",
+            "add x25, x19, #6",
+            "add x26, x19, #7",
+            "add x27, x19, #8",
+            "add x28, x19, #9",
+            "mov x11, #0x7e1d",
+            "add x11, x9, x11",
+            "msr tpidr_el0, x11",
+            // The countdown; none at all for 0 rounds.
+            "cbz x10, 2f",
+            "1:",
+            "subs x10, x10, #1",
+            "b.ne 1b",
+            "2:",
+            // Compare each value with what it should be.
+            "mov x0, #0",
+            "mov x11, #0x1900",
+            "add x11, x9, x11",
+            "cmp x19, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x20, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x21, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x22, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x23, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x24, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x25, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x26, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x27, x11",
+            "cinc x0, x0, ne",
+            "add x11, x11, #1",
+            "cmp x28, x11",
+            "cinc x0, x0, ne",
+            "mov x11, #0x7e1d",
+            "add x11, x9, x11",
+            "mrs x12, tpidr_el0",
+            "cmp x12, x11",
+            "cinc x0, x0, ne",
+            "ldp x19, x20, [sp, #0]",
+            "ldp x21, x22, [sp, #16]",
+            "ldp x23, x24, [sp, #32]",
+            "ldp x25, x26, [sp, #48]",
+            "ldp x27, x28, [sp, #64]",
+            "add sp, sp, #80",
+            in("x9") id << 32,
+            inout("x10") rounds => _,
+            out("x11") _,
+            out("x12") _,
+            out("x0") mismatches,
+        );
+    }
+    mismatches
+}
+
 /// Reads 8 bytes at `addr`, for the user-fault test.
 pub fn read_u64(addr: u64) -> u64 {
     // SAFETY: the program calls this only with an address it may not read

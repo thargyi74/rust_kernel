@@ -11,12 +11,13 @@
 /// Each program's path and ELF file: `/init`, then the programs in the
 /// order `/init` runs them, and `/junk`, a file that is not ELF (for
 /// `-ENOEXEC`).
-pub static FILES: [(&str, &[u8]); 6] = [
+pub static FILES: [(&str, &[u8]); 7] = [
     ("/init", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/init"))),
     ("/hello", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/hello"))),
     ("/fault", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/fault"))),
     ("/undef", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/undef"))),
     ("/forktest", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/forktest"))),
+    ("/spin", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/spin"))),
     ("/junk", b"#!/bin/not-elf\n"),
 ];
 

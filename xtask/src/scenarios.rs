@@ -108,12 +108,24 @@ pub const SCENARIOS: &[Scenario] = &[
                 "forktest: a spinning child preempted its parent OK",
                 "init: forktest[",
                 "] exited with code 0",
+                // Two spinning processes interleave under preemption, each
+                // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
+                // other process to have made progress since the one before.
+                "spin 1: round 2 OK",
+                "spin 2: round 4 OK",
+                "spin 1: round 6 OK",
+                "spin 2: round 8 OK",
+                // spin 2 ends after its last round, and init reaps it after.
+                "spin 2: done",
+                "init: spin[",
+                "] exited with code 0",
                 // `init` powers off (`kernel_power_off`, `reboot.c:721`).
                 "reboot: Power down",
             ],
             // forktest's orphan is reaped by `init` whenever it exits: before
-            // or after forktest itself.
-            must_contain_anywhere: &["init: reaped orphan ["],
+            // or after forktest itself. spin 1 started first, so it may end
+            // (and be reaped) before or after spin 2's last round.
+            must_contain_anywhere: &["init: reaped orphan [", "spin 1: done"],
             must_not_contain: &[
                 "Kernel panic",
                 "wrong address",
@@ -124,6 +136,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "forktest: FAIL",
                 "user panic",
                 "init: FAIL",
+                "spin 1: FAIL",
+                "spin 2: FAIL",
             ],
         },
         // The debug boot takes about 2 s on QEMU TCG; a run over 30 s means
