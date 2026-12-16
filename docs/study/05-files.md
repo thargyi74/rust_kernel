@@ -226,24 +226,29 @@ Keep `dirfd` signed (`AT_FDCWD = -100`), ordinary fds unsigned 32-bit, flags 32-
 
 ## Open questions
 
-These choices are still open. I recommend **A** for each.
+The user answered on 2026-12-16: option A for all five questions.
 
 1. **How should the archive reach the kernel?**
    - **A (recommended).** Embed one uncompressed `newc` archive built by `xtask`. This keeps the current boot command and lets files borrow their bytes.
    - **B.** Pass an external archive with QEMU `-initrd`. It can change without relinking. We would also need to validate the device-tree bounds and reserve that memory (`drivers/of/fdt.c:806-834`, `init/initramfs.c:617-654`).
+   - **Answer (user, 2026-12-16): A.**
 
 2. **Should programs be able to create files?**
    - **A (recommended).** Allow bounded writes, creation and removal under `/tmp`. Keep boot files immutable. This teaches why removing a name leaves open handles alive.
    - **B.** Populate ramfs only at boot. Keep regular files read-only in M5 and defer scratch storage and `unlinkat`.
+   - **Answer (user, 2026-12-16): A.**
 
 3. **Should M5 support redirecting standard output?**
    - **A (recommended).** Include `dup3`. The child can run an ordinary program with stdout connected to the pipe, and we can check inheritance across exec.
    - **B.** Pass data directly through the inherited pipe fds. Leave `dup3` for M6's shell.
+   - **Answer (user, 2026-12-16): A.**
 
 4. **Which pipe modes should we support?**
    - **A (recommended).** Blocking and nonblocking pipes. Both use the same readiness checks. Nonblocking calls make full and empty cases easy to test.
    - **B.** Blocking only. Still test wake-ups, EOF and broken pipes. Add `O_NONBLOCK` in M6.
+   - **Answer (user, 2026-12-16): A.**
 
 5. **When should console input work?**
    - **A (recommended).** Support output now. Return `-EIO` on nonempty console reads until M6 adds the TTY.
    - **B.** Add raw serial input now. This brings receive interrupts, buffering and input wake-ups into M5.
+   - **Answer (user, 2026-12-16): A.**
