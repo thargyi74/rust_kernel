@@ -3,7 +3,9 @@
 //! `execve`, and the errors Linux gives for them (M4 plan, Tasks 15-16);
 //! `sched_yield` and preemption at EL0 (Task 18). Each step
 //! prints `forktest: <what> OK`, or `forktest: FAIL step N` and returns N.
-//! With `argv[1] == "quiet"` it prints only failures. Linux counterpart:
+//! With `argv[1] == "quiet"` it prints only failures; with
+//! `argv[1] == "exit"` it exits 0 at once (step 13 execs it so in quiet
+//! mode). Linux counterpart:
 //! none (the kernel's `tools/testing/selftests` has similar checks).
 #![no_std]
 #![no_main]
@@ -103,8 +105,10 @@ fn exec(path: u64, argv: &[u64], envp: &[u64]) -> i64 {
 }
 
 fn main(args: &sys::Args) -> i32 {
-    if args.arg(1) == Some(b"quiet") {
-        LOUD.store(0, Relaxed);
+    match args.arg(1) {
+        Some(b"quiet") => LOUD.store(0, Relaxed),
+        Some(b"exit") => return 0,
+        _ => {}
     }
     match run() {
         Ok(()) => 0,
@@ -208,20 +212,29 @@ fn run() -> Result<(), u8> {
     check(many == -E2BIG, 12)?;
     ok(b"forktest: execve with a bad argv string gives -EFAULT, too many gives -E2BIG OK\n");
 
-    // 13: a child execs hello with an argument and an environment string.
-    if LOUD.load(Relaxed) != 0 {
-        let child = spawn(|| {
+    // 13: a child execs hello with an argument and an environment string;
+    // in quiet mode it execs `forktest exit`, which prints nothing. Either
+    // way the exec frees the child's copy of this address space, which the
+    // leak self-test counts.
+    let child = if LOUD.load(Relaxed) != 0 {
+        spawn(|| {
             let argv = [addr(b"hello\0"), addr(b"from-exec\0"), 0];
             let envp = [addr(b"K=V\0"), 0];
             exec(addr(b"/hello\0"), &argv, &envp);
             100
         })
-        .ok_or(13)?;
-        let mut st = -1i32;
-        check(sys::wait4(child, &mut st, 0) == i64::from(child), 13)?;
-        check(st == 0, 13)?;
-        ok(b"forktest: fork+exec+wait OK\n");
+    } else {
+        spawn(|| {
+            let argv = [addr(b"forktest\0"), addr(b"exit\0"), 0];
+            exec(addr(b"/forktest\0"), &argv, &[0]);
+            100
+        })
     }
+    .ok_or(13)?;
+    let mut st = -1i32;
+    check(sys::wait4(child, &mut st, 0) == i64::from(child), 13)?;
+    check(st == 0, 13)?;
+    ok(b"forktest: fork+exec+wait OK\n");
 
     // 14: preemption at EL0. While a child spins, the parent spins too and
     // reads the counter in a loop; a gap of half a tick or more between
