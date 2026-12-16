@@ -6,7 +6,8 @@
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
 use crate::uapi::unistd::{
-    NR_CLONE, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_REBOOT, NR_WAIT4, NR_WRITE,
+    NR_CLONE, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_REBOOT, NR_SCHED_YIELD, NR_WAIT4,
+    NR_WRITE,
 };
 
 /// A system call, with each argument in its C type.
@@ -30,6 +31,8 @@ pub enum Syscall {
     /// `wait4(pid_t upid, int __user *stat_addr, int options, struct
     /// rusage __user *ru)` (`kernel/exit.c:1916`).
     Wait4 { pid: i32, wstatus: u64, options: i32, rusage: u64 },
+    /// `sched_yield(void)` (`kernel/sched/syscalls.c:1360`).
+    SchedYield,
     /// `reboot(int magic1, int magic2, unsigned int cmd, void __user
     /// *arg)` (`kernel/reboot.c:738`).
     Reboot { magic1: i32, magic2: i32, cmd: u32, arg: u64 },
@@ -52,6 +55,7 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_CLONE => Syscall::Clone { flags: args[0], newsp: args[1], parent_tid: args[2], tls: args[3], child_tid: args[4] },
         NR_EXECVE => Syscall::Execve { filename: args[0], argv: args[1], envp: args[2] },
         NR_WAIT4 => Syscall::Wait4 { pid: args[0] as i32, wstatus: args[1], options: args[2] as i32, rusage: args[3] },
+        NR_SCHED_YIELD => Syscall::SchedYield,
         NR_REBOOT => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
         NR_GETPID => Syscall::Getpid,
         NR_GETPPID => Syscall::Getppid,
@@ -107,6 +111,11 @@ mod tests {
             decode(221, [0x40_1000, 0x3fff_ff00, 0, 9, 9, 9]),
             Syscall::Execve { filename: 0x40_1000, argv: 0x3fff_ff00, envp: 0 }
         );
+    }
+
+    #[test]
+    fn decode_sched_yield() {
+        assert_eq!(decode(124, [7; 6]), Syscall::SchedYield);
     }
 
     #[test]

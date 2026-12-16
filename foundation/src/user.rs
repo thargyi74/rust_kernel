@@ -3,8 +3,9 @@
 //! code calls the kernel proper (M4 plan, Decision 10), and the report of
 //! a fault that kills a process. Linux counterpart: `invoke_syscall`'s
 //! table (`arch/arm64/kernel/syscall.c:38-55`), `handle_mm_fault`'s call
-//! from `do_page_fault` (`arch/arm64/mm/fault.c`) and `arm64_force_sig_*`
-//! (`arch/arm64/kernel/traps.c`). User memory is read and written through
+//! from `do_page_fault` (`arch/arm64/mm/fault.c`), `arm64_force_sig_*`
+//! (`arch/arm64/kernel/traps.c`) and `exit_to_user_mode`
+//! (`kernel/entry/common.c:42-55`). User memory is read and written through
 //! `crate::uaccess`.
 
 use crate::sync::SpinLock;
@@ -25,6 +26,11 @@ pub struct KernelHooks {
     pub page_fault: fn(u64, FaultAccess) -> bool,
     /// A fault that kills the running process; never returns.
     pub user_fault: fn(UserFault) -> !,
+    /// The last thing before every return to EL0 from an exception: it
+    /// may switch to another task (preemption, Decision 6). It is called
+    /// on the task's own stack, with all of DAIF masked, and returns with
+    /// DAIF masked.
+    pub exit_to_user: fn(),
 }
 
 static HOOKS: SpinLock<Option<KernelHooks>> = SpinLock::new(None);
@@ -70,6 +76,14 @@ pub(crate) fn kill_for(fault: UserFault) -> ! {
     match hooks() {
         Some(h) => (h.user_fault)(fault),
         None => panic!("a user fault before set_kernel_hooks: {fault}"),
+    }
+}
+
+/// The work before a return to EL0 (Linux `exit_to_user_mode`); nothing
+/// without hooks.
+pub(crate) fn exit_to_user() {
+    if let Some(h) = hooks() {
+        (h.exit_to_user)();
     }
 }
 

@@ -9,6 +9,8 @@ pub const NR_WRITE: u64 = 64;
 pub const NR_EXIT: u64 = 93;
 /// `exit_group(code)` (`syscall.tbl:121`).
 pub const NR_EXIT_GROUP: u64 = 94;
+/// `sched_yield()` (`syscall.tbl:159`).
+pub const NR_SCHED_YIELD: u64 = 124;
 /// `reboot(magic1, magic2, cmd, arg)` (`syscall.tbl:179`).
 pub const NR_REBOOT: u64 = 142;
 /// `getpid()` (`syscall.tbl:213`).

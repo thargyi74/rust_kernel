@@ -154,7 +154,8 @@ extern "C" fn el1h_64_irq_handler(_regs: &mut PtRegs) {
 
 /// A synchronous exception from user mode (`el0t_64_sync_handler`,
 /// `entry-common.c:771-837`). It returns to EL0 through `ret_to_user`,
-/// unless a hook ends the process.
+/// unless a hook ends the process; the exit-to-user hook runs last, with
+/// DAIF masked, and may switch tasks first (`exit_to_user_mode`).
 ///
 /// It is not a fatal path: a user fault ends only the process, so it does
 /// not call [`fatal_enter`]. It runs only while a process runs, after the
@@ -176,6 +177,7 @@ extern "C" fn el0t_64_sync_handler(regs: *mut PtRegs) {
         // `el0_inv` → `bad_el0_sync` (`traps.c:889-898`).
         _ => user_fault(regs, esr, SIGILL, FaultKind::Bad { class: class_str(esr) }),
     }
+    crate::user::exit_to_user();
 }
 
 /// A short-lived reference to the EL0 frame `regs`.
@@ -266,10 +268,13 @@ fn local_daif_mask() {
 
 /// An interrupt from user mode (`el0t_64_irq_handler` → `el0_interrupt`,
 /// `entry-common.c:839-864`). It returns through `ret_to_user`, with DAIF
-/// still masked.
+/// still masked. The handler runs on the IRQ stack and is back on the
+/// task's stack before the exit-to-user hook, which may switch tasks: the
+/// tick asks for that (`exit_to_user_mode`, after `irq_exit_rcu`).
 #[unsafe(no_mangle)]
 extern "C" fn el0t_64_irq_handler(_regs: *mut PtRegs) {
-    crate::irq::do_interrupt_handler(true)
+    crate::irq::do_interrupt_handler(true);
+    crate::user::exit_to_user();
 }
 
 /// The names of Linux's `UNHANDLED(el, regsize, vector)` handlers

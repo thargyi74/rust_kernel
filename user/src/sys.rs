@@ -13,10 +13,11 @@
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
-/// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:179`,
+/// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
 /// `:213-214`, `:264-265`, `:309`).
 const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
+const NR_SCHED_YIELD: u64 = 124;
 const NR_REBOOT: u64 = 142;
 const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
@@ -181,6 +182,11 @@ pub fn execve(filename: u64, argv: u64, envp: u64) -> i64 {
 /// errno.
 pub fn reboot(magic1: u32, magic2: u32, cmd: u32, arg: u64) -> i64 {
     syscall6(NR_REBOOT, [magic1 as u64, magic2 as u64, cmd as u64, arg, 0, 0])
+}
+
+/// `sched_yield()`: gives up the rest of the time slice; 0.
+pub fn sched_yield() -> i64 {
+    syscall6(NR_SCHED_YIELD, [0; 6])
 }
 
 /// `getpid()`.

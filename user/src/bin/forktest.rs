@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Processes from user space: `fork`, `wait4`, `getpid`, `getppid` and
-//! `execve`, and the errors Linux gives for them (M4 plan, Tasks 15-16). Each step
+//! `execve`, and the errors Linux gives for them (M4 plan, Tasks 15-16);
+//! `sched_yield` and preemption at EL0 (Task 18). Each step
 //! prints `forktest: <what> OK`, or `forktest: FAIL step N` and returns N.
 //! With `argv[1] == "quiet"` it prints only failures. Linux counterpart:
 //! none (the kernel's `tools/testing/selftests` has similar checks).
@@ -36,6 +37,11 @@ static MANY_ARGS: [AtomicU64; TOO_MANY + 1] = [const { AtomicU64::new(0) }; TOO_
 
 /// `CLONE_VM` (`uapi/linux/sched.h:11`): refused, `clone` is only `fork`.
 const CLONE_VM: u64 = 0x100;
+
+/// How long step 14's parent and child each spin, in counter time.
+const PREEMPT_SPIN_MS: u64 = 40;
+/// The kernel's tick rate (`CONFIG_HZ`, M3).
+const HZ: u64 = 250;
 
 /// The first byte of the text: mapped, but read-only.
 const TEXT: u64 = 0x40_0000;
@@ -216,5 +222,31 @@ fn run() -> Result<(), u8> {
         check(st == 0, 13)?;
         ok(b"forktest: fork+exec+wait OK\n");
     }
+
+    // 14: preemption at EL0. While a child spins, the parent spins too and
+    // reads the counter in a loop; a gap of half a tick or more between
+    // two reads means it was switched out. Without preemption on the way
+    // back to EL0, the child runs only once the parent waits.
+    check(sys::sched_yield() == 0, 14)?;
+    let child = spawn(|| {
+        sys::spin_ms(PREEMPT_SPIN_MS);
+        0
+    })
+    .ok_or(14)?;
+    let freq = sys::read_cntfrq();
+    let gap = freq / (2 * HZ);
+    let end = sys::read_cntvct() + freq * PREEMPT_SPIN_MS / 1000;
+    let mut last = sys::read_cntvct();
+    let mut preempted = false;
+    while last < end {
+        let now = sys::read_cntvct();
+        if now - last >= gap {
+            preempted = true;
+        }
+        last = now;
+    }
+    check(sys::wait4(child, &mut st, 0) == i64::from(child) && st == 0, 14)?;
+    check(preempted, 14)?;
+    ok(b"forktest: a spinning child preempted its parent OK\n");
     Ok(())
 }

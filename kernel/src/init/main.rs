@@ -3,7 +3,7 @@
 
 use crate::drivers::firmware::psci::psci_dt_init;
 use crate::kernel::irq::irq_selftest;
-use crate::kernel::sched::core::sched_init;
+use crate::kernel::sched::core::{exit_to_user_mode, sched_init};
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
 use crate::fs::exec::kernel_execve;
@@ -143,6 +143,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
         syscall: invoke_syscall,
         page_fault: handle_mm_fault,
         user_fault: user_fault_kill,
+        exit_to_user: exit_to_user_mode,
     });
     rest_init()
 }

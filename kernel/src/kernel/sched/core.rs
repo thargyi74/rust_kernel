@@ -49,6 +49,18 @@ impl RunQueue {
         self.count();
     }
 
+    /// Charges the running task for the time since `exec_start`
+    /// (`update_curr`), if it is queued, and returns its index. Idle is
+    /// never charged.
+    fn charge_curr(&mut self) -> Option<usize> {
+        let now = sched_clock();
+        let delta = now.saturating_sub(self.exec_start);
+        self.exec_start = now;
+        let i = self.index_of(&self.curr)?;
+        self.fair.update_curr(i, delta);
+        Some(i)
+    }
+
     /// Updates [`NR_QUEUED`].
     fn count(&self) {
         NR_QUEUED.store(self.fair.len() as u32, Relaxed);
@@ -113,6 +125,16 @@ pub fn need_resched() -> bool {
     NEED_RESCHED.load(Relaxed)
 }
 
+/// The scheduler's part of the return to EL0 (`exit_to_user_mode_loop`,
+/// `kernel/entry/common.c:42-55`): while a reschedule is due, switch.
+/// Called with DAIF masked, so no tick can set `NEED_RESCHED` between the
+/// last check and the return; `schedule()` keeps the mask as it found it.
+pub fn exit_to_user_mode() {
+    while need_resched() {
+        schedule();
+    }
+}
+
 /// Calls `schedule()` if a reschedule is due (Linux `cond_resched`).
 pub fn cond_resched() {
     if need_resched() {
@@ -133,16 +155,12 @@ pub fn schedule() {
         panic!("schedule before sched_init");
     };
     NEED_RESCHED.store(false, Relaxed);
-    let now = sched_clock();
-    let delta = now.saturating_sub(rq.exec_start);
-    rq.exec_start = now;
-    if let Some(i) = rq.index_of(&rq.curr) {
-        rq.fair.update_curr(i, delta);
-        if rq.curr.state() != TaskState::Running {
-            let (t, se) = rq.fair.dequeue(i);
-            t.put_se(se);
-            rq.count();
-        }
+    if let Some(i) = rq.charge_curr()
+        && rq.curr.state() != TaskState::Running
+    {
+        let (t, se) = rq.fair.dequeue(i);
+        t.put_se(se);
+        rq.count();
     }
     let next = match rq.fair.pick().and_then(|i| rq.fair.get(i)) {
         Some((t, _)) => t.clone(),
@@ -171,6 +189,20 @@ pub fn schedule() {
     drop(next_task);
     foundation::task::switch_to(thread);
     local_irq_restore(flags);
+}
+
+/// `sched_yield()` (`do_sched_yield`, `syscalls.c:1335-1363`, and
+/// `yield_task_fair`, `fair.c:10377-10414`): under `RQ`, charge the
+/// running task and, if it is eligible, end its slice with a new deadline;
+/// then `schedule()`. Always 0.
+pub fn sys_sched_yield() -> i64 {
+    with_rq(|rq| {
+        if let Some(i) = rq.charge_curr() {
+            rq.fair.yield_entity(i);
+        }
+    });
+    schedule();
+    0
 }
 
 /// Queues a new task, with half a slice so it starts soon (Linux

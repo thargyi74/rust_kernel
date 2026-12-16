@@ -104,6 +104,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: argv[1] from-exec",
                 "hello: envp[0] K=V",
                 "forktest: fork+exec+wait OK",
+                // A task at EL0 is switched out on the tick (Decision 6).
+                "forktest: a spinning child preempted its parent OK",
                 "init: forktest[",
                 "] exited with code 0",
                 // `init` powers off (`kernel_power_off`, `reboot.c:721`).
