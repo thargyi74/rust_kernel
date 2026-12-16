@@ -6,6 +6,9 @@
 pub struct Expect {
     /// Substrings that must all appear, in this order.
     pub must_contain: &'static [&'static str],
+    /// Substrings that must all appear, anywhere: lines whose place among
+    /// the others depends on which task the scheduler runs first.
+    pub must_contain_anywhere: &'static [&'static str],
     /// Substrings that must not appear anywhere.
     pub must_not_contain: &'static [&'static str],
 }
@@ -24,6 +27,11 @@ pub fn check(log: &str, expect: &Expect) -> Result<(), String> {
             None => return fail(format!("missing (in order): {wanted:?}")),
         }
     }
+    for wanted in expect.must_contain_anywhere {
+        if !log.contains(wanted) {
+            return fail(format!("missing: {wanted:?}"));
+        }
+    }
     for forbidden in expect.must_not_contain {
         if log.contains(forbidden) {
             return fail(format!("forbidden: {forbidden:?}"));
@@ -38,7 +46,14 @@ mod tests {
 
     const E: Expect = Expect {
         must_contain: &["A", "B"],
+        must_contain_anywhere: &[],
         must_not_contain: &["Kernel panic"],
+    };
+
+    const ANY: Expect = Expect {
+        must_contain: &["A", "B"],
+        must_contain_anywhere: &["C"],
+        must_not_contain: &[],
     };
 
     #[test]
@@ -62,6 +77,18 @@ mod tests {
                 .unwrap_err()
                 .contains("missing (in order): \"B\"")
         );
+    }
+
+    #[test]
+    fn anywhere_lines_may_come_before_after_or_between() {
+        assert!(check("C\nA\nB\n", &ANY).is_ok());
+        assert!(check("A\nC\nB\n", &ANY).is_ok());
+        assert!(check("A\nB\nC\n", &ANY).is_ok());
+    }
+
+    #[test]
+    fn anywhere_lines_must_appear() {
+        assert!(check("A\nB\n", &ANY).unwrap_err().contains("missing: \"C\""));
     }
 
     #[test]

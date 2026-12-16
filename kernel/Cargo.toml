@@ -27,3 +27,5 @@ test-kstack-overflow = []
 # An interrupt handler calls switch_to, which must refuse it.
 test-switch-in-irq = []
 test-sea = ["foundation/test-hooks"]
+# PID 1 execs /init with argv[1] = "exit": init exits, and the kernel panics.
+test-init-exit = []

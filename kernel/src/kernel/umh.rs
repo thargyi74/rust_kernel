@@ -5,15 +5,13 @@
 //! thread that execs the program and returns into user mode.
 
 use crate::fs::exec::kernel_execve;
+use crate::init::main::ENVP_INIT;
 use crate::kernel::exit::{do_exit, kernel_wait};
 use crate::kernel::sched::kernel_thread;
 use crate::kernel::task::Pid;
 use alloc::collections::BTreeMap;
 use foundation::sync::SpinLock;
 use klib::process::{WaitFor, exit_status};
-
-/// Linux's `envp_init` (`init/main.c:199`).
-const ENVP_INIT: [&[u8]; 2] = [b"HOME=/", b"TERM=linux"];
 
 /// What a helper thread runs.
 struct Request {

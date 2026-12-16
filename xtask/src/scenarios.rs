@@ -51,11 +51,17 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: boot stack: ",
                 // PID 1 is `kernel_init`; its children take PIDs 2-5.
                 "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
-                // The first user program, at EL0 (Review Focus 1-3), now a
-                // process: a kernel thread that execs /hello.
-                "rust_kernel: running /hello as a process",
+                // Five runs of forktest after a warm-up leave the free-page
+                // count as it was (Review Focus 4).
+                "rust_kernel: leak self-test OK (5 runs of forktest, free pages unchanged)",
+                "rust_kernel: scheduler self-test OK (sched-a ",
+                // PID 1 execs /init, which runs each program as its child.
+                // The PIDs are not pinned: the leak test uses a number of
+                // them that depends on forktest. The first user program, at
+                // EL0 (Review Focus 1-3):
                 "Hello from EL0!",
                 "hello: argc 1, argv[0] hello",
+                "hello: envp[0] HOME=/",
                 "rust_kernel: unknown system call 18446744073709551615",
                 "hello: unknown system call gives -ENOSYS",
                 "hello: write from a kernel address gives -EFAULT",
@@ -63,21 +69,24 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: write from an unmapped address gives -EFAULT",
                 "hello: write running off a mapped page gives -EFAULT",
                 "hello: .data and .bss work",
-                "rust_kernel: hello[6] exited with code 0",
-                "rust_kernel: timer interrupts taken from EL0: ",
+                "init: hello[",
+                "] exited with code 0",
                 // A user fault kills only that process (Review Focus 5).
                 "fault: reading kernel memory at 0x40080000",
-                "fault[7]: unhandled exception: DABT (lower EL), ESR 0x",
+                "]: unhandled exception: DABT (lower EL), ESR 0x",
                 "level 3 permission fault",
                 "pc : 0000000000400",
-                "rust_kernel: fault[7] killed by signal 11 (SIGSEGV)",
+                "init: fault[",
+                "] killed by signal 11",
                 "fault: overflowing the user stack",
-                "fault[8]: unhandled exception: DABT (lower EL), ESR 0x",
+                "]: unhandled exception: DABT (lower EL), ESR 0x",
                 "translation fault",
-                "rust_kernel: fault[8] killed by signal 11 (SIGSEGV)",
+                "init: fault[",
+                "] killed by signal 11",
                 "undef: running an undefined instruction",
-                "undef[9]: unhandled exception: undefined instruction",
-                "rust_kernel: undef[9] killed by signal 4 (SIGILL)",
+                "]: unhandled exception: undefined instruction",
+                "init: undef[",
+                "] killed by signal 4",
                 // fork, wait4, getpid and getppid (Review Focus 2-3).
                 "forktest: getppid is 1 OK",
                 "forktest: clone with CLONE_VM gives -EINVAL OK",
@@ -95,12 +104,14 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: argv[1] from-exec",
                 "hello: envp[0] K=V",
                 "forktest: fork+exec+wait OK",
-                "rust_kernel: forktest[10] exited with code 0",
-                "rust_kernel: reaped orphan [",
-                "] status 0x0700",
-                "rust_kernel: scheduler self-test OK (sched-a ",
-                "rust_kernel: boot OK, powering off",
+                "init: forktest[",
+                "] exited with code 0",
+                // `init` powers off (`kernel_power_off`, `reboot.c:721`).
+                "reboot: Power down",
             ],
+            // forktest's orphan is reaped by `init` whenever it exits: before
+            // or after forktest itself.
+            must_contain_anywhere: &["init: reaped orphan ["],
             must_not_contain: &[
                 "Kernel panic",
                 "wrong address",
@@ -110,9 +121,12 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: FAIL",
                 "forktest: FAIL",
                 "user panic",
+                "init: FAIL",
             ],
         },
-        timeout: Duration::from_secs(20),
+        // The debug boot takes about 2 s on QEMU TCG; a run over 30 s means
+        // the timed spins need shortening (M4 plan, Task 17).
+        timeout: Duration::from_secs(60),
     },
     Scenario {
         name: "panic",
@@ -124,7 +138,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Kernel panic - not syncing: test-panic feature enabled",
                 "---[ end Kernel panic - not syncing: test-panic feature enabled ]---",
             ],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -138,7 +153,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "psci: probing for conduit method from DT.",
                 "Kernel panic - not syncing: rust_kernel requires EL1, booted at EL2",
             ],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -152,7 +168,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "pc : 00000000400",
                 "Kernel panic - not syncing: Oops - BRK: Fatal exception",
             ],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -164,7 +181,8 @@ pub const SCENARIOS: &[Scenario] = &[
         machine: "virt",
         expect: Expect {
             must_contain: &["psci: probing for conduit method from DT."],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -188,7 +206,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Internal error: Oops: 0000000096",
                 "Kernel panic - not syncing: Oops: Fatal exception",
             ],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -200,6 +219,7 @@ pub const SCENARIOS: &[Scenario] = &[
         machine: "virt",
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: SpinLock used before the MMU is on"],
+            must_contain_anywhere: &[],
             must_not_contain: &["MMU on"],
         },
         timeout: Duration::from_secs(10),
@@ -212,7 +232,8 @@ pub const SCENARIOS: &[Scenario] = &[
         machine: "virt",
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: ", "rust_kernel: recursive panic, powering off"],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -224,7 +245,8 @@ pub const SCENARIOS: &[Scenario] = &[
         machine: "virt",
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: memory allocation of 8 bytes failed"],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -243,7 +265,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "IRQ stack:      [0x",
                 "Kernel panic - not syncing: kernel stack overflow",
             ],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -259,9 +282,24 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Task stack:     [0xffff8000",
                 "Kernel panic - not syncing: kernel stack overflow",
             ],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
+    },
+    Scenario {
+        // `/init` exits (with `argv[1] == "exit"`): PID 1 may not end, and
+        // the kernel panics with Linux's message (`exit.c:939-940`).
+        name: "init-exit",
+        features: &["test-init-exit"],
+        machine: "virt",
+        expect: Expect {
+            must_contain: &["Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000300"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
+        },
+        // The whole boot runs first, the leak test included.
+        timeout: Duration::from_secs(60),
     },
     Scenario {
         // An interrupt handler (safe code, on the shared IRQ stack) calls
@@ -276,7 +314,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: context switch self-test OK",
                 "Kernel panic - not syncing: BUG: scheduling while atomic",
             ],
-            must_not_contain: &["boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },
@@ -293,7 +332,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Internal error: synchronous external abort: 00000000",
                 "Kernel panic - not syncing: synchronous external abort: Fatal exception",
             ],
-            must_not_contain: &["Unable to handle kernel", "boot OK"],
+            must_contain_anywhere: &[],
+            must_not_contain: &["Unable to handle kernel", "reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
     },

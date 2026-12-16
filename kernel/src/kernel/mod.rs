@@ -7,6 +7,7 @@ pub mod irq;
 pub mod panic;
 pub mod pid;
 pub mod printk;
+pub mod reboot;
 pub mod sched;
 pub mod signal;
 pub mod syscall;

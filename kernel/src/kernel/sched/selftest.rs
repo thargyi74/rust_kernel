@@ -8,12 +8,14 @@ use super::kernel_thread;
 use crate::kernel::exit::{do_exit, kernel_wait};
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::task::Pid;
+use crate::kernel::umh::call_usermodehelper;
 use crate::pr_info;
 use crate::time::tick_common::jiffies;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use foundation::irq::{local_irq_disable, local_irq_restore, local_irq_save};
+use foundation::mm::nr_free_pages;
 use foundation::sync::SpinLock;
 use foundation::task::{Thread, set_user_tls, switch_to, user_tls};
 use klib::process::{INIT_PID, WaitFor, exit_status};
@@ -163,4 +165,45 @@ fn orphan(code: usize) {
         cond_resched();
     }
     do_exit(exit_status(code as i32))
+}
+
+/// How many measured runs of `forktest` the leak self-test makes.
+const LEAK_RUNS: usize = 5;
+
+/// From PID 1 (M4 plan, Review Focus 4): runs `forktest quiet` once to
+/// warm up (the heap and the kernel-stack tables keep pages they have
+/// taken), records the free-page count, runs it `LEAK_RUNS` more times,
+/// and checks that the count is unchanged: fork, exec, exit and wait give
+/// back every kernel stack, page table, user page and `Task`.
+pub fn leak_selftest() {
+    leak_run();
+    let before = nr_free_pages();
+    for _ in 0..LEAK_RUNS {
+        leak_run();
+    }
+    let after = nr_free_pages();
+    if after != before {
+        panic!("leak self-test: {before} free pages before {LEAK_RUNS} runs of forktest, {after} after");
+    }
+    pr_info!(
+        "rust_kernel: leak self-test OK ({} runs of forktest, free pages unchanged): {} pages free",
+        LEAK_RUNS,
+        after
+    );
+}
+
+/// Runs `forktest quiet` as a child, which must exit 0, then reaps the
+/// orphan it leaves to `init` (and any other) until none is left.
+fn leak_run() {
+    match call_usermodehelper(b"/forktest", &[b"forktest", b"quiet"]) {
+        Ok((_, 0)) => {}
+        other => panic!("leak self-test: forktest gave {other:x?}"),
+    }
+    loop {
+        match kernel_wait(WaitFor::Any) {
+            Ok(_) => {}
+            Err(e) if e == -ECHILD => break,
+            Err(e) => panic!("leak self-test: kernel_wait gave {e}"),
+        }
+    }
 }

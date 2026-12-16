@@ -6,10 +6,10 @@ use crate::kernel::irq::irq_selftest;
 use crate::kernel::sched::core::sched_init;
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
-use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, sched_selftest};
+use crate::fs::exec::kernel_execve;
+use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, leak_selftest, sched_selftest};
 use crate::kernel::signal::user_fault_kill;
 use crate::kernel::syscall::invoke_syscall;
-use crate::kernel::umh::call_usermodehelper;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
 use crate::mm::memory::handle_mm_fault;
@@ -24,9 +24,14 @@ use foundation::boot::BootInfo;
 use foundation::mm::{boot_stack_unused, paging_init};
 use foundation::user::{KernelHooks, set_kernel_hooks};
 use klib::mm::layout::THREAD_SIZE;
-use crate::kernel::exit::kernel_wait;
-use klib::process::{INIT_PID, WaitFor};
-use klib::uapi::signal::signal_name;
+use klib::process::INIT_PID;
+
+/// The environment of `init` and of the programs the kernel starts
+/// (Linux `envp_init`, `init/main.c:199`).
+pub const ENVP_INIT: [&[u8]; 2] = [b"HOME=/", b"TERM=linux"];
+
+/// `init`'s `argv`. With `test-init-exit`, `init` is asked to exit at once.
+const ARGV_INIT: &[&[u8]] = if cfg!(feature = "test-init-exit") { &[b"init", b"exit"] } else { &[b"init"] };
 
 /// The first generic kernel function, called once by the architecture's boot
 /// code (Linux: `start_kernel()`, reached from `__primary_switched`).
@@ -155,48 +160,22 @@ pub fn rest_init() -> ! {
     cpu_startup_entry()
 }
 
-/// PID 1 (`kernel_init`, `init/main.c:1554`): the self-tests that need
-/// tasks, then the user programs, each as a process, one after the other
-/// (Linux runs `/sbin/init` here). A fault kills only its process.
+/// PID 1 (`kernel_init`, `init/main.c:1554-1628`): the self-tests that
+/// need tasks, then it execs `/init` (Linux tries `/sbin/init` and others)
+/// and returns, so that `ret_from_fork` drops into it at EL0. `init` runs
+/// the user programs, and powers off with `reboot`.
 fn kernel_init(_: usize) {
     exit_wait_selftest();
-    pr_info!("rust_kernel: running /hello as a process");
-    run_process("hello", b"/hello", &[b"hello"]);
-    let n = foundation::irq::irqs_from_user();
-    if n == 0 {
-        panic!("no timer interrupt arrived while hello ran at EL0");
-    }
-    pr_info!("rust_kernel: timer interrupts taken from EL0: {}", n);
-    run_process("fault", b"/fault", &[b"fault", b"kernel"]);
-    run_process("fault", b"/fault", &[b"fault", b"stack"]);
-    run_process("undef", b"/undef", &[b"undef"]);
-    run_process("forktest", b"/forktest", &[b"forktest"]);
-    // Orphans that `init` adopted: reap them all.
-    while let Ok((pid, status)) = kernel_wait(WaitFor::Any) {
-        pr_info!("rust_kernel: reaped orphan [{}] status 0x{:04x}", pid, status);
-    }
-    // Last, so that its two threads do not shift the PIDs above.
+    leak_selftest();
+    // After the leak test, so its two threads are not counted as children
+    // of the forktest runs.
     sched_selftest();
-    pr_info!("rust_kernel: boot OK, powering off");
-    foundation::power::power_off()
-}
-
-/// Prints how process `name[pid]` ended, from its wait status: an exit
-/// code in bits 8-15, or the killing signal in bits 0-6 (`exit.c:1096`).
-fn report_exit(name: &str, pid: u32, status: u32) {
-    let signal = (status & 0x7f) as u8;
-    if signal == 0 {
-        pr_info!("rust_kernel: {}[{}] exited with code {}", name, pid, (status >> 8) & 0xff);
-    } else {
-        pr_info!("rust_kernel: {}[{}] killed by signal {} ({})", name, pid, signal, signal_name(signal));
+    if kernel_execve(b"/init", ARGV_INIT, &ENVP_INIT).is_err() {
+        panic!(
+            "No working init found.  Try passing init= option to kernel. \
+             See Linux Documentation/admin-guide/init.rst for guidance."
+        );
     }
-}
-
-/// Runs the program at `path` with `argv` as a child process, waits for
-/// it, and reports how it ended under `name`.
-fn run_process(name: &str, path: &'static [u8], argv: &'static [&'static [u8]]) {
-    let (pid, status) = call_usermodehelper(path, argv).unwrap_or_else(|e| panic!("kernel_init: {name}: {e}"));
-    report_exit(name, pid, status);
 }
 
 /// Zeroing .bss or growing the stack would corrupt a device tree that lies

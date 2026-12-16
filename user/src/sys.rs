@@ -13,10 +13,11 @@
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
-/// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:213-214`,
-/// `:264-265`, `:309`).
+/// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:179`,
+/// `:213-214`, `:264-265`, `:309`).
 const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
+const NR_REBOOT: u64 = 142;
 const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
 const NR_CLONE: u64 = 220;
@@ -28,6 +29,12 @@ const NR_WAIT4: u64 = 260;
 pub const SIGCHLD: u64 = 17;
 /// `wait4`'s option: do not sleep (`wait.h:5`).
 pub const WNOHANG: i32 = 1;
+
+/// `reboot`'s magic numbers and its power-off command
+/// (`uapi/linux/reboot.h:9-10`, `:33`).
+pub const LINUX_REBOOT_MAGIC1: u32 = 0xfee1_dead;
+pub const LINUX_REBOOT_MAGIC2: u32 = 672_274_793;
+pub const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
 
 // The first instruction of the program: the kernel enters EL0 here, with
 // `sp` at `argc` (`create_elf_tables`). The linker script puts it at the
@@ -169,6 +176,13 @@ pub fn execve(filename: u64, argv: u64, envp: u64) -> i64 {
     syscall6(NR_EXECVE, [filename, argv, envp, 0, 0, 0])
 }
 
+/// `reboot(magic1, magic2, cmd, arg)`: with the right magic numbers and
+/// `LINUX_REBOOT_CMD_POWER_OFF` it does not return; otherwise a negative
+/// errno.
+pub fn reboot(magic1: u32, magic2: u32, cmd: u32, arg: u64) -> i64 {
+    syscall6(NR_REBOOT, [magic1 as u64, magic2 as u64, cmd as u64, arg, 0, 0])
+}
+
 /// `getpid()`.
 pub fn getpid() -> i64 {
     syscall6(NR_GETPID, [0; 6])
@@ -224,6 +238,58 @@ pub fn write(fd: u32, buf: &[u8]) -> i64 {
 /// `write` with any address, so a program can hand the kernel a bad one.
 pub fn write_raw(fd: u32, addr: u64, len: u64) -> i64 {
     syscall3(NR_WRITE, fd as u64, addr, len)
+}
+
+/// A line built in a stack buffer, so that it goes out in one `write`
+/// (M4 plan, Global Constraints: one line, one `write`). Bytes past the
+/// buffer are dropped.
+pub struct Line {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl Line {
+    pub fn new() -> Line {
+        Line { buf: [0; 128], len: 0 }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> &mut Line {
+        for &b in bytes {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        self
+    }
+
+    /// `n` in decimal.
+    pub fn num(&mut self, mut n: u64) -> &mut Line {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        self.push(&digits[i..])
+    }
+
+    /// `n` in decimal, with a `-` if it is negative.
+    pub fn int(&mut self, n: i64) -> &mut Line {
+        if n < 0 {
+            self.push(b"-");
+        }
+        self.num(n.unsigned_abs())
+    }
+
+    /// Writes the line to fd 1.
+    pub fn print(&self) {
+        write(1, &self.buf[..self.len]);
+    }
 }
 
 /// `exit(code)`: ends the program. Only the low 8 bits of `code` reach the

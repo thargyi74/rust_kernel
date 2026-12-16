@@ -7,6 +7,11 @@ license.workspace = true
 publish = false
 
 [[bin]]
+name = "init"
+test = false
+bench = false
+
+[[bin]]
 name = "hello"
 test = false
 bench = false

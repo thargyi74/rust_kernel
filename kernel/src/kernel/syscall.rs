@@ -8,6 +8,7 @@ use crate::fs::exec::sys_execve;
 use crate::fs::read_write::sys_write;
 use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
 use crate::kernel::fork::sys_clone;
+use crate::kernel::reboot::sys_reboot;
 use crate::pr_info;
 use klib::syscall::{Syscall, decode};
 use klib::uapi::errno::ENOSYS;
@@ -21,6 +22,7 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Clone { flags, newsp, .. } => sys_clone(flags, newsp),
         Syscall::Wait4 { pid, wstatus, options, rusage } => sys_wait4(pid, wstatus, options, rusage),
         Syscall::Execve { filename, argv, envp } => sys_execve(filename, argv, envp),
+        Syscall::Reboot { magic1, magic2, cmd, arg } => sys_reboot(magic1, magic2, cmd, arg),
         Syscall::Getpid => sys_getpid(),
         Syscall::Getppid => sys_getppid(),
         Syscall::Unknown { nr } => {

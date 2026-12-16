@@ -5,7 +5,9 @@
 //! 64-bit register to the C type of its argument, and the table lookup in
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
-use crate::uapi::unistd::{NR_CLONE, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_WAIT4, NR_WRITE};
+use crate::uapi::unistd::{
+    NR_CLONE, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_REBOOT, NR_WAIT4, NR_WRITE,
+};
 
 /// A system call, with each argument in its C type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,9 @@ pub enum Syscall {
     /// `wait4(pid_t upid, int __user *stat_addr, int options, struct
     /// rusage __user *ru)` (`kernel/exit.c:1916`).
     Wait4 { pid: i32, wstatus: u64, options: i32, rusage: u64 },
+    /// `reboot(int magic1, int magic2, unsigned int cmd, void __user
+    /// *arg)` (`kernel/reboot.c:738`).
+    Reboot { magic1: i32, magic2: i32, cmd: u32, arg: u64 },
     /// `getpid(void)` (`kernel/sys.c:999`).
     Getpid,
     /// `getppid(void)` (`kernel/sys.c:1016`).
@@ -47,6 +52,7 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_CLONE => Syscall::Clone { flags: args[0], newsp: args[1], parent_tid: args[2], tls: args[3], child_tid: args[4] },
         NR_EXECVE => Syscall::Execve { filename: args[0], argv: args[1], envp: args[2] },
         NR_WAIT4 => Syscall::Wait4 { pid: args[0] as i32, wstatus: args[1], options: args[2] as i32, rusage: args[3] },
+        NR_REBOOT => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
         NR_GETPID => Syscall::Getpid,
         NR_GETPPID => Syscall::Getppid,
         nr => Syscall::Unknown { nr },
@@ -100,6 +106,21 @@ mod tests {
         assert_eq!(
             decode(221, [0x40_1000, 0x3fff_ff00, 0, 9, 9, 9]),
             Syscall::Execve { filename: 0x40_1000, argv: 0x3fff_ff00, envp: 0 }
+        );
+    }
+
+    #[test]
+    fn decode_reboot() {
+        // `reboot(LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, CMD_POWER_OFF, 0)`:
+        // 0xfee1dead does not fit an `int`, so `magic1` is negative.
+        assert_eq!(
+            decode(142, [0xfee1_dead, 672_274_793, 0x4321_fedc, 0, 9, 9]),
+            Syscall::Reboot { magic1: 0xfee1_dead_u32 as i32, magic2: 672_274_793, cmd: 0x4321_fedc, arg: 0 }
+        );
+        // `int` and `unsigned int` keep the low 32 bits; the pointer stays 64-bit.
+        assert_eq!(
+            decode(142, [0xffff_ffff_fee1_dead, 0x1_0000_0005, 0x7_0000_0001, 0x1_0000_0000, 0, 0]),
+            Syscall::Reboot { magic1: 0xfee1_dead_u32 as i32, magic2: 5, cmd: 1, arg: 0x1_0000_0000 }
         );
     }
 

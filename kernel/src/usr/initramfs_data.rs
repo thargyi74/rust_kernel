@@ -8,9 +8,11 @@
 //! its ELF files in `RUST_KERNEL_USER_DIR`, so the kernel is built only
 //! through `cargo xtask`.
 
-/// Each program's path and ELF file, in the order `kernel_init` runs them,
-/// and `/junk`, a file that is not ELF (for `-ENOEXEC`).
-pub static FILES: [(&str, &[u8]); 5] = [
+/// Each program's path and ELF file: `/init`, then the programs in the
+/// order `/init` runs them, and `/junk`, a file that is not ELF (for
+/// `-ENOEXEC`).
+pub static FILES: [(&str, &[u8]); 6] = [
+    ("/init", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/init"))),
     ("/hello", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/hello"))),
     ("/fault", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/fault"))),
     ("/undef", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/undef"))),
