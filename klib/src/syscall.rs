@@ -6,13 +6,29 @@
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
 use crate::uapi::unistd::{
-    NR_CLONE, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_REBOOT, NR_SCHED_YIELD, NR_WAIT4,
-    NR_WRITE,
+    NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_OPENAT, NR_PIPE2, NR_READ,
+    NR_REBOOT, NR_SCHED_YIELD, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
 };
 
 /// A system call, with each argument in its C type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Syscall {
+    /// `dup3(unsigned int oldfd, unsigned int newfd, int flags)`
+    /// (`fs/file.c:1457`).
+    Dup3 { oldfd: u32, newfd: u32, flags: i32 },
+    /// `unlinkat(int dfd, const char __user *pathname, int flag)`
+    /// (`fs/namei.c:5739`).
+    Unlinkat { dfd: i32, pathname: u64, flag: i32 },
+    /// `openat(int dfd, const char __user *filename, int flags, umode_t
+    /// mode)` (`fs/open.c:1434`). `umode_t` has 16 bits.
+    Openat { dfd: i32, filename: u64, flags: i32, mode: u16 },
+    /// `close(unsigned int fd)` (`fs/open.c:1545`).
+    Close { fd: u32 },
+    /// `pipe2(int __user *fildes, int flags)` (`fs/pipe.c:1137`).
+    Pipe2 { fildes: u64, flags: i32 },
+    /// `read(unsigned int fd, char __user *buf, size_t count)`
+    /// (`fs/read_write.c:723`).
+    Read { fd: u32, buf: u64, count: u64 },
     /// `write(unsigned int fd, const char __user *buf, size_t count)`
     /// (`fs/read_write.c:747`).
     Write { fd: u32, buf: u64, count: u64 },
@@ -46,9 +62,18 @@ pub enum Syscall {
 
 /// The call that `nr` (from `x8`) names, with its arguments (from
 /// `x0`–`x5`) cast as `SYSCALL_DEFINEx` casts them: `unsigned int` → `u32`
-/// and `int` → `i32` keep the low 32 bits, `size_t` and pointers stay 64-bit.
+/// and `int` → `i32` keep the low 32 bits, `umode_t` → `u16` the low 16,
+/// and `size_t` and pointers stay 64-bit.
 pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
     match nr {
+        NR_DUP3 => Syscall::Dup3 { oldfd: args[0] as u32, newfd: args[1] as u32, flags: args[2] as i32 },
+        NR_UNLINKAT => Syscall::Unlinkat { dfd: args[0] as i32, pathname: args[1], flag: args[2] as i32 },
+        NR_OPENAT => {
+            Syscall::Openat { dfd: args[0] as i32, filename: args[1], flags: args[2] as i32, mode: args[3] as u16 }
+        }
+        NR_CLOSE => Syscall::Close { fd: args[0] as u32 },
+        NR_PIPE2 => Syscall::Pipe2 { fildes: args[0], flags: args[1] as i32 },
+        NR_READ => Syscall::Read { fd: args[0] as u32, buf: args[1], count: args[2] },
         NR_WRITE => Syscall::Write { fd: args[0] as u32, buf: args[1], count: args[2] },
         NR_EXIT => Syscall::Exit { code: args[0] as i32 },
         NR_EXIT_GROUP => Syscall::ExitGroup { code: args[0] as i32 },
@@ -70,7 +95,35 @@ mod tests {
     #[test]
     fn decode_unknown_numbers() {
         assert_eq!(decode(u64::MAX, [0; 6]), Syscall::Unknown { nr: u64::MAX });
-        assert_eq!(decode(63, [0; 6]), Syscall::Unknown { nr: 63 }); // read: not in M3
+        assert_eq!(decode(62, [0; 6]), Syscall::Unknown { nr: 62 }); // lseek: M6
+    }
+
+    #[test]
+    fn decode_file_calls() {
+        // Garbage in the high half of every register; the low half counts
+        // for an `int`, and only 16 bits for a `umode_t`.
+        const HIGH: u64 = 0x1_0000_0000;
+        assert_eq!(
+            decode(63, [HIGH | 3, 0x7f_0000_1000, HIGH | 5, 9, 9, 9]),
+            Syscall::Read { fd: 3, buf: 0x7f_0000_1000, count: HIGH | 5 }
+        );
+        assert_eq!(
+            decode(56, [u64::MAX - 99, 0x7f_0000_1000, HIGH | 0x8_0041, 0x1_01ed, 9, 9]),
+            Syscall::Openat { dfd: -100, filename: 0x7f_0000_1000, flags: 0x8_0041, mode: 0o755 }
+        );
+        assert_eq!(decode(57, [HIGH | 3, 9, 9, 9, 9, 9]), Syscall::Close { fd: 3 });
+        assert_eq!(
+            decode(24, [HIGH | 3, HIGH | 0xffff_ffff, HIGH | 0x8_0000, 9, 9, 9]),
+            Syscall::Dup3 { oldfd: 3, newfd: u32::MAX, flags: 0x8_0000 }
+        );
+        assert_eq!(
+            decode(59, [0x7f_0000_1000, HIGH | 0x800, 9, 9, 9, 9]),
+            Syscall::Pipe2 { fildes: 0x7f_0000_1000, flags: 0x800 }
+        );
+        assert_eq!(
+            decode(35, [HIGH | 0xffff_ff9c, 0x7f_0000_1000, HIGH | 0x200, 9, 9, 9]),
+            Syscall::Unlinkat { dfd: -100, pathname: 0x7f_0000_1000, flag: 0x200 }
+        );
     }
 
     #[test]

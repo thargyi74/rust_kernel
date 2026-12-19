@@ -3,6 +3,7 @@
 //! and system-call numbers. Linux counterpart: `include/uapi/`.
 
 pub mod errno;
+pub mod fcntl;
 pub mod limits;
 pub mod reboot;
 pub mod sched;

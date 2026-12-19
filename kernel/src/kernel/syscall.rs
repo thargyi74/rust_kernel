@@ -27,6 +27,13 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Reboot { magic1, magic2, cmd, arg } => sys_reboot(magic1, magic2, cmd, arg),
         Syscall::Getpid => sys_getpid(),
         Syscall::Getppid => sys_getppid(),
+        // Decoded, but not built yet (M5 Parts 2 and 3).
+        Syscall::Read { .. }
+        | Syscall::Openat { .. }
+        | Syscall::Close { .. }
+        | Syscall::Dup3 { .. }
+        | Syscall::Pipe2 { .. }
+        | Syscall::Unlinkat { .. } => -ENOSYS,
         Syscall::Unknown { nr } => {
             pr_info!("rust_kernel: unknown system call {}", nr);
             -ENOSYS

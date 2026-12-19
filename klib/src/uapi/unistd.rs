@@ -3,6 +3,18 @@
 //! counterpart: `scripts/syscall.tbl` (the generic table that arm64 uses),
 //! from which `include/uapi/asm-generic/unistd.h` is made.
 
+/// `dup3(oldfd, newfd, flags)` (`syscall.tbl:36`).
+pub const NR_DUP3: u64 = 24;
+/// `unlinkat(dfd, pathname, flag)` (`syscall.tbl:48`).
+pub const NR_UNLINKAT: u64 = 35;
+/// `openat(dfd, filename, flags, mode)` (`syscall.tbl:74`).
+pub const NR_OPENAT: u64 = 56;
+/// `close(fd)` (`syscall.tbl:75`).
+pub const NR_CLOSE: u64 = 57;
+/// `pipe2(fildes, flags)` (`syscall.tbl:77`).
+pub const NR_PIPE2: u64 = 59;
+/// `read(fd, buf, count)` (`syscall.tbl:82`).
+pub const NR_READ: u64 = 63;
 /// `write(fd, buf, count)` (`syscall.tbl:83`).
 pub const NR_WRITE: u64 = 64;
 /// `exit(code)` (`syscall.tbl:120`).
