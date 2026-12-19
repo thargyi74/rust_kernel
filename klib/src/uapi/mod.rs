@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Numbers that user space sees: error codes, signals and system-call
-//! numbers. Linux counterpart: `include/uapi/asm-generic/`.
+//! Numbers that user space sees: error codes, signals, limits, file types
+//! and system-call numbers. Linux counterpart: `include/uapi/`.
 
 pub mod errno;
+pub mod limits;
 pub mod reboot;
 pub mod sched;
 pub mod signal;
+pub mod stat;
 pub mod unistd;
 pub mod wait;

@@ -6,8 +6,12 @@
 //!
 //! The parser is stricter than Linux's (M5 plan, Decision 2): only the
 //! magic `070701`, a zero check field, zero padding, and a trailer
-//! followed by nothing but zeros.
+//! followed by nothing but zeros. [`validate`] then checks what the
+//! entries ask for, before the kernel makes any file.
 
+use crate::uapi::limits::{NAME_MAX, PATH_MAX};
+use crate::uapi::stat::{S_IFCHR, S_IFDIR, S_IFREG};
+use alloc::vec::Vec;
 use core::fmt;
 use core::iter::FusedIterator;
 
@@ -179,6 +183,127 @@ fn hex_u32(digits: &[u8]) -> Option<u32> {
     digits.iter().try_fold(0, |value, &d| Some(value << 4 | char::from(d).to_digit(16)?))
 }
 
+/// The most entries an archive may have.
+pub const MAX_ENTRIES: usize = 256;
+/// The most components a name may have.
+pub const MAX_DEPTH: usize = 8;
+
+/// The permission bits of a mode, with set-user-ID, set-group-ID and the
+/// sticky bit (Linux `S_IALLUGO`).
+const PERM_BITS: u32 = 0o7777;
+/// The console's major (`TTYAUX_MAJOR`, `uapi/linux/major.h:19`) and minor
+/// number.
+const CONSOLE_DEV: (u32, u32) = (5, 1);
+
+/// What an entry makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind<'a> {
+    Dir,
+    File(&'a [u8]),
+    /// `dev/console`, the one device.
+    Console,
+}
+
+/// A checked entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node<'a> {
+    /// Without a leading `/`.
+    pub path: &'a [u8],
+    /// The permission bits, `mode & 0o7777`.
+    pub perm: u32,
+    pub kind: NodeKind<'a>,
+}
+
+/// Why an archive cannot be unpacked. `offset` is the entry's header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpackError {
+    Cpio(CpioError),
+    BadName { offset: usize },
+    Duplicate { offset: usize },
+    /// The parent is missing, comes later or is not a directory.
+    NoParent { offset: usize },
+    Unsupported { offset: usize, mode: u32 },
+    BodyOnNonFile { offset: usize },
+    BadDevice { offset: usize },
+    HardLink { offset: usize },
+    /// More than `MAX_ENTRIES`.
+    TooMany,
+    /// More than `MAX_DEPTH`.
+    TooDeep { offset: usize },
+}
+
+impl fmt::Display for UnpackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use UnpackError::*;
+        match self {
+            Cpio(e) => write!(f, "{e}"),
+            BadName { offset } => write!(f, "BadName at byte {offset}"),
+            Duplicate { offset } => write!(f, "Duplicate at byte {offset}"),
+            NoParent { offset } => write!(f, "NoParent at byte {offset}"),
+            Unsupported { offset, mode } => write!(f, "Unsupported mode {mode:#o} at byte {offset}"),
+            BodyOnNonFile { offset } => write!(f, "BodyOnNonFile at byte {offset}"),
+            BadDevice { offset } => write!(f, "BadDevice at byte {offset}"),
+            HardLink { offset } => write!(f, "HardLink at byte {offset}"),
+            TooMany => write!(f, "TooMany: over {MAX_ENTRIES} entries"),
+            TooDeep { offset } => write!(f, "TooDeep at byte {offset}"),
+        }
+    }
+}
+
+/// Checks every entry of `archive` and says what it makes, in order. Each
+/// entry's parent comes before it. Stricter than Linux, which makes what
+/// it can and skips the rest (`do_name`, `initramfs.c:370-425`): only
+/// directories, regular files with one name, and the console.
+pub fn validate(archive: &[u8]) -> Result<Vec<Node<'_>>, UnpackError> {
+    let mut nodes = Vec::new();
+    for entry in entries(archive) {
+        let entry = entry.map_err(UnpackError::Cpio)?;
+        if nodes.len() == MAX_ENTRIES {
+            return Err(UnpackError::TooMany);
+        }
+        let node = check_entry(&nodes, &entry)?;
+        nodes.push(node);
+    }
+    Ok(nodes)
+}
+
+/// What `entry` makes, after the entries in `before`.
+fn check_entry<'a>(before: &[Node<'a>], entry: &Entry<'a>) -> Result<Node<'a>, UnpackError> {
+    let Entry { offset, name: path, mode, .. } = *entry;
+    let components = || path.split(|&b| b == b'/');
+    // An empty component is also an empty name, or a `/` at either end.
+    // The kernel's path has a `/` before the name and a NUL after it.
+    let bad = |c: &[u8]| c.is_empty() || c == b"." || c == b".." || c.len() > NAME_MAX;
+    if path.len() > PATH_MAX - 2 || components().any(bad) {
+        return Err(UnpackError::BadName { offset });
+    }
+    if components().count() > MAX_DEPTH {
+        return Err(UnpackError::TooDeep { offset });
+    }
+    if before.iter().any(|n| n.path == path) {
+        return Err(UnpackError::Duplicate { offset });
+    }
+    if let Some(slash) = path.iter().rposition(|&b| b == b'/') {
+        let parent = &path[..slash];
+        if !before.iter().any(|n| n.path == parent && n.kind == NodeKind::Dir) {
+            return Err(UnpackError::NoParent { offset });
+        }
+    }
+
+    let perm = mode & PERM_BITS;
+    // All the bits above the permissions, so a stray high bit is refused.
+    let kind = match mode & !PERM_BITS {
+        S_IFREG if entry.nlink > 1 => return Err(UnpackError::HardLink { offset }),
+        S_IFREG => NodeKind::File(entry.data),
+        S_IFDIR | S_IFCHR if !entry.data.is_empty() => return Err(UnpackError::BodyOnNonFile { offset }),
+        S_IFDIR => NodeKind::Dir,
+        S_IFCHR if path == b"dev/console" && (entry.rdev_major, entry.rdev_minor) == CONSOLE_DEV => NodeKind::Console,
+        S_IFCHR => return Err(UnpackError::BadDevice { offset }),
+        _ => return Err(UnpackError::Unsupported { offset, mode }),
+    };
+    Ok(Node { path, perm, kind })
+}
+
 #[cfg(test)]
 mod tests {
     use super::CpioErrorKind::*;
@@ -189,10 +314,13 @@ mod tests {
 
     const REG: u32 = 0o100_644;
     const DIR: u32 = 0o040_755;
+    const CHR: u32 = 0o020_600;
 
     /// The header fields that tests change, by their place in the header.
     const NLINK: usize = 4;
     const FILESIZE: usize = 6;
+    const RDEV_MAJOR: usize = 9;
+    const RDEV_MINOR: usize = 10;
     const NAMESIZE: usize = 11;
     const CHECK: usize = 12;
 
@@ -424,5 +552,162 @@ mod tests {
     #[test]
     fn errors_say_what_and_where() {
         assert_eq!(CpioError { offset: 124, kind: BadMagic }.to_string(), "BadMagic at byte 124");
+    }
+
+    fn dir(name: &str) -> Raw {
+        Raw::new(name, DIR, b"").set(NLINK, 2)
+    }
+
+    fn file(name: &str) -> Raw {
+        Raw::new(name, REG, b"data")
+    }
+
+    fn device(name: &str, major: u32, minor: u32) -> Raw {
+        Raw::new(name, CHR, b"").set(RDEV_MAJOR, major).set(RDEV_MINOR, minor)
+    }
+
+    /// `validate`'s error for `good` entries and then `bad`, built from the
+    /// bad entry's offset.
+    #[track_caller]
+    fn refuses(good: &[Raw], bad: Raw, want: impl Fn(usize) -> UnpackError) {
+        let offset = concat(good).len();
+        assert!(validate(&archive(good)).is_ok());
+        assert_eq!(validate(&archive(&[good, &[bad]].concat())), Err(want(offset)));
+    }
+
+    #[test]
+    fn validate_accepts_the_m5_shape() {
+        let a = archive(&[
+            dir("dev"),
+            device("dev/console", 5, 1),
+            dir("etc"),
+            file("etc/message"),
+            Raw::new("tmp", 0o041_777, b"").set(NLINK, 2),
+            Raw::new("init", 0o100_755, b"elf"),
+        ]);
+        let node = |path, perm, kind| Node { path, perm, kind };
+        assert_eq!(
+            validate(&a),
+            Ok(vec![
+                node(b"dev", 0o755, NodeKind::Dir),
+                node(b"dev/console", 0o600, NodeKind::Console),
+                node(b"etc", 0o755, NodeKind::Dir),
+                node(b"etc/message", 0o644, NodeKind::File(b"data")),
+                node(b"tmp", 0o1777, NodeKind::Dir),
+                node(b"init", 0o755, NodeKind::File(b"elf")),
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_absolute() {
+        refuses(&[dir("etc")], file("/x"), |offset| UnpackError::BadName { offset });
+        refuses(&[], dir("/"), |offset| UnpackError::BadName { offset });
+    }
+
+    #[test]
+    fn rejects_dot_and_dotdot() {
+        for name in [".", "..", "etc/.", "etc/..", "etc/../x", "./x"] {
+            refuses(&[dir("etc")], file(name), |offset| UnpackError::BadName { offset });
+        }
+    }
+
+    #[test]
+    fn rejects_empty_component() {
+        for name in ["", "etc//x", "etc/"] {
+            refuses(&[dir("etc")], file(name), |offset| UnpackError::BadName { offset });
+        }
+    }
+
+    #[test]
+    fn rejects_long_component() {
+        refuses(&[file(&"n".repeat(255))], file(&"m".repeat(256)), |offset| UnpackError::BadName { offset });
+        // 4095 bytes in short components: `/`, the name and a NUL pass
+        // `PATH_MAX`.
+        refuses(&[], file(&vec!["a"; 2048].join("/")), |offset| UnpackError::BadName { offset });
+    }
+
+    #[test]
+    fn rejects_duplicate() {
+        refuses(&[file("x")], file("x"), |offset| UnpackError::Duplicate { offset });
+        refuses(&[dir("x"), file("y")], dir("x"), |offset| UnpackError::Duplicate { offset });
+    }
+
+    #[test]
+    fn rejects_missing_parent() {
+        refuses(&[dir("etc")], file("usr/x"), |offset| UnpackError::NoParent { offset });
+        // A parent that comes later is missing, too.
+        let a = archive(&[file("etc/x"), dir("etc")]);
+        assert_eq!(validate(&a), Err(UnpackError::NoParent { offset: 0 }));
+    }
+
+    #[test]
+    fn rejects_file_as_parent() {
+        refuses(&[file("x")], file("x/y"), |offset| UnpackError::NoParent { offset });
+    }
+
+    #[test]
+    fn rejects_symlink_fifo_block() {
+        // Also a socket, no type at all, and a bit above the type bits.
+        for mode in [0o120_777, 0o010_644, 0o060_600, 0o140_755, 0o644, 0o300_644] {
+            refuses(&[], Raw::new("x", mode, b""), |offset| UnpackError::Unsupported { offset, mode });
+        }
+        // A symlink's body is its target.
+        refuses(&[], Raw::new("x", 0o120_777, b"init"), |offset| UnpackError::Unsupported { offset, mode: 0o120_777 });
+    }
+
+    #[test]
+    fn rejects_body_on_dir_and_dev() {
+        refuses(&[], Raw::new("etc", DIR, b"1"), |offset| UnpackError::BodyOnNonFile { offset });
+        let console = Raw { data: b"1".to_vec(), ..device("dev/console", 5, 1).set(FILESIZE, 1) };
+        refuses(&[dir("dev")], console, |offset| UnpackError::BodyOnNonFile { offset });
+    }
+
+    #[test]
+    fn rejects_other_devices() {
+        for (name, major, minor) in
+            [("dev/console", 5, 2), ("dev/console", 4, 1), ("dev/tty", 5, 1), ("console", 5, 1)]
+        {
+            refuses(&[dir("dev")], device(name, major, minor), |offset| UnpackError::BadDevice { offset });
+        }
+    }
+
+    #[test]
+    fn rejects_hard_link() {
+        refuses(&[file("x")], file("y").set(NLINK, 2), |offset| UnpackError::HardLink { offset });
+    }
+
+    #[test]
+    fn rejects_too_many() {
+        let files: Vec<Raw> = (0..=MAX_ENTRIES).map(|i| file(&format!("f{i}"))).collect();
+        assert_eq!(validate(&archive(&files[..MAX_ENTRIES])).map(|nodes| nodes.len()), Ok(256));
+        assert_eq!(validate(&archive(&files)), Err(UnpackError::TooMany));
+    }
+
+    #[test]
+    fn rejects_too_deep() {
+        // "d", "d/d", ... with 1 to 8 components.
+        let dirs: Vec<Raw> = (1..=MAX_DEPTH).map(|depth| dir(&vec!["d"; depth].join("/"))).collect();
+        refuses(&dirs, file(&vec!["d"; MAX_DEPTH + 1].join("/")), |offset| UnpackError::TooDeep { offset });
+    }
+
+    #[test]
+    fn cpio_errors_pass_through() {
+        let a = concat(&[file("x")]);
+        let error = CpioError { offset: a.len(), kind: NoTrailer };
+        assert_eq!(validate(&a), Err(UnpackError::Cpio(error)));
+    }
+
+    #[test]
+    fn unpack_errors_say_what_and_where() {
+        let cpio = CpioError { offset: 124, kind: BadMagic };
+        for (error, text) in [
+            (UnpackError::Cpio(cpio), "BadMagic at byte 124"),
+            (UnpackError::NoParent { offset: 8 }, "NoParent at byte 8"),
+            (UnpackError::Unsupported { offset: 8, mode: 0o120_777 }, "Unsupported mode 0o120777 at byte 8"),
+            (UnpackError::TooMany, "TooMany: over 256 entries"),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
     }
 }
