@@ -5,11 +5,11 @@
 //!
 //! The walk works on any [`Tree`], so the host can test it without a
 //! kernel. There are no symbolic links and no mounts, so it needs no
-//! stack and no state but the current node.
+//! stack and no state but the current node. It allocates nothing: user
+//! code picks the path, and a failed allocation would be a panic.
 
 use crate::uapi::errno::{ENAMETOOLONG, ENOENT, ENOTDIR};
 use crate::uapi::limits::NAME_MAX;
-use alloc::vec::Vec;
 
 /// One part of a path, between slashes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,35 +21,42 @@ pub enum Component<'a> {
     DotDot,
 }
 
-/// A path in its parts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A path that [`parse`] has checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Parsed<'a> {
+    path: &'a [u8],
     /// It starts with `/`.
     pub absolute: bool,
-    pub components: Vec<Component<'a>>,
     /// It ends with `/` after at least one component, so it can only name
     /// a directory.
     pub trailing_slash: bool,
 }
 
-/// Splits `path` at its slashes; several in a row count as one. An empty
-/// path gives `-ENOENT` (Linux `getname_flags`), and a name over
-/// `NAME_MAX` bytes gives `-ENAMETOOLONG`.
+impl<'a> Parsed<'a> {
+    /// The parts in order. Several slashes in a row count as one.
+    pub fn components(&self) -> impl DoubleEndedIterator<Item = Component<'a>> + use<'a> {
+        let names = self.path.split(|&b| b == b'/').filter(|name| !name.is_empty());
+        names.map(|name| match name {
+            b"." => Component::Dot,
+            b".." => Component::DotDot,
+            _ => Component::Name(name),
+        })
+    }
+}
+
+/// Checks `path` before it is walked. An empty path gives `-ENOENT` (Linux
+/// `getname_flags`), and a name over `NAME_MAX` bytes gives
+/// `-ENAMETOOLONG`.
 pub fn parse(path: &[u8]) -> Result<Parsed<'_>, i64> {
     if path.is_empty() {
         return Err(-ENOENT);
     }
-    let mut components = Vec::new();
-    for name in path.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
-        components.push(match name {
-            b"." => Component::Dot,
-            b".." => Component::DotDot,
-            _ if name.len() > NAME_MAX => return Err(-ENAMETOOLONG),
-            _ => Component::Name(name),
-        });
+    let mut parsed = Parsed { path, absolute: path.starts_with(b"/"), trailing_slash: false };
+    if parsed.components().any(|c| matches!(c, Component::Name(name) if name.len() > NAME_MAX)) {
+        return Err(-ENAMETOOLONG);
     }
-    let trailing_slash = !components.is_empty() && path.ends_with(b"/");
-    Ok(Parsed { absolute: path.starts_with(b"/"), components, trailing_slash })
+    parsed.trailing_slash = path.ends_with(b"/") && parsed.components().next().is_some();
+    Ok(parsed)
 }
 
 /// A tree of files that [`walk`] can search.
@@ -67,7 +74,7 @@ pub trait Tree {
 pub fn walk<T: Tree>(t: &T, root: &T::Node, start: &T::Node, path: &[u8]) -> Result<T::Node, i64> {
     let parsed = parse(path)?;
     let from = if parsed.absolute { root } else { start };
-    let node = walk_components(t, from, &parsed.components)?;
+    let node = walk_components(t, from, parsed.components())?;
     if parsed.trailing_slash && !t.is_dir(&node) {
         return Err(-ENOTDIR);
     }
@@ -76,7 +83,11 @@ pub fn walk<T: Tree>(t: &T, root: &T::Node, start: &T::Node, path: &[u8]) -> Res
 
 /// Takes `components` in order. The current node must be a directory each
 /// time, for `.` and `..` too (`namei.c:2666-2671`).
-fn walk_components<T: Tree>(t: &T, from: &T::Node, components: &[Component]) -> Result<T::Node, i64> {
+fn walk_components<'a, T: Tree>(
+    t: &T,
+    from: &T::Node,
+    components: impl Iterator<Item = Component<'a>>,
+) -> Result<T::Node, i64> {
     let mut node = from.clone();
     for component in components {
         if !t.is_dir(&node) {
@@ -113,12 +124,12 @@ pub fn walk_parent<'p, T: Tree>(
 ) -> Result<(T::Node, Last<'p>), i64> {
     let parsed = parse(path)?;
     let from = if parsed.absolute { root } else { start };
-    let (last, before) = match parsed.components.split_last() {
-        Some((&Component::Name(name), before)) => (Last::Name { name, trailing_slash: parsed.trailing_slash }, before),
-        Some((_, before)) => (Last::NotNormal, before),
-        None => (Last::NotNormal, &[][..]),
+    let mut components = parsed.components();
+    let last = match components.next_back() {
+        Some(Component::Name(name)) => Last::Name { name, trailing_slash: parsed.trailing_slash },
+        _ => Last::NotNormal,
     };
-    let parent = walk_components(t, from, before)?;
+    let parent = walk_components(t, from, components)?;
     if !t.is_dir(&parent) {
         return Err(-ENOTDIR);
     }
@@ -170,15 +181,25 @@ mod tests {
 
     #[test]
     fn parse_splits_at_slashes() {
-        let parsed = |absolute, components: &[Component<'static>], trailing_slash| {
-            Ok(Parsed { absolute, components: components.to_vec(), trailing_slash })
+        let parts = |path| {
+            let parsed = parse(path).unwrap();
+            (parsed.absolute, parsed.components().collect::<Vec<_>>(), parsed.trailing_slash)
         };
-        assert_eq!(parse(b"a"), parsed(false, &[Name(b"a")], false));
-        assert_eq!(parse(b"//a/.//../...//"), parsed(true, &[Name(b"a"), Dot, DotDot, Name(b"...")], true));
-        assert_eq!(parse(b"//"), parsed(true, &[], false));
-        assert_eq!(parse(b"./"), parsed(false, &[Dot], true));
+        assert_eq!(parts(b"a"), (false, vec![Name(b"a")], false));
+        assert_eq!(parts(b"//a/.//../...//"), (true, vec![Name(b"a"), Dot, DotDot, Name(b"...")], true));
+        assert_eq!(parts(b"//"), (true, vec![], false));
+        assert_eq!(parts(b"./"), (false, vec![Dot], true));
         assert_eq!(parse(b""), Err(-ENOENT));
         assert_eq!(parse(&[b'n'; 256]), Err(-ENAMETOOLONG));
+    }
+
+    #[test]
+    fn a_parsed_path_owns_no_memory() {
+        // Only a type without a `Vec` or a `Box` can be `Copy`.
+        fn is_copy<T: Copy>(_: &T) {}
+        is_copy(&parse(b"/etc").unwrap());
+        // The most components that fit in `PATH_MAX`.
+        assert_eq!(find(&"./".repeat(2047)), Ok(ROOT));
     }
 
     #[test]
@@ -227,5 +248,8 @@ mod tests {
         assert_eq!(at(b""), Err(-ENOENT));
         assert_eq!(walk_parent(&Toy, &ROOT, &TMP, b"a"), Ok((TMP, name("a", false))));
         assert_eq!(walk_parent(&Toy, &ROOT, &INIT, b"a"), Err(-ENOTDIR));
+        // An absolute path does not care where it starts.
+        assert_eq!(walk_parent(&Toy, &ROOT, &TMP, b"/a"), Ok((ROOT, name("a", false))));
+        assert_eq!(walk_parent(&Toy, &ROOT, &TMP, b"/"), Ok((ROOT, Last::NotNormal)));
     }
 }
