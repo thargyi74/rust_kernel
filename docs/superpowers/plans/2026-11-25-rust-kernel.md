@@ -92,6 +92,8 @@ Every milestone follows the same loop:
 
 **Later, not planned yet:** virtio-blk with ext2, networking, booting at EL2 (dropping to EL1 as Linux's `init_kernel_el` does), RCU, and real hardware.
 
+**Rattle:** reconsider [it](https://github.com/anthropics/rattle) only when it is maintained, supports freestanding kernels, and has ARM64, x86-64 and RISC-V targets. Until then, the kernel stays in Rust.
+
 ---
 
 ## File Structure (after M1)
