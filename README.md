@@ -21,7 +21,7 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 | **M2** Memory | Device tree, page allocator, MMU, heap, spinlocks | Done | [study](docs/study/02-memory.md), [plan](docs/superpowers/plans/2026-11-25-m2-memory.md) |
 | **M3** Exceptions | Fault reports, interrupts, timer tick, first system calls | Done | [study](docs/study/03-exceptions.md), [plan](docs/superpowers/plans/2026-11-27-m3-exceptions.md) |
 | **M4** Processes | Scheduler, `fork`/`exec`/`exit`/`wait`, address spaces, page faults | Done | [study](docs/study/04-processes.md), [plan](docs/superpowers/plans/2026-11-30-m4-processes.md) |
-| **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | **Next:** studied and planned, not built yet | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
+| **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | **In progress:** Part 1 of 3 is built | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
 | **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | Future | |
 | **M7** Multi-core | Secondary CPUs, per-CPU data, IPIs, per-CPU run queues | Future | |
 | **M8** x86-64 | Port to x86-64 | Future | |
@@ -73,7 +73,7 @@ Any other number gives `-ENOSYS`.
 
 ## What comes next
 
-**M5: files.** The plan has 13 tasks in three parts:
+**M5: files.** The plan has 13 tasks in three parts. Part 1 is built:
 1. The pure parts, tested on the host: the cpio parser, paths, file-descriptor slots, open flags and the pipe ring. `xtask` writes the programs and files into one cpio archive, and the kernel embeds it.
 2. The file tree (ramfs), open files and `/dev/console`. This part adds `openat`, `read`, `close` and `dup3`, makes `write` work on files, and handles file descriptors in `fork`, `execve` and `exit`.
 3. Scratch files in `/tmp` with `unlinkat`, then pipes with `pipe2`.
@@ -123,10 +123,10 @@ git -C reference/linux checkout v7.3
 |---|---|
 | `cargo xtask test` | Runs every check: host unit tests, then each QEMU boot scenario (a hang counts as a failure) |
 | `cargo xtask run` | Builds the kernel and boots it in QEMU in your terminal (quit with Ctrl-A, then X) |
-| `cargo xtask build` | Builds the user programs, then `target/aarch64-unknown-none-softfloat/debug/Image` (the file QEMU boots) |
+| `cargo xtask build` | Builds the user programs and the cpio archive, then `target/aarch64-unknown-none-softfloat/debug/Image` (the file QEMU boots) |
 | `cargo test` | Runs only the host unit tests (`xtask`, `klib`) |
 
-Build the kernel only through `cargo xtask`. The kernel embeds the user programs, and xtask passes their directory in `RUST_KERNEL_USER_DIR`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
+Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
 `cargo xtask test` boots fourteen scenarios. All but `boot` and `el2` are built with the cargo feature `test-<name>`:
 - `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 runs the exit/wait self-test, the leak self-test (five runs of `forktest` must leave the free-page count unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
@@ -271,7 +271,7 @@ The PIDs, the stack depths, the free-page count and the scheduler times change f
 | Crate | Builds for | `unsafe`? | Linux counterpart |
 |---|---|---|---|
 | `xtask` | the Mac | forbidden (host tool) | `scripts/`, `Makefile` |
-| `klib` | the Mac + kernel | forbidden | `lib/` and the algorithms of `mm/` that can be tested on the host: device-tree walker, memblock, buddy allocator, the memory layout, slab size classes, tick math, the EEVDF run queue, the process tree, the ELF parser, VMAs and the exec stack, system-call decoding, Linux's user-visible numbers (`uapi`). Also pure CPU data formats in `klib/src/arch/<arch>/` (page-table descriptors, MAIR/TCR values, ESR decoding and Linux's fault tables) and device facts (GIC, arch timer) |
+| `klib` | the Mac + kernel | forbidden | `lib/` and the algorithms of `mm/` that can be tested on the host: device-tree walker, memblock, buddy allocator, the memory layout, slab size classes, tick math, the EEVDF run queue, the process tree, the ELF parser, VMAs and the exec stack, the cpio parser, paths, file-descriptor slots and the pipe ring, system-call decoding, Linux's user-visible numbers (`uapi`). Also pure CPU data formats in `klib/src/arch/<arch>/` (page-table descriptors, MAIR/TCR values, ESR decoding and Linux's fault tables) and device facts (GIC, arch timer) |
 | `foundation` | kernel | **only here** (and `user/src/sys.rs`) | `arch/*` (exception entry, the GIC, the timer, the context switch, user copies); the low-level parts of `mm/` (MMU on, page allocator, `GlobalAlloc` heap, kernel stacks, user page tables); locking (`SpinLock`) |
 | `kernel` | kernel | forbidden | `init/`, `kernel/`, `mm/`, `fs/`, `drivers/`, `usr/` (the embedded user programs) |
 | `vmlinux` | kernel | entry glue only | `vmlinux` (the final linked image) |
