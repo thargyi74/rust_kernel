@@ -12,6 +12,7 @@ pub mod drivers;
 pub mod elf;
 pub mod exec;
 pub mod fdt;
+pub mod initramfs;
 pub mod mm;
 pub mod prandom;
 pub mod process;
