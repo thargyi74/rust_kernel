@@ -1,27 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The user programs, built into the kernel image as ELF files and found
-//! by path. Linux counterpart: `usr/initramfs_data.S:27`, which pulls the
-//! initramfs in with `.incbin`; `execve` finds programs here (M4 plan,
-//! answer 4).
+//! The boot archive, built into the kernel image. Linux counterpart:
+//! `usr/initramfs_data.S:27`, which pulls the initramfs in with `.incbin`.
 //!
-//! `cargo xtask` builds the `user` crate first and passes the directory of
-//! its ELF files in `RUST_KERNEL_USER_DIR`, so the kernel is built only
-//! through `cargo xtask`.
+//! `cargo xtask` builds the user programs, writes the archive
+//! (`xtask/src/initramfs.rs`) and passes its path in
+//! `RUST_KERNEL_INITRAMFS`, so the kernel is built only through
+//! `cargo xtask`.
 
-/// Each program's path and ELF file: `/init`, then the programs in the
-/// order `/init` runs them, and `/junk`, a file that is not ELF (for
-/// `-ENOEXEC`).
-pub static FILES: [(&str, &[u8]); 7] = [
-    ("/init", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/init"))),
-    ("/hello", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/hello"))),
-    ("/fault", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/fault"))),
-    ("/undef", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/undef"))),
-    ("/forktest", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/forktest"))),
-    ("/spin", include_bytes!(concat!(env!("RUST_KERNEL_USER_DIR"), "/spin"))),
-    ("/junk", b"#!/bin/not-elf\n"),
-];
+use klib::initramfs::entries;
 
-/// The file at `path`, if there is one.
+/// One uncompressed `newc` cpio archive with every boot file.
+pub static INITRAMFS: &[u8] = include_bytes!(env!("RUST_KERNEL_INITRAMFS"));
+
+/// The regular file at `path`, if there is one. `execve` finds programs
+/// here until the archive is unpacked into a tree. Panics if the built-in
+/// archive is bad, as Linux does (`init/initramfs.c:723-725`).
 pub fn find(path: &[u8]) -> Option<&'static [u8]> {
-    FILES.iter().find(|(p, _)| p.as_bytes() == path).map(|&(_, file)| file)
+    let name = path.strip_prefix(b"/")?;
+    entries(INITRAMFS)
+        .map(|entry| entry.unwrap_or_else(|e| panic!("initramfs: {e}")))
+        .find(|entry| entry.name == name && entry.mode & 0o170_000 == 0o100_000)
+        .map(|entry| entry.data)
 }

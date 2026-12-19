@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 mod bootlog;
+mod cpio;
+mod initramfs;
 mod policy;
 mod qemu;
 mod scenarios;
@@ -16,13 +18,13 @@ use std::process::{Command, ExitCode};
 /// user programs use it too.
 const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
-/// The user programs that the kernel embeds (`user/src/bin`): `init`, then
+/// The user programs in the boot archive (`user/src/bin`): `init`, then
 /// the programs in the order `init` runs them.
 const USER_PROGRAMS: [&str; 6] = ["init", "hello", "fault", "undef", "forktest", "spin"];
 
-/// The environment variable that tells the kernel crate where the user
-/// programs' flat binaries are (`kernel/src/usr/initramfs_data.rs`).
-const USER_DIR_VAR: &str = "RUST_KERNEL_USER_DIR";
+/// The environment variable that tells the kernel crate where the boot
+/// archive is (`kernel/src/usr/initramfs_data.rs`).
+const INITRAMFS_VAR: &str = "RUST_KERNEL_INITRAMFS";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -126,32 +128,27 @@ fn llvm_tool(name: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Builds the user programs and copies each ELF file to `user-bin/<name>`,
-/// where the kernel build embeds it. Returns that directory (Linux builds `usr/initramfs_data.cpio` the same way,
-/// before the kernel that embeds it).
-fn build_user() -> Result<PathBuf, String> {
+/// Builds the user programs and writes the boot archive with them in it.
+/// Returns the archive's path (Linux builds `usr/initramfs_data.cpio` the
+/// same way, before the kernel that embeds it).
+fn build_initramfs() -> Result<PathBuf, String> {
     let mut build = cargo();
     build.args(["build", "-p", "user", "--bins", "--target", KERNEL_TARGET]);
     run(build, "cargo build -p user")?;
 
     let out_dir = target_dir()?.join(KERNEL_TARGET).join("debug");
-    let bin_dir = out_dir.join("user-bin");
-    std::fs::create_dir_all(&bin_dir).map_err(|e| format!("cannot create {}: {e}", bin_dir.display()))?;
-    for name in USER_PROGRAMS {
-        // The kernel loads ELF files (M4), so the files go in as built.
-        let (from, to) = (out_dir.join(name), bin_dir.join(name));
-        std::fs::copy(&from, &to).map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
-    }
-    Ok(bin_dir)
+    let path = out_dir.join("initramfs.cpio");
+    initramfs::write_if_changed(&path, &initramfs::archive(&out_dir)?)?;
+    Ok(path)
 }
 
-/// Builds the user programs, then the `vmlinux` ELF for the kernel target
-/// with them embedded, and converts it into the raw `Image` that QEMU
+/// Builds the boot archive, then the `vmlinux` ELF for the kernel target
+/// with the archive embedded, and converts it into the raw `Image` that QEMU
 /// boots. Returns the path of `Image`.
 fn build_image(features: &[String]) -> Result<PathBuf, String> {
-    let user_dir = build_user()?;
+    let initramfs = build_initramfs()?;
     let mut build = cargo();
-    build.env(USER_DIR_VAR, &user_dir);
+    build.env(INITRAMFS_VAR, &initramfs);
     build.args(["build", "-p", "vmlinux", "--target", KERNEL_TARGET]);
     if !features.is_empty() {
         build.args(["--features", &features.join(",")]);
@@ -309,11 +306,11 @@ fn test() -> Result<(), String> {
     println!("xtask: policy: unsafe only in {USER_UNSAFE_FILE}");
 
     // Lints for every kernel crate and the user programs, including
-    // clippy::undocumented_unsafe_blocks. The kernel embeds the user
-    // binaries, so they are built first.
-    let user_dir = build_user()?;
+    // clippy::undocumented_unsafe_blocks. The kernel embeds the boot
+    // archive, so it is built first.
+    let initramfs = build_initramfs()?;
     let mut clippy = cargo();
-    clippy.env(USER_DIR_VAR, &user_dir);
+    clippy.env(INITRAMFS_VAR, &initramfs);
     clippy.args(["clippy", "-p", "vmlinux", "-p", "foundation", "-p", "kernel", "-p", "klib", "-p", "user"]);
     clippy.args(["--target", KERNEL_TARGET, "--", "-D", "warnings"]);
     run(clippy, "cargo clippy (kernel crates and user programs)")?;
