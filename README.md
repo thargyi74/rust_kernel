@@ -6,13 +6,99 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 - Study notes: [`docs/study/`](docs/study/)
 - License: GPL-2.0-only, the same as Linux (see `LICENSE`).
 
-## Status
+## Goals
 
-- **M0** (toolchain, workspace, test harness): done.
-- **M1** (ARM64 boot to the serial console): done.
-- **M2** (memory): done. See [`docs/superpowers/plans/2026-11-25-m2-memory.md`](docs/superpowers/plans/2026-11-25-m2-memory.md) and [`docs/study/02-memory.md`](docs/study/02-memory.md).
-- **M3** (exceptions, interrupts, timer, first system calls): done. Kernel faults get Linux's reports; a GICv2 and the virtual timer give a 250 Hz tick; three Rust programs run at EL0, call `write` and `exit` by Linux's numbers, and a user fault kills only its program. See [`docs/superpowers/plans/2026-11-27-m3-exceptions.md`](docs/superpowers/plans/2026-11-27-m3-exceptions.md) and [`docs/study/03-exceptions.md`](docs/study/03-exceptions.md).
-- **M4** (processes, scheduling, `fork`/`exec`/`exit`, address spaces, page faults): done. Each task has its own vmapped kernel stack with a guard page. An EEVDF scheduler preempts user code on the tick. Each process has its own address space, loaded from an ELF file, with demand-zero pages. User memory is read and written only through `LDTR`/`STTR` copies. `clone`, `execve`, `wait4`, `exit`, `getpid`, `getppid`, `sched_yield` and `reboot` work by Linux's numbers. PID 1 execs `/init`, which runs the tests and powers off. See [`docs/superpowers/plans/2026-11-30-m4-processes.md`](docs/superpowers/plans/2026-11-30-m4-processes.md) and [`docs/study/04-processes.md`](docs/study/04-processes.md).
+- **Learn:** study Linux v7.3 and rebuild it, part by part, in pure Rust with no outside crates.
+- **Be safe:** prevent known classes of attacks, and limit the damage when a new attack succeeds. All kernel `unsafe` code stays in one crate, `foundation`, apart from the one-line entry glue in `vmlinux`.
+- **Stay fast** for the workloads it will run.
+
+## Roadmap
+
+| Milestone | What it adds | Status | Read more |
+|---|---|---|---|
+| **M0** Toolchain | Workspace, test harness, tour of the Linux tree | Done | [study](docs/study/00-linux-tree-tour.md) |
+| **M1** ARM64 boot | Boot to the serial console, panic, power-off | Done | [study](docs/study/01-arm64-boot.md) |
+| **M2** Memory | Device tree, page allocator, MMU, heap, spinlocks | Done | [study](docs/study/02-memory.md), [plan](docs/superpowers/plans/2026-11-25-m2-memory.md) |
+| **M3** Exceptions | Fault reports, interrupts, timer tick, first system calls | Done | [study](docs/study/03-exceptions.md), [plan](docs/superpowers/plans/2026-11-27-m3-exceptions.md) |
+| **M4** Processes | Scheduler, `fork`/`exec`/`exit`/`wait`, address spaces, page faults | Done | [study](docs/study/04-processes.md), [plan](docs/superpowers/plans/2026-11-30-m4-processes.md) |
+| **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | **Next:** studied and planned, not built yet | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
+| **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | Future | |
+| **M7** Multi-core | Secondary CPUs, per-CPU data, IPIs, per-CPU run queues | Future | |
+| **M8** x86-64 | Port to x86-64 | Future | |
+| **M9** RISC-V | Port to RISC-V (riscv64) | Future | |
+
+Every milestone has the same steps: study the Linux code, write a plan, build it with tests, then review and close it. The full roadmap, with the Linux files for each milestone, is in [`docs/superpowers/plans/2026-11-25-rust-kernel.md`](docs/superpowers/plans/2026-11-25-rust-kernel.md).
+
+## What works today (M0–M4)
+
+Everything here runs on ARM64, on one CPU, in QEMU.
+
+**Boot and console (M1)**
+- A Linux-style ARM64 `Image` that QEMU boots at EL1. A start at EL2 is refused with a clear message.
+- PL011 serial console, `pr_info!`, Linux's panic banner, and power-off through PSCI.
+
+**Memory (M2)**
+- A device-tree walker finds the memory, the UART and the PSCI method.
+- memblock for early boot, then a buddy page allocator and a heap, so `Box`, `Vec` and `Arc` work.
+- The MMU is on with our own page tables. No mapping is both writable and executable (W^X).
+- `SpinLock`.
+
+**Exceptions, interrupts and time (M3)**
+- Exception vectors, and fault reports in Linux's format.
+- A GICv2 driver and the virtual timer, with a 250 Hz tick.
+- Programs run at EL0 and make system calls with Linux's numbers.
+
+**Processes and scheduling (M4)**
+- Each task has its own 64 KiB kernel stack with a guard page. Interrupts have a separate stack.
+- An EEVDF scheduler, like Linux's. The tick preempts user code.
+- Each process has its own address space, loaded from a static ELF file, with demand-zero pages.
+- The kernel reads and writes user memory only with `LDTR`/`STTR`, so a bad user pointer gives `-EFAULT`.
+- A user fault kills only that process. Orphans are adopted by PID 1.
+- PID 1 runs `/init`, which runs the test programs and powers off.
+
+**System calls**
+
+| Number | Name | Notes |
+|---|---|---|
+| 64 | `write` | Console only, until M5 |
+| 93, 94 | `exit`, `exit_group` | |
+| 124 | `sched_yield` | |
+| 142 | `reboot` | |
+| 172, 173 | `getpid`, `getppid` | |
+| 220 | `clone` | As `fork` only; no threads |
+| 221 | `execve` | Programs built into the kernel |
+| 260 | `wait4` | |
+
+Any other number gives `-ENOSYS`.
+
+## What comes next
+
+**M5: files.** The plan has 13 tasks in three parts:
+1. The pure parts, tested on the host: the cpio parser, paths, file-descriptor slots, open flags and the pipe ring. `xtask` writes the programs and files into one cpio archive, and the kernel embeds it.
+2. The file tree (ramfs), open files and `/dev/console`. This part adds `openat`, `read`, `close` and `dup3`, makes `write` work on files, and handles file descriptors in `fork`, `execve` and `exit`.
+3. Scratch files in `/tmp` with `unlinkat`, then pipes with `pipe2`.
+
+M5 is done when a program reads a file from the initramfs and pipes the data to another process.
+
+**M6: run busybox.** Signals, a basic TTY, and the remaining system calls. M6 is done when a static busybox `sh` runs as `/init`, and `echo`, `ls /` and `cat` work. Before this, we must decide on `brk`/`mmap`/`munmap`, FP/SIMD state for each task, copy-on-write `fork`, and credentials.
+
+**M7: multi-core.** Start the other CPUs, and give each one its own data and run queue. M7 is done when `-smp 4` boots all CPUs and the M4–M6 tests pass under load.
+
+**M8: x86-64.** Done when the same scenarios pass on `qemu-system-x86_64`. As an optional extra test, we may try to boot on the x86 model in [Rattle](https://github.com/anthropics/rattle).
+
+**M9: RISC-V.** Done when the same scenarios pass on `qemu-system-riscv64`.
+
+**Later, not planned yet:** virtio-blk with ext2, networking, booting at EL2, RCU, and real hardware.
+
+**The language stays Rust.** We will look at Rattle again only when it is maintained, supports freestanding kernels, and has ARM64, x86-64 and RISC-V targets.
+
+## Known limits
+
+- **QEMU only.** Real hardware needs more work first. For example, new executable pages need an instruction-cache sync, which QEMU does not show.
+- **No files, pipes or signals yet,** and no console input.
+- **No users or permissions yet.** Any process may call `reboot`.
+- **`fork` copies every page in use** (no copy-on-write), and each switch of address space flushes the TLB (no ASIDs).
+- This is a learning project. Don't use it for real work.
 
 ## Prerequisites (macOS, Apple Silicon)
 
