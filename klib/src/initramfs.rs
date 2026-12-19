@@ -125,7 +125,7 @@ fn parse_entry(archive: &[u8], offset: usize) -> Result<Option<(Entry<'_>, usize
         return Err(err(BadMagic));
     }
     let mut fields = [0; 13];
-    for (value, digits) in fields.iter_mut().zip(digits.chunks_exact(8)) {
+    for (value, digits) in fields.iter_mut().zip(digits.as_chunks::<8>().0) {
         *value = hex_u32(digits).ok_or(err(BadHex))?;
     }
     let [ino, mode, uid, gid, nlink, mtime, filesize, dev_major, dev_minor, rdev_major, rdev_minor, namesize, check] = fields;
