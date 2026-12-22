@@ -3,21 +3,21 @@
 //! (`kernel_execve` at `:1968`; `execve` at `:2032` →
 //! `do_execveat_common` at `:1897-1965`; `begin_new_exec` at `:1136`,
 //! which sets `point_of_no_return` at `:1161`; `exec_mmap` at `:843`,
-//! `:884-907`), with the program found in the files built into the kernel
-//! (M4 plan, answer 4).
+//! `:884-907`; `do_open_execat` at `:769-806`). The program comes from the
+//! root file system.
 
 use crate::fs::binfmt_elf::load_elf_binary;
+use crate::fs::inode::{FileData, Inode, InodeKind};
+use crate::fs::namei::{getname, lookup};
+use crate::fs::ramfs::root;
 use crate::kernel::sched::core::current;
-use crate::usr::initramfs_data::find;
-use alloc::vec;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
 use foundation::task::start_thread;
 use foundation::uaccess::{UserPtr, get_user_u64, strncpy_from_user};
-use klib::uapi::errno::{E2BIG, EFAULT, ENAMETOOLONG, ENOENT};
+use klib::uapi::errno::{E2BIG, EACCES, EFAULT};
 
-/// The longest path, its NUL included (`uapi/linux/limits.h:13`).
-const PATH_MAX: usize = 4096;
 /// The longest single argument or environment string, its NUL included
 /// (`uapi/linux/binfmts.h:15`).
 const MAX_ARG_STRLEN: usize = 32 * 4096;
@@ -35,8 +35,19 @@ fn kbasename(path: &[u8]) -> &[u8] {
     }
 }
 
+/// The bytes of the program in `inode` (`do_open_execat`). Only a regular
+/// file from the archive with an execute bit can run; anything else is
+/// `-EACCES`.
+pub fn open_exec(inode: &Arc<Inode>) -> Result<&'static [u8], i64> {
+    match inode.kind {
+        InodeKind::File(FileData::Archive(data)) if inode.mode & 0o111 != 0 => Ok(data),
+        _ => Err(-EACCES),
+    }
+}
+
 /// Runs the program at `path` in the running task, with `argv` and `envp`,
-/// from its next return to user mode. `-ENOENT` if there is no such file.
+/// from its next return to user mode. The path walk's error if there is no
+/// such file, `-EACCES` if it cannot be run.
 ///
 /// Every step that can fail comes first, while the old program is still
 /// whole: an error leaves the task as it was. Then the point of no return
@@ -44,7 +55,7 @@ fn kbasename(path: &[u8]) -> &[u8] {
 /// which is freed; the task takes the file's name; and its user frame is
 /// set to start the program (`start_thread`).
 pub fn kernel_execve(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), i64> {
-    let file = find(path).ok_or(-ENOENT)?;
+    let file = open_exec(&lookup(&root(), path)?)?;
     let (mm, entry, sp) = load_elf_binary(file, path, argv, envp)?;
     let me = current();
     let old = {
@@ -84,12 +95,7 @@ pub fn sys_execve(filename: u64, argv: u64, envp: u64) -> i64 {
 }
 
 fn do_execve(filename: u64, argv: u64, envp: u64) -> Result<(), i64> {
-    let mut path = vec![0u8; PATH_MAX];
-    let len = strncpy_from_user(&mut path, UserPtr(filename)).map_err(|_| -EFAULT)?;
-    if len == PATH_MAX {
-        return Err(-ENAMETOOLONG);
-    }
-    path.truncate(len);
+    let path = getname(filename)?;
     let mut args = Strings::new();
     let argv_ptrs = args.read_pointers(argv)?;
     let envp_ptrs = args.read_pointers(envp)?;

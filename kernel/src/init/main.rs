@@ -7,6 +7,8 @@ use crate::kernel::sched::core::{exit_to_user_mode, sched_init};
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
 use crate::fs::exec::kernel_execve;
+use crate::fs::selftest::path_walk_selftest;
+use crate::init::initramfs::populate_rootfs;
 use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, leak_selftest, sched_selftest};
 use crate::kernel::signal::user_fault_kill;
 use crate::kernel::syscall::invoke_syscall;
@@ -161,11 +163,15 @@ pub fn rest_init() -> ! {
     cpu_startup_entry()
 }
 
-/// PID 1 (`kernel_init`, `init/main.c:1554-1628`): the self-tests that
-/// need tasks, then it execs `/init` (Linux tries `/sbin/init` and others)
+/// PID 1 (`kernel_init`, `init/main.c:1554-1628`): it unpacks the root file
+/// system, runs the self-tests that need tasks, then it execs `/init` (Linux tries `/sbin/init` and others)
 /// and returns, so that `ret_from_fork` drops into it at EL0. `init` runs
 /// the user programs, and powers off with `reboot`.
 fn kernel_init(_: usize) {
+    // Neither starts a task: the exit/wait self-test's children take PIDs
+    // 2-5.
+    populate_rootfs();
+    path_walk_selftest();
     exit_wait_selftest();
     leak_selftest();
     // After the leak test, so its two threads are not counted as children

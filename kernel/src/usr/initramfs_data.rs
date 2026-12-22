@@ -7,18 +7,6 @@
 //! `RUST_KERNEL_INITRAMFS`, so the kernel is built only through
 //! `cargo xtask`.
 
-use klib::initramfs::entries;
-
 /// One uncompressed `newc` cpio archive with every boot file.
+/// `init::initramfs` unpacks it.
 pub static INITRAMFS: &[u8] = include_bytes!(env!("RUST_KERNEL_INITRAMFS"));
-
-/// The regular file at `path`, if there is one. `execve` finds programs
-/// here until the archive is unpacked into a tree. Panics if the built-in
-/// archive is bad, as Linux does (`init/initramfs.c:723-725`).
-pub fn find(path: &[u8]) -> Option<&'static [u8]> {
-    let name = path.strip_prefix(b"/")?;
-    entries(INITRAMFS)
-        .map(|entry| entry.unwrap_or_else(|e| panic!("initramfs: {e}")))
-        .find(|entry| entry.name == name && entry.mode & 0o170_000 == 0o100_000)
-        .map(|entry| entry.data)
-}

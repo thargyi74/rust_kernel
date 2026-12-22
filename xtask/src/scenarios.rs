@@ -49,6 +49,10 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: context switch self-test OK (4 switches, TLS kept)",
                 // `rest_init` prints it before idle first runs.
                 "rust_kernel: boot stack: ",
+                // `kernel_init` unpacks the built-in archive first of all.
+                "rust_kernel: rootfs: ",
+                " entries unpacked from the built-in initramfs",
+                "rust_kernel: path walk self-test OK",
                 // PID 1 is `kernel_init`; its children take PIDs 2-5.
                 "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
                 // Five runs of forktest after a warm-up leave the free-page

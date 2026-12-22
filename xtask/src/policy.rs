@@ -41,6 +41,10 @@ pub const ALLOWED_RMW: &[&str] = &[
     // `SpinLock`, which asserts the MMU is on first.
     "<core::sync::atomic::Atomic<u16>>::fetch_add",
     "core::sync::atomic::atomic_compare_exchange::<u16>",
+    // `Weak::upgrade`, the only code that compares and exchanges a `usize`:
+    // a `Weak` that points at something exists only once the heap does,
+    // after the MMU is on.
+    "core::sync::atomic::atomic_compare_exchange_weak::<usize>",
 ];
 
 /// Name prefixes of functions that may hold atomic read-modify-write
