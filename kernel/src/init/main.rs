@@ -3,10 +3,11 @@
 
 use crate::drivers::firmware::psci::psci_dt_init;
 use crate::kernel::irq::irq_selftest;
-use crate::kernel::sched::core::{exit_to_user_mode, sched_init};
+use crate::kernel::sched::core::{current, exit_to_user_mode, sched_init};
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
 use crate::fs::exec::kernel_execve;
+use crate::fs::open::filp_open;
 use crate::fs::selftest::path_walk_selftest;
 use crate::init::initramfs::populate_rootfs;
 use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, leak_selftest, sched_selftest};
@@ -19,12 +20,13 @@ use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
 use crate::mm::selftest::{
     heap_selftest, kstack_selftest, page_alloc_selftest, uaccess_selftest, user_page_table_selftest,
 };
-use crate::pr_info;
+use crate::{pr_err, pr_info};
 use crate::time::tick_common::{tick_selftest, time_init};
 use core::ops::Range;
 use foundation::boot::BootInfo;
 use foundation::mm::{boot_stack_unused, paging_init};
 use foundation::user::{KernelHooks, set_kernel_hooks};
+use klib::fs::open::OpenFlags;
 use klib::mm::layout::THREAD_SIZE;
 use klib::process::INIT_PID;
 
@@ -172,6 +174,7 @@ fn kernel_init(_: usize) {
     // 2-5.
     populate_rootfs();
     path_walk_selftest();
+    console_on_rootfs();
     exit_wait_selftest();
     leak_selftest();
     // After the leak test, so its two threads are not counted as children
@@ -182,6 +185,23 @@ fn kernel_init(_: usize) {
             "No working init found.  Try passing init= option to kernel. \
              See Linux Documentation/admin-guide/init.rst for guidance."
         );
+    }
+}
+
+/// Opens `/dev/console` read-write on fds 0, 1 and 2 of the running task,
+/// whose table is empty (`console_on_rootfs`, `init/main.c:1632-1644`).
+/// Without a console it prints Linux's warning, and the task goes on.
+pub fn console_on_rootfs() {
+    let flags = OpenFlags { read: true, write: true, ..OpenFlags::default() };
+    let open = || -> Result<(), i64> {
+        let file = filp_open(b"/dev/console", &flags)?;
+        for _ in 0..3 {
+            current().files.lock().alloc(file.clone(), false)?;
+        }
+        Ok(())
+    };
+    if open().is_err() {
+        pr_err!("Warning: unable to open an initial console.");
     }
 }
 

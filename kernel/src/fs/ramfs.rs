@@ -3,12 +3,15 @@
 //! `fs/ramfs/inode.c` and `fs/libfs.c`. Linux keeps the names in the dentry
 //! cache; here each directory has a map of its entries.
 
-use crate::fs::inode::{Inode, InodeKind};
+use crate::fs::file_table::{File, FileOps};
+use crate::fs::inode::{FileData, Inode, InodeKind};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use foundation::sync::SpinLock;
+use foundation::uaccess::{UserPtr, copy_to_user};
 use klib::fs::path::Tree;
+use klib::uapi::errno::{EFAULT, EINVAL, EISDIR};
 
 /// A directory's entries. The links down are strong and the link up is
 /// weak, so the tree has no reference cycle.
@@ -93,5 +96,57 @@ impl Tree for Ramfs {
             InodeKind::Dir(d) => d.parent(),
             _ => None,
         }
+    }
+}
+
+/// How much a read copies to user memory at a time (M5 plan, Decision 11).
+const CHUNK: usize = 256;
+
+/// An open regular file.
+pub struct RegularFile {
+    pub inode: Arc<Inode>,
+}
+
+impl FileOps for RegularFile {
+    /// Copies from the file's position on, and moves it past each piece
+    /// that was copied. A piece that faults does not count: the call returns
+    /// the bytes before it, or `-EFAULT` if there are none.
+    fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+        let InodeKind::File(FileData::Archive(data)) = self.inode.kind else { return Err(-EINVAL) };
+        let mut done = 0;
+        while done < count {
+            let pos = file.pos();
+            let rest = data.get(pos as usize..).unwrap_or(&[]);
+            let piece = &rest[..rest.len().min(count - done).min(CHUNK)];
+            if piece.is_empty() {
+                break;
+            }
+            // `sys_read` checked the whole range, so this does not wrap.
+            if copy_to_user(UserPtr(buf.0 + done as u64), piece).is_err() {
+                return if done > 0 { Ok(done) } else { Err(-EFAULT) };
+            }
+            file.set_pos(pos + piece.len() as u64);
+            done += piece.len();
+        }
+        Ok(done)
+    }
+
+    /// `vfs_open` opens no archive file for writing, so nothing gets here.
+    fn write(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
+        Err(-EINVAL)
+    }
+}
+
+/// An open directory. It can be the `dfd` of `openat`, but not be read
+/// (`generic_read_dir`, `libfs.c:223-227`).
+pub struct DirFile;
+
+impl FileOps for DirFile {
+    fn read(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
+        Err(-EISDIR)
+    }
+
+    fn write(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
+        Err(-EISDIR)
     }
 }

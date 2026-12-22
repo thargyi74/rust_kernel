@@ -5,7 +5,8 @@
 //! decoded call has no empty slots, so it needs no bounds check.
 
 use crate::fs::exec::sys_execve;
-use crate::fs::read_write::sys_write;
+use crate::fs::open::sys_close;
+use crate::fs::read_write::{sys_read, sys_write};
 use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
 use crate::kernel::fork::sys_clone;
 use crate::kernel::reboot::sys_reboot;
@@ -18,6 +19,8 @@ use klib::uapi::errno::ENOSYS;
 /// what goes to `x0`.
 pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
     match decode(nr, args) {
+        Syscall::Read { fd, buf, count } => sys_read(fd, buf, count),
+        Syscall::Close { fd } => sys_close(fd),
         Syscall::Write { fd, buf, count } => sys_write(fd, buf, count),
         Syscall::Exit { code } | Syscall::ExitGroup { code } => sys_exit(code),
         Syscall::Clone { flags, newsp, .. } => sys_clone(flags, newsp),
@@ -28,9 +31,7 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Getpid => sys_getpid(),
         Syscall::Getppid => sys_getppid(),
         // Decoded, but not built yet (M5 Parts 2 and 3).
-        Syscall::Read { .. }
-        | Syscall::Openat { .. }
-        | Syscall::Close { .. }
+        Syscall::Openat { .. }
         | Syscall::Dup3 { .. }
         | Syscall::Pipe2 { .. }
         | Syscall::Unlinkat { .. } => -ENOSYS,

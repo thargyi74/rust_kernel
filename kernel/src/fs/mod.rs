@@ -3,9 +3,13 @@
 //! memory that is unpacked from the archive built into the kernel.
 
 pub mod binfmt_elf;
+pub mod char_dev;
 pub mod exec;
+pub mod file;
+pub mod file_table;
 pub mod inode;
 pub mod namei;
+pub mod open;
 pub mod ramfs;
 pub mod read_write;
 pub mod selftest;

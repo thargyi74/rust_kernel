@@ -11,16 +11,14 @@
 mod sys;
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use sys::Line;
+use sys::{EBADF, EFAULT, EIO, Line};
 
 /// How long to spin at the end, so timer interrupts arrive while we run
 /// at EL0.
 const SPIN_MS: u64 = 20;
 
-/// `ENOSYS`, `EFAULT` and `EBADF` (`errno.h:18`, `errno-base.h:18`, `:13`).
+/// `errno.h:18`.
 const ENOSYS: i64 = 38;
-const EFAULT: i64 = 14;
-const EBADF: i64 = 9;
 
 /// The kernel's load address (`kernel.ld`): no user program may read it.
 const KERNEL_IMAGE: u64 = 0x4008_0000;
@@ -73,6 +71,20 @@ fn main(args: &sys::Args) -> i32 {
         return fail(6);
     }
     sys::write(1, b"hello: write running off a mapped page gives -EFAULT\n");
+    // The console has no input yet; and fd 3 is not open.
+    let mut buf = [0u8; 1];
+    if sys::read(0, &mut buf) != -EIO || sys::read(0, &mut buf[..0]) != 0 {
+        return fail(8);
+    }
+    sys::write(1, b"hello: read from the console gives -EIO, a zero-length read 0\n");
+    if sys::close(3) != -EBADF {
+        return fail(9);
+    }
+    sys::write(1, b"hello: close of fd 3 gives -EBADF\n");
+    if sys::write_raw(1, KERNEL_IMAGE, 0) != -EFAULT {
+        return fail(10);
+    }
+    sys::write(1, b"hello: a zero-length write from a kernel address gives -EFAULT\n");
     if DATA.load(Relaxed) != 0x1234_5678 || BSS.load(Relaxed) != 0 {
         return fail(7);
     }

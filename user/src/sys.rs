@@ -14,7 +14,9 @@ use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
-/// `:213-214`, `:264-265`, `:309`).
+/// `:213-214`, `:264-265`, `:309`; `close` and `read` at `:75`, `:82`).
+const NR_CLOSE: u64 = 57;
+const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
 const NR_SCHED_YIELD: u64 = 124;
@@ -24,6 +26,18 @@ const NR_GETPPID: u64 = 173;
 const NR_CLONE: u64 = 220;
 const NR_EXECVE: u64 = 221;
 const NR_WAIT4: u64 = 260;
+
+/// Error numbers (`errno-base.h:6-28`, `errno.h:8`).
+pub const ENOENT: i64 = 2;
+pub const EIO: i64 = 5;
+pub const EBADF: i64 = 9;
+pub const EACCES: i64 = 13;
+pub const EFAULT: i64 = 14;
+pub const ENOTDIR: i64 = 20;
+pub const EISDIR: i64 = 21;
+pub const EINVAL: i64 = 22;
+pub const EMFILE: i64 = 24;
+pub const ENAMETOOLONG: i64 = 36;
 
 /// The signal a child sends its parent at exit (`signal.h:28`); `fork` is
 /// `clone(SIGCHLD)`.
@@ -234,6 +248,23 @@ pub fn peek_i32(addr: u64) -> i32 {
     // through a successful system call, so it is mapped and readable, and
     // 4-byte aligned; no Rust object lives there, so nothing aliases it.
     unsafe { core::ptr::read_volatile(addr as *const i32) }
+}
+
+/// `read(fd, buf, len)`: the bytes read, 0 at the end of the file, or a
+/// negative errno.
+pub fn read(fd: u32, buf: &mut [u8]) -> i64 {
+    read_raw(fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// `read` to any address, so a program can hand the kernel a bad one. It
+/// must not be the address of a Rust object: use [`read`] for those.
+pub fn read_raw(fd: u32, addr: u64, len: u64) -> i64 {
+    syscall3(NR_READ, fd as u64, addr, len)
+}
+
+/// `close(fd)`: 0, or a negative errno.
+pub fn close(fd: u32) -> i64 {
+    syscall3(NR_CLOSE, fd as u64, 0, 0)
 }
 
 /// `write(fd, buf, len)`: the bytes written, or a negative errno.

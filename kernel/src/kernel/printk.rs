@@ -20,6 +20,12 @@ macro_rules! pr_info {
     ($($arg:tt)*) => { $crate::kernel::printk::_printk(format_args!($($arg)*)) };
 }
 
+/// Prints a kernel error message (with a trailing newline).
+#[macro_export]
+macro_rules! pr_err {
+    ($($arg:tt)*) => { $crate::kernel::printk::_printk(format_args!($($arg)*)) };
+}
+
 /// Prints an emergency kernel message (with a trailing newline).
 #[macro_export]
 macro_rules! pr_emerg {

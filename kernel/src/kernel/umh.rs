@@ -5,7 +5,7 @@
 //! thread that execs the program and returns into user mode.
 
 use crate::fs::exec::kernel_execve;
-use crate::init::main::ENVP_INIT;
+use crate::init::main::{ENVP_INIT, console_on_rootfs};
 use crate::kernel::exit::{do_exit, kernel_wait};
 use crate::kernel::sched::kernel_thread;
 use crate::kernel::task::Pid;
@@ -50,13 +50,14 @@ pub fn call_usermodehelper(path: &'static [u8], argv: &'static [&'static [u8]]) 
     kernel_wait(WaitFor::Pid(pid))
 }
 
-/// The helper thread: exec the program, then return, so that
+/// The helper thread: open the console, exec the program, then return, so that
 /// `ret_from_fork` leaves through the user frame `start_thread` wrote.
 fn call_usermodehelper_exec_async(key: usize) {
     let request = PENDING.lock().requests.remove(&key);
     let Some(Request { path, argv }) = request else {
         panic!("call_usermodehelper: no request {key}");
     };
+    console_on_rootfs();
     if kernel_execve(path, argv, &ENVP_INIT).is_err() {
         do_exit(exit_status(127));
     }

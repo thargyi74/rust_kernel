@@ -2,3 +2,4 @@
 //! Linux counterpart: `drivers/`.
 
 pub mod firmware;
+pub mod tty;

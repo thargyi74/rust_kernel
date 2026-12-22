@@ -1,41 +1,53 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! `write`. Linux counterpart: `fs/read_write.c` (`ksys_write`,
-//! `vfs_write`).
+//! `read` and `write`. Linux counterpart: `fs/read_write.c`.
 
-use foundation::console;
-use foundation::uaccess::{UserPtr, access_ok, copy_from_user};
+use crate::fs::file::fget;
+use foundation::uaccess::{UserPtr, access_ok};
 use klib::uapi::errno::{EBADF, EFAULT};
 
-/// How much `sys_write` copies from user memory at a time, on the stack.
-const CHUNK: usize = 256;
+/// The most bytes one call moves: `INT_MAX & PAGE_MASK`
+/// (`include/linux/fs.h:2447`).
+const MAX_RW_COUNT: u64 = 0x7fff_f000;
 
-/// `write(fd, buf, count)` (`fs/read_write.c:747-751`, `:728-745`,
-/// `:667-689`). fds 0, 1 and 2 are the console, as Linux's init has
-/// `/dev/console` open read-write on all three (`init/main.c:1632-1644`);
-/// any other fd is `-EBADF`. A buffer that `access_ok` refuses is
-/// `-EFAULT`, before any output, as in `vfs_write`.
-///
-/// Then it copies and writes `CHUNK` bytes at a time. A chunk that faults
-/// is not written; the call returns the bytes written before it, or
-/// `-EFAULT` if there are none, as the tty layer does (`tty_io.c:1004-1036`,
-/// M4 plan Decision 16). Otherwise it returns `count`.
-pub fn sys_write(fd: u32, buf: u64, count: u64) -> i64 {
-    if fd > 2 {
-        return -EBADF;
+/// `read(fd, buf, count)` (`ksys_read` and `vfs_read`,
+/// `read_write.c:554-583`): the bytes read, 0 at the end of the file.
+/// `-EBADF` if `fd` is not open for reading; `-EFAULT` for a buffer that
+/// `access_ok` refuses, before anything is read; then the file's own errors.
+pub fn sys_read(fd: u32, buf: u64, count: u64) -> i64 {
+    match do_read(fd, buf, count) {
+        Ok(n) => n as i64,
+        Err(e) => e,
+    }
+}
+
+fn do_read(fd: u32, buf: u64, count: u64) -> Result<usize, i64> {
+    let file = fget(fd)?;
+    if !file.readable() {
+        return Err(-EBADF);
     }
     if !access_ok(buf, count) {
-        return -EFAULT;
+        return Err(-EFAULT);
     }
-    let mut chunk = [0u8; CHUNK];
-    let mut done = 0;
-    while done < count {
-        let n = (count - done).min(CHUNK as u64) as usize;
-        // `access_ok` passed for the whole range, so `buf + done` does not wrap.
-        if copy_from_user(&mut chunk[..n], UserPtr(buf + done)).is_err() {
-            return if done > 0 { done as i64 } else { -EFAULT };
-        }
-        console::write_bytes(&chunk[..n]);
-        done += n as u64;
+    file.ops().read(&file, UserPtr(buf), count.min(MAX_RW_COUNT) as usize)
+}
+
+/// `write(fd, buf, count)` (`ksys_write` and `vfs_write`,
+/// `read_write.c:667-751`): the bytes written, with the same checks as
+/// [`sys_read`].
+pub fn sys_write(fd: u32, buf: u64, count: u64) -> i64 {
+    match do_write(fd, buf, count) {
+        Ok(n) => n as i64,
+        Err(e) => e,
     }
-    count as i64
+}
+
+fn do_write(fd: u32, buf: u64, count: u64) -> Result<usize, i64> {
+    let file = fget(fd)?;
+    if !file.writable() {
+        return Err(-EBADF);
+    }
+    if !access_ok(buf, count) {
+        return Err(-EFAULT);
+    }
+    file.ops().write(&file, UserPtr(buf), count.min(MAX_RW_COUNT) as usize)
 }

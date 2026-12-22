@@ -3,12 +3,14 @@
 //! its name. Linux counterpart: `struct task_struct`
 //! (`include/linux/sched.h:835`), cut down.
 
+use crate::fs::file_table::File;
 use crate::mm::mmap::AddressSpace;
 use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use foundation::sync::SpinLock;
 use foundation::task::Thread;
+use klib::fs::fdtable::FdTable;
 use klib::sched::NICE_0_WEIGHT;
 use klib::sched::fair::Entity;
 
@@ -64,6 +66,9 @@ pub struct Task {
     /// the kernel's own low table (Linux `mm`). The lock is never held
     /// across a user copy, `schedule()`, or a `TASKLIST` or `RQ` lock.
     pub mm: SpinLock<Option<AddressSpace>>,
+    /// The file descriptors (Linux `files`). A leaf lock; a file that
+    /// leaves the table is dropped after the guard.
+    pub files: SpinLock<FdTable<Arc<File>>>,
 }
 
 /// `name` cut to 15 bytes and NUL-padded, as `strscpy` cuts it.
@@ -76,7 +81,7 @@ fn comm_bytes(name: &[u8]) -> [u8; TASK_COMM_LEN] {
 
 impl Task {
     /// A running, not yet queued task of nice 0, named `comm` (cut to 15
-    /// bytes, as `strscpy` cuts it).
+    /// bytes, as `strscpy` cuts it), with no address space and no files.
     pub fn new(pid: Pid, thread: Arc<Thread>, comm: &str) -> Task {
         Task {
             pid,
@@ -85,6 +90,7 @@ impl Task {
             se: SpinLock::new(Some(Entity::new(NICE_0_WEIGHT))),
             comm: SpinLock::new(comm_bytes(comm.as_bytes())),
             mm: SpinLock::new(None),
+            files: SpinLock::new(FdTable::new()),
         }
     }
 

@@ -68,13 +68,13 @@ pub fn ioremap_va(pa: PhysAddr) -> Option<VirtAddr> {
     VirtAddr::new(IOREMAP_START + pa.as_u64())
 }
 
-/// Whether user code may pass the kernel `[addr, addr + len)`: an empty
-/// range always, otherwise one that ends at or below `TASK_SIZE`, with no
-/// wrap past `u64::MAX` (Linux `access_ok`, `asm/uaccess.h:29-50`). Whether
+/// Whether user code may pass the kernel `[addr, addr + len)`: it must end
+/// at or below `TASK_SIZE`, with no wrap past `u64::MAX`, and so must an
+/// empty range (Linux `__access_ok`, `asm-generic/access_ok.h:31-41`). Whether
 /// the pages are mapped is the copy's business: an unmapped page faults,
 /// and the fault's fix-up turns it into `-EFAULT`.
 pub fn access_ok(addr: u64, len: u64) -> bool {
-    len == 0 || addr.checked_add(len).is_some_and(|end| end <= TASK_SIZE)
+    addr.checked_add(len).is_some_and(|end| end <= TASK_SIZE)
 }
 
 /// The bottom of stack slot `slot`, or `None` past the last slot.
@@ -594,7 +594,8 @@ mod tests {
     #[test]
     fn access_ok_cases() {
         assert!(access_ok(0, 0));
-        assert!(access_ok(0x4000_0000, 0), "an empty range is always fine");
+        assert!(access_ok(0x4000_0000, 0), "an empty range at TASK_SIZE");
+        assert!(!access_ok(0x4008_0000, 0), "an empty range past TASK_SIZE");
         assert!(access_ok(0x3fff_fff0, 16));
         assert!(!access_ok(0x3fff_fff0, 17), "runs past TASK_SIZE");
         assert!(!access_ok(0x4008_0000, 16), "the kernel image");
