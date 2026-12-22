@@ -21,7 +21,7 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 | **M2** Memory | Device tree, page allocator, MMU, heap, spinlocks | Done | [study](docs/study/02-memory.md), [plan](docs/superpowers/plans/2026-11-25-m2-memory.md) |
 | **M3** Exceptions | Fault reports, interrupts, timer tick, first system calls | Done | [study](docs/study/03-exceptions.md), [plan](docs/superpowers/plans/2026-11-27-m3-exceptions.md) |
 | **M4** Processes | Scheduler, `fork`/`exec`/`exit`/`wait`, address spaces, page faults | Done | [study](docs/study/04-processes.md), [plan](docs/superpowers/plans/2026-11-30-m4-processes.md) |
-| **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | **In progress:** Part 1 of 3 is built | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
+| **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | **In progress:** Parts 1 and 2 of 3 are built | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
 | **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | Future | |
 | **M7** Multi-core | Secondary CPUs, per-CPU data, IPIs, per-CPU run queues | Future | |
 | **M8** x86-64 | Port to x86-64 | Future | |
@@ -56,26 +56,34 @@ Everything here runs on ARM64, on one CPU, in QEMU.
 - A user fault kills only that process. Orphans are adopted by PID 1.
 - PID 1 runs `/init`, which runs the test programs and powers off.
 
+**Files (M5, in progress)**
+- The kernel unpacks its built-in cpio archive into a file tree in memory. The boot files cannot be changed.
+- Each process has 64 file descriptors. PID 1 starts with `/dev/console` on 0, 1 and 2; `fork` copies them, `execve` closes the close-on-exec ones, and `exit` closes them all.
+
 **System calls**
 
 | Number | Name | Notes |
 |---|---|---|
-| 64 | `write` | Console only, until M5 |
+| 24 | `dup3` | |
+| 56 | `openat` | Existing files and directories; `O_CREAT` comes in Part 3 |
+| 57 | `close` | |
+| 63 | `read` | Files; the console has no input yet (`-EIO`) |
+| 64 | `write` | Console only; files in `/tmp` come in Part 3 |
 | 93, 94 | `exit`, `exit_group` | |
 | 124 | `sched_yield` | |
 | 142 | `reboot` | |
 | 172, 173 | `getpid`, `getppid` | |
 | 220 | `clone` | As `fork` only; no threads |
-| 221 | `execve` | Programs built into the kernel |
+| 221 | `execve` | Programs from the boot archive |
 | 260 | `wait4` | |
 
 Any other number gives `-ENOSYS`.
 
 ## What comes next
 
-**M5: files.** The plan has 13 tasks in three parts. Part 1 is built:
+**M5: files.** The plan has 13 tasks in three parts. Parts 1 and 2 are built:
 1. The pure parts, tested on the host: the cpio parser, paths, file-descriptor slots, open flags and the pipe ring. `xtask` writes the programs and files into one cpio archive, and the kernel embeds it.
-2. The file tree (ramfs), open files and `/dev/console`. This part adds `openat`, `read`, `close` and `dup3`, makes `write` work on files, and handles file descriptors in `fork`, `execve` and `exit`.
+2. The file tree (ramfs), open files and `/dev/console`. This part adds `openat`, `read`, `close` and `dup3`, sends `write` through the fd table, and handles file descriptors in `fork`, `execve` and `exit`.
 3. Scratch files in `/tmp` with `unlinkat`, then pipes with `pipe2`.
 
 M5 is done when a program reads a file from the initramfs and pipes the data to another process.
@@ -95,7 +103,7 @@ M5 is done when a program reads a file from the initramfs and pipes the data to 
 ## Known limits
 
 - **QEMU only.** Real hardware needs more work first. For example, new executable pages need an instruction-cache sync, which QEMU does not show.
-- **No files, pipes or signals yet,** and no console input.
+- **No writable files, pipes or signals yet,** and no console input.
 - **No users or permissions yet.** Any process may call `reboot`.
 - **`fork` copies every page in use** (no copy-on-write), and each switch of address space flushes the TLB (no ASIDs).
 - This is a learning project. Don't use it for real work.
@@ -129,7 +137,7 @@ git -C reference/linux checkout v7.3
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
 `cargo xtask test` boots fourteen scenarios. All but `boot` and `el2` are built with the cargo feature `test-<name>`:
-- `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 runs the exit/wait self-test, the leak self-test (five runs of `forktest` must leave the free-page count unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
+- `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest` must leave the free-page count unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
 - `panic`: it must print Linux's panic banner and power off.
 - `el2`: QEMU started at EL2; the kernel must refuse with a clear panic message.
 - `fault`: a breakpoint before the MMU is on; it must print Linux's `Internal error: Oops - BRK` report and panic with `Oops - BRK: Fatal exception`.
@@ -146,10 +154,12 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 
 The user programs are ELF files built into the kernel (`user/src/bin`):
 - `init`: PID 1. It runs each program below as its child, reaps it and any orphan it adopts, prints how each one ended, then calls `reboot(POWER_OFF)`.
-- `hello`: prints its `argv` and `envp`, and checks the `-ENOSYS`, `-EFAULT` and `-EBADF` errors and its own `.data` and `.bss`.
+- `hello`: prints its `argv` and `envp`, and checks the `-ENOSYS`, `-EFAULT`, `-EBADF` and `-EIO` errors and its own `.data` and `.bss`.
 - `fault`: reads kernel memory (`fault kernel`), or overflows its 64 KiB stack (`fault stack`); each is killed by SIGSEGV.
 - `undef`: runs an undefined instruction and is killed by SIGILL.
 - `forktest`: `fork`, `wait4`, `getpid`, `getppid`, `execve` and their errors, an orphan adopted by `init`, and a child that preempts its spinning parent.
+- `fstest`: `openat`, `read`, `close`, `dup3` and their errors, the 64-fd limit, and what `fork` and `execve` do with fds.
+- `cat`: copies files to its standard output. `init` does not run it; `fstest` execs it to see which fds `execve` closed.
 - `spin`: two copies (`spin 1`, `spin 2`) run at once; each checks that `x19`-`x28` and `TPIDR_EL0` survive preemption.
 
 It also checks that the kernel depends on no outside crates, that `unsafe` appears in the user programs only in `user/src/sys.rs`, and it runs clippy on every kernel crate and the user crate. It disassembles the default kernel, too: no atomic read-modify-write outside an allowlist (`SpinLock`, `Arc`), and no `dc zva`, because neither is reliable with the MMU off; and both exception-return paths must mask all of DAIF first. It prints one `xtask: policy:` line for each of these rules.
@@ -166,8 +176,8 @@ Early memory node ranges
 rust_kernel: MMU on
 rust_kernel: ID_AA64MMFR1_EL1: PAN=0 HAFDBS=0
 rust_kernel: spinlock self-test OK
-Memory: 517124K/524288K available (472K kernel code, 84K rwdata, 3884K rodata, 7164K reserved)
-rust_kernel: page allocator self-test OK (129281 pages)
+Memory: 515460K/524288K available (548K kernel code, 84K rwdata, 5480K rodata, 8828K reserved)
+rust_kernel: page allocator self-test OK (128865 pages)
 rust_kernel: heap self-test OK
 rust_kernel: kernel stack self-test OK
 rust_kernel: user page table self-test OK
@@ -177,14 +187,16 @@ arch_timer: cp15 timer running at 62.50MHz (virt).
 rust_kernel: tick self-test OK (HZ=250, 25 jiffies in 101 ms)
 rust_kernel: context switch self-test OK (4 switches, TLS kept)
 rust_kernel: boot stack: 46320 of 65536 bytes used
-exit-a (2) used greatest stack depth: 64144 bytes left
-exit-c (4) used greatest stack depth: 61792 bytes left
+rust_kernel: rootfs: 14 entries unpacked from the built-in initramfs
+rust_kernel: path walk self-test OK
+exit-a (2) used greatest stack depth: 55872 bytes left
+exit-c (4) used greatest stack depth: 55344 bytes left
 rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)
-forktest (7) used greatest stack depth: 61176 bytes left
-forktest (10) used greatest stack depth: 59704 bytes left
-forktest (12) used greatest stack depth: 53064 bytes left
-rust_kernel: leak self-test OK (5 runs of forktest, free pages unchanged): 129237 pages free
-rust_kernel: scheduler self-test OK (sched-a 96 ms, sched-b 98 ms)
+forktest (7) used greatest stack depth: 54880 bytes left
+forktest (10) used greatest stack depth: 53088 bytes left
+forktest (12) used greatest stack depth: 52888 bytes left
+rust_kernel: leak self-test OK (5 runs of forktest, free pages unchanged): 128817 pages free
+rust_kernel: scheduler self-test OK (sched-a 98 ms, sched-b 96 ms)
 Hello from EL0!
 hello: argc 1, argv[0] hello
 hello: envp[0] HOME=/
@@ -194,6 +206,9 @@ hello: write from a kernel address gives -EFAULT
 hello: write to fd 3 gives -EBADF
 hello: write from an unmapped address gives -EFAULT
 hello: write running off a mapped page gives -EFAULT
+hello: read from the console gives -EIO, a zero-length read 0
+hello: close of fd 3 gives -EBADF
+hello: a zero-length write from a kernel address gives -EFAULT
 hello: .data and .bss work
 init: hello[56] exited with code 0
 fault: reading kernel memory at 0x40080000
@@ -207,6 +222,7 @@ fault[58]: unhandled exception: DABT (lower EL), ESR 0x0000000092000007, level 3
 pc : 0000000000400220
 lr : 00000000004002a0
 sp : 000000003ffefc90
+fault (58) used greatest stack depth: 52360 bytes left
 init: fault[58] killed by signal 11
 undef: running an undefined instruction
 undef[59]: unhandled exception: undefined instruction
@@ -222,8 +238,8 @@ forktest: wait4 WNOHANG OK
 forktest: wait4 with unknown options gives -EINVAL OK
 forktest: wait4 into read-only text gives -EFAULT, child reaped OK
 forktest: orphan adopted by init OK
-init: reaped orphan [65]
 forktest: execve of a missing file gives -ENOENT OK
+init: reaped orphan [65]
 forktest: execve of a file that is not ELF gives -ENOEXEC OK
 forktest: execve with a bad filename gives -EFAULT, a long one -ENAMETOOLONG OK
 forktest: execve with a bad argv string gives -EFAULT, too many gives -E2BIG OK
@@ -237,30 +253,47 @@ hello: write from a kernel address gives -EFAULT
 hello: write to fd 3 gives -EBADF
 hello: write from an unmapped address gives -EFAULT
 hello: write running off a mapped page gives -EFAULT
+hello: read from the console gives -EIO, a zero-length read 0
+hello: close of fd 3 gives -EBADF
+hello: a zero-length write from a kernel address gives -EFAULT
 hello: .data and .bss work
 forktest: fork+exec+wait OK
 forktest: a spinning child preempted its parent OK
 init: forktest[60] exited with code 0
-spin 1: round 1 OK
+fstest: open and read /etc/message OK
+fstest: a second open has its own position OK
+fstest: read to EOF OK
+fstest: read into a bad buffer gives -EFAULT, position kept OK
+fstest: path lookup errors OK
+fstest: directories and open flags OK
+fstest: openat relative to a directory fd OK
+fstest: close, and the lowest free fd is reused OK
+fstest: dup3 shares a position and replaces the target OK
+fstest: 64 fds, then -EMFILE OK
+fstest: fork shares the open file, not the table OK
+fstest: a failed exec keeps every fd OK
+fstest: exec closes close-on-exec fds only OK
+init: fstest[68] exited with code 0
 spin 2: round 1 OK
+spin 1: round 1 OK
 spin 2: round 2 OK
 spin 1: round 2 OK
 spin 2: round 3 OK
 spin 1: round 3 OK
 spin 2: round 4 OK
 spin 1: round 4 OK
-spin 1: round 5 OK
 spin 2: round 5 OK
-spin 1: round 6 OK
+spin 1: round 5 OK
 spin 2: round 6 OK
+spin 1: round 6 OK
 spin 2: round 7 OK
 spin 1: round 7 OK
 spin 2: round 8 OK
 spin 2: done
 spin 1: round 8 OK
 spin 1: done
-init: spin[68] exited with code 0
-init: spin[69] exited with code 0
+init: spin[73] exited with code 0
+init: spin[74] exited with code 0
 reboot: Power down
 ```
 
