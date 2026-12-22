@@ -80,3 +80,19 @@ pub fn sys_dup3(oldfd: u32, newfd: u32, flags: i32) -> i64 {
 pub fn dup_fd(task: &Task) -> FdTable<Arc<File>> {
     task.files.lock().fork_copy()
 }
+
+/// Closes every fd of `task`, which is exiting (`exit_files`,
+/// `file.c:474-528`).
+pub fn exit_files(task: &Task) {
+    let files = core::mem::take(&mut *task.files.lock());
+    // After the guard.
+    drop(files);
+}
+
+/// Closes the close-on-exec fds of `task`, once its `execve` can no longer
+/// fail (`file.c:890-924`).
+pub fn do_close_on_exec(task: &Task) {
+    let files = task.files.lock().take_cloexec();
+    // After the guard.
+    drop(files);
+}

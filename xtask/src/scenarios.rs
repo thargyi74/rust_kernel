@@ -126,6 +126,10 @@ pub const SCENARIOS: &[Scenario] = &[
                 "fstest: close, and the lowest free fd is reused OK",
                 "fstest: dup3 shares a position and replaces the target OK",
                 "fstest: 64 fds, then -EMFILE OK",
+                // fds across fork and exec.
+                "fstest: fork shares the open file, not the table OK",
+                "fstest: a failed exec keeps every fd OK",
+                "fstest: exec closes close-on-exec fds only OK",
                 "init: fstest[",
                 "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
@@ -155,6 +159,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: FAIL",
                 "forktest: FAIL",
                 "fstest: FAIL",
+                "cat: FAIL",
                 "user panic",
                 "init: FAIL",
                 "spin 1: FAIL",

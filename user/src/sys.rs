@@ -367,7 +367,12 @@ impl Line {
 
     /// Writes the line to fd 1.
     pub fn print(&self) {
-        write(1, &self.buf[..self.len]);
+        self.print_to(1);
+    }
+
+    /// Writes the line to `fd`.
+    pub fn print_to(&self, fd: u32) {
+        write(fd, &self.buf[..self.len]);
     }
 }
 

@@ -7,8 +7,9 @@
 //! root file system.
 
 use crate::fs::binfmt_elf::load_elf_binary;
+use crate::fs::file::do_close_on_exec;
 use crate::fs::inode::{FileData, Inode, InodeKind};
-use crate::fs::namei::{getname, lookup};
+use crate::fs::namei::{getname, lookup, start_dir};
 use crate::fs::ramfs::root;
 use crate::kernel::sched::core::current;
 use alloc::sync::Arc;
@@ -17,6 +18,7 @@ use core::ops::Range;
 use foundation::task::start_thread;
 use foundation::uaccess::{UserPtr, get_user_u64, strncpy_from_user};
 use klib::uapi::errno::{E2BIG, EACCES, EFAULT};
+use klib::uapi::fcntl::AT_FDCWD;
 
 /// The longest single argument or environment string, its NUL included
 /// (`uapi/linux/binfmts.h:15`).
@@ -47,15 +49,21 @@ pub fn open_exec(inode: &Arc<Inode>) -> Result<&'static [u8], i64> {
 
 /// Runs the program at `path` in the running task, with `argv` and `envp`,
 /// from its next return to user mode. The path walk's error if there is no
-/// such file, `-EACCES` if it cannot be run.
+/// such file, `-EACCES` if it cannot be run, then [`exec_file`]'s errors.
+pub fn kernel_execve(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), i64> {
+    let file = open_exec(&lookup(&root(), path)?)?;
+    exec_file(file, path, argv, envp)
+}
+
+/// Runs the program in `file`, which was found at `path`.
 ///
 /// Every step that can fail comes first, while the old program is still
 /// whole: an error leaves the task as it was. Then the point of no return
 /// (`begin_new_exec`): the new space is loaded and replaces the old one,
-/// which is freed; the task takes the file's name; and its user frame is
-/// set to start the program (`start_thread`).
-pub fn kernel_execve(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), i64> {
-    let file = open_exec(&lookup(&root(), path)?)?;
+/// which is freed; the close-on-exec fds are closed; the task takes the
+/// file's name; and its user frame is set to start the program
+/// (`start_thread`).
+fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), i64> {
     let (mm, entry, sp) = load_elf_binary(file, path, argv, envp)?;
     let me = current();
     let old = {
@@ -67,22 +75,25 @@ pub fn kernel_execve(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), 
     };
     // Not loaded any more, so it only frees its pages.
     drop(old);
+    // The exec cannot fail any more (`exec.c:1201`).
+    do_close_on_exec(&me);
     me.set_comm(kbasename(path));
     drop(me);
     start_thread(entry, sp);
     Ok(())
 }
 
-/// `execve(filename, argv, envp)` (`exec.c:2032`): copies the path, the
-/// argument and environment pointers and their strings in from user
-/// memory, holding no lock, then runs [`kernel_execve`]. Returns 0 on
-/// success; the system-call path writes it into the new program's `x0`,
-/// as in Linux. On an error the caller's program goes on:
+/// `execve(filename, argv, envp)` (`exec.c:2032`): copies the path in from
+/// user memory and finds the program, then copies in the argument and
+/// environment pointers and their strings, holding no lock, and runs
+/// [`exec_file`]. Returns 0 on success; the system-call path writes it into
+/// the new program's `x0`, as in Linux. On an error the caller's program goes on:
 /// - a path, a pointer or a string that cannot be read: `-EFAULT`;
 /// - a path with no NUL within `PATH_MAX` bytes: `-ENAMETOOLONG`;
+/// - a path that leads to no program: the walk's error, or `-EACCES`;
 /// - a string with no NUL within `MAX_ARG_STRLEN`, or more than `ARG_MAX`
 ///   bytes of strings and pointers in all: `-E2BIG`;
-/// - then `kernel_execve`'s errors (`-ENOENT`, `-ENOEXEC`, ...).
+/// - then `exec_file`'s errors (`-ENOEXEC`, `-ENOMEM`, ...).
 ///
 /// A NULL `argv` or `envp` is an empty list. An empty `argv` gets `""` as
 /// `argv[0]`, as Linux adds it (`exec.c:1950-1962`), so a program that
@@ -96,6 +107,9 @@ pub fn sys_execve(filename: u64, argv: u64, envp: u64) -> i64 {
 
 fn do_execve(filename: u64, argv: u64, envp: u64) -> Result<(), i64> {
     let path = getname(filename)?;
+    // Before the strings, as `alloc_bprm` opens the file before
+    // `do_execveat_common` counts and copies them.
+    let file = open_exec(&lookup(&start_dir(AT_FDCWD, &path)?, &path)?)?;
     let mut args = Strings::new();
     let argv_ptrs = args.read_pointers(argv)?;
     let envp_ptrs = args.read_pointers(envp)?;
@@ -106,7 +120,7 @@ fn do_execve(filename: u64, argv: u64, envp: u64) -> Result<(), i64> {
     }
     let argv: Vec<&[u8]> = argv_at.iter().map(|r| &args.bytes[r.clone()]).collect();
     let envp: Vec<&[u8]> = envp_at.iter().map(|r| &args.bytes[r.clone()]).collect();
-    kernel_execve(&path, &argv, &envp)
+    exec_file(file, &path, &argv, &envp)
 }
 
 /// The argument and environment strings copied in so far, one after the

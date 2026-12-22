@@ -22,7 +22,7 @@ const STACK_PROT: Prot = Prot { read: true, write: true, exec: false };
 /// rest (`.bss`, the stack below the initial one) are demand-zero, mapped
 /// by the first fault on them (`kernel::mm::memory`). Returns the space, the entry point and the new
 /// `sp`. Nothing of the running task changes: the caller decides whether
-/// to switch to it (the point of no return is in `kernel_execve`).
+/// to switch to it (the point of no return is in `exec_file`).
 pub fn load_elf_binary(
     file: &[u8],
     filename: &[u8],

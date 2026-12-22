@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Files from user space: `openat`, `read`, `close` and `dup3`, and the
-//! errors Linux gives for them (M5 plan, Task 8). Each step prints
+//! Files from user space: `openat`, `read`, `close` and `dup3`, the errors
+//! Linux gives for them, and what `fork` and `execve` do with fds (M5 plan,
+//! Tasks 8-9). Each step prints
 //! `fstest: <what> OK`, or `fstest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures. It must start with only
 //! fds 0-2 open. Linux counterpart: none (`tools/testing/selftests` has
@@ -15,8 +16,8 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, EACCES, EBADF, EFAULT, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOTDIR, Line, MESSAGE_LEN, O_CREAT,
-    O_DIRECTORY, O_LARGEFILE, O_NOCTTY, O_RDONLY, O_TRUNC, O_WRONLY, message_byte,
+    AT_FDCWD, EACCES, EBADF, EFAULT, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOTDIR, Line, MESSAGE_LEN, O_CLOEXEC,
+    O_CREAT, O_DIRECTORY, O_LARGEFILE, O_NOCTTY, O_RDONLY, O_TRUNC, O_WRONLY, message_byte,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -80,7 +81,8 @@ fn main(args: &sys::Args) -> i32 {
 fn run() -> Result<(), u8> {
     open_and_read()?;
     lookups()?;
-    fd_numbers()
+    fd_numbers()?;
+    fork_and_exec()
 }
 
 /// Steps 1-4. They leave fd 3 inside the message and fd 4 at its end.
@@ -154,6 +156,73 @@ fn lookups() -> Result<(), u8> {
     check(sys::openat(99, MESSAGE, O_RDONLY, 0) == 6 && sys::close(6) == 0, 7)?;
     check(sys::close(5) == 0, 7)?;
     ok(b"openat relative to a directory fd");
+    Ok(())
+}
+
+/// Forks a child that runs `child` and exits with what it returns, waits
+/// for it, and gives its exit code; `None` if a call failed or a signal
+/// killed it.
+fn exit_code_of(child: fn() -> i32) -> Option<i32> {
+    let pid = sys::fork();
+    if pid == 0 {
+        sys::exit(child());
+    }
+    let mut status = 0i32;
+    if pid < 0 || sys::wait4(pid as i32, &mut status, 0) != pid || status & 0xff != 0 {
+        return None;
+    }
+    Some(status >> 8)
+}
+
+/// `execve(path, argv, {NULL})`, where `path` ends in a NUL.
+fn exec(path: &[u8], argv: u64) -> i64 {
+    let envp = [0u64];
+    sys::execve(path.as_ptr() as u64, argv, envp.as_ptr() as u64)
+}
+
+/// Execs `/cat` with no file names. Returns only if that failed.
+fn exec_cat() -> i32 {
+    let argv = [c"cat".as_ptr() as u64, 0];
+    exec(b"/cat\0", argv.as_ptr() as u64);
+    100
+}
+
+/// Steps 11-13.
+fn fork_and_exec() -> Result<(), u8> {
+    check(open(MESSAGE, O_RDONLY) == 3 && reads(3, 0, 2), 11)?;
+    let child = exit_code_of(|| if reads(3, 2, 1) && sys::close(1) == 0 { 0 } else { 1 });
+    check(child == Some(0) && reads(3, 3, 1) && sys::close(3) == 0, 11)?;
+    ok(b"fork shares the open file, not the table");
+
+    let child = exit_code_of(|| {
+        if open(MESSAGE, O_CLOEXEC) != 3 || open(MESSAGE, O_RDONLY) != 4 {
+            return 1;
+        }
+        // The lookup comes first, so the bad `argv` does not matter.
+        if exec(b"/nope\0", UNMAPPED) != -ENOENT {
+            return 2;
+        }
+        let argv = [0u64];
+        let argv = argv.as_ptr() as u64;
+        if exec(MESSAGE, argv) != -EACCES || exec(b"/etc\0", argv) != -EACCES {
+            return 3;
+        }
+        let mut buf = [0u8; 0];
+        if sys::read(3, &mut buf) != 0 || sys::read(4, &mut buf) != 0 { 4 } else { 0 }
+    });
+    check(child == Some(0), 12)?;
+    ok(b"a failed exec keeps every fd");
+
+    let child = exit_code_of(|| {
+        if open(MESSAGE, O_CLOEXEC) != 3 || open(MESSAGE, O_CLOEXEC) != 4 {
+            return 1;
+        }
+        exec_cat()
+    });
+    check(child == Some(0), 13)?;
+    let child = exit_code_of(|| if open(MESSAGE, O_RDONLY) == 3 { exec_cat() } else { 1 });
+    check(child == Some(2), 13)?;
+    ok(b"exec closes close-on-exec fds only");
     Ok(())
 }
 
