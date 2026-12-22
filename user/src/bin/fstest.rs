@@ -16,8 +16,8 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, EACCES, EBADF, EFAULT, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOTDIR, Line, MESSAGE_LEN, O_CLOEXEC,
-    O_CREAT, O_DIRECTORY, O_LARGEFILE, O_NOCTTY, O_RDONLY, O_TRUNC, O_WRONLY, message_byte,
+    AT_FDCWD, EACCES, EBADF, EFAULT, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, Line, MESSAGE_LEN,
+    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_LARGEFILE, O_NOCTTY, O_RDONLY, O_TRUNC, O_WRONLY, message_byte,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -207,8 +207,13 @@ fn fork_and_exec() -> Result<(), u8> {
         if exec(MESSAGE, argv) != -EACCES || exec(b"/etc\0", argv) != -EACCES {
             return 3;
         }
+        // These get past the lookup: one fails on `argv`, and one only when
+        // the kernel loads the file, the last step that can fail.
+        if exec(b"/cat\0", UNMAPPED) != -EFAULT || exec(b"/junk\0", argv) != -ENOEXEC {
+            return 4;
+        }
         let mut buf = [0u8; 0];
-        if sys::read(3, &mut buf) != 0 || sys::read(4, &mut buf) != 0 { 4 } else { 0 }
+        if sys::read(3, &mut buf) != 0 || sys::read(4, &mut buf) != 0 { 5 } else { 0 }
     });
     check(child == Some(0), 12)?;
     ok(b"a failed exec keeps every fd");
