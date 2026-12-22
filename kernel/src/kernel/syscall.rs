@@ -5,7 +5,8 @@
 //! decoded call has no empty slots, so it needs no bounds check.
 
 use crate::fs::exec::sys_execve;
-use crate::fs::open::sys_close;
+use crate::fs::file::sys_dup3;
+use crate::fs::open::{sys_close, sys_openat};
 use crate::fs::read_write::{sys_read, sys_write};
 use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
 use crate::kernel::fork::sys_clone;
@@ -20,6 +21,8 @@ use klib::uapi::errno::ENOSYS;
 pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
     match decode(nr, args) {
         Syscall::Read { fd, buf, count } => sys_read(fd, buf, count),
+        Syscall::Openat { dfd, filename, flags, mode } => sys_openat(dfd, filename, flags, mode),
+        Syscall::Dup3 { oldfd, newfd, flags } => sys_dup3(oldfd, newfd, flags),
         Syscall::Close { fd } => sys_close(fd),
         Syscall::Write { fd, buf, count } => sys_write(fd, buf, count),
         Syscall::Exit { code } | Syscall::ExitGroup { code } => sys_exit(code),
@@ -30,10 +33,8 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Reboot { magic1, magic2, cmd, arg } => sys_reboot(magic1, magic2, cmd, arg),
         Syscall::Getpid => sys_getpid(),
         Syscall::Getppid => sys_getppid(),
-        // Decoded, but not built yet (M5 Parts 2 and 3).
-        Syscall::Openat { .. }
-        | Syscall::Dup3 { .. }
-        | Syscall::Pipe2 { .. }
+        // Decoded, but not built yet (M5 Part 3).
+        Syscall::Pipe2 { .. }
         | Syscall::Unlinkat { .. } => -ENOSYS,
         Syscall::Unknown { nr } => {
             pr_info!("rust_kernel: unknown system call {}", nr);

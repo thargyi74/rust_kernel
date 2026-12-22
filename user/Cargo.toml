@@ -35,3 +35,8 @@ bench = false
 name = "spin"
 test = false
 bench = false
+
+[[bin]]
+name = "fstest"
+test = false
+bench = false

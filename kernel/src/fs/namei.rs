@@ -3,6 +3,7 @@
 //! is `klib::fs::path`; this file gives it the real tree, and copies paths
 //! in from user memory.
 
+use crate::fs::file::fget;
 use crate::fs::inode::Inode;
 use crate::fs::ramfs::{Ramfs, root};
 use alloc::sync::Arc;
@@ -10,7 +11,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use foundation::uaccess::{UserPtr, strncpy_from_user};
 use klib::fs::path::{Last, walk, walk_parent};
-use klib::uapi::errno::{EFAULT, ENAMETOOLONG, ENOENT};
+use klib::uapi::errno::{EBADF, EFAULT, ENAMETOOLONG, ENOENT, ENOTDIR};
+use klib::uapi::fcntl::AT_FDCWD;
 use klib::uapi::limits::PATH_MAX;
 
 /// Copies the path at user address `filename` in, without its NUL
@@ -28,6 +30,22 @@ pub fn getname(filename: u64) -> Result<Vec<u8>, i64> {
     }
     path.truncate(len);
     Ok(path)
+}
+
+/// Where the walk of `path` starts for a call with the directory fd `dfd`
+/// (`path_init`, `namei.c:2718-2769`): the root for an absolute path,
+/// whatever `dfd` is, and for `AT_FDCWD`, as every working directory is `/`
+/// (M5 plan, Decision 7). Otherwise `dfd` must be an open directory:
+/// `-EBADF` or `-ENOTDIR`.
+pub fn start_dir(dfd: i32, path: &[u8]) -> Result<Arc<Inode>, i64> {
+    if path.starts_with(b"/") || dfd == AT_FDCWD {
+        return Ok(root());
+    }
+    let file = fget(u32::try_from(dfd).map_err(|_| -EBADF)?)?;
+    match file.inode() {
+        Some(inode) if inode.is_dir() => Ok(inode.clone()),
+        _ => Err(-ENOTDIR),
+    }
 }
 
 /// The file that `path` names, from the root if it is absolute and from

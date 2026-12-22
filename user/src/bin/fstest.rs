@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Files from user space: `openat`, `read`, `close` and `dup3`, and the
+//! errors Linux gives for them (M5 plan, Task 8). Each step prints
+//! `fstest: <what> OK`, or `fstest: FAIL step N` and returns N. With
+//! `argv[1] == "quiet"` it prints only failures. It must start with only
+//! fds 0-2 open. Linux counterpart: none (`tools/testing/selftests` has
+//! similar checks).
+#![no_std]
+#![no_main]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code, dead_code)]
+#[path = "../sys.rs"]
+mod sys;
+
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use sys::{
+    AT_FDCWD, EACCES, EBADF, EFAULT, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOTDIR, Line, MESSAGE_LEN, O_CREAT,
+    O_DIRECTORY, O_LARGEFILE, O_NOCTTY, O_RDONLY, O_TRUNC, O_WRONLY, message_byte,
+};
+
+/// Below `TASK_SIZE`, past the program and far below the stack: no area
+/// holds it.
+const UNMAPPED: u64 = 0x50_0000;
+/// The kernel's load address (`kernel.ld`).
+const KERNEL_IMAGE: u64 = 0x4008_0000;
+const MESSAGE: &[u8] = b"/etc/message\0";
+/// How many fds a process can have.
+const FD_SLOTS: i64 = 64;
+
+/// Whether to print the OK lines.
+static LOUD: AtomicBool = AtomicBool::new(true);
+
+fn ok(what: &[u8]) {
+    if LOUD.load(Relaxed) {
+        Line::new().push(b"fstest: ").push(what).push(b" OK\n").print();
+    }
+}
+
+fn check(cond: bool, step: u8) -> Result<(), u8> {
+    if cond { Ok(()) } else { Err(step) }
+}
+
+/// Opens `path`, which ends in a NUL, from the working directory.
+fn open(path: &[u8], flags: u32) -> i64 {
+    sys::openat(AT_FDCWD, path, flags, 0)
+}
+
+/// `open` works, and so does closing the new fd.
+fn opens(path: &[u8], flags: u32) -> bool {
+    let fd = open(path, flags);
+    fd >= 0 && sys::close(fd as u32) == 0
+}
+
+/// Whether reading `n` bytes from `fd` gives the message's bytes from
+/// `from` on.
+fn reads(fd: u32, from: usize, n: usize) -> bool {
+    let mut buf = [0u8; 16];
+    sys::read(fd, &mut buf[..n]) == n as i64 && is_message(&buf[..n], from)
+}
+
+/// Whether `bytes` are the message's from `from` on.
+fn is_message(bytes: &[u8], from: usize) -> bool {
+    bytes.iter().enumerate().all(|(i, &b)| b == message_byte(from + i))
+}
+
+fn main(args: &sys::Args) -> i32 {
+    if args.arg(1) == Some(b"quiet") {
+        LOUD.store(false, Relaxed);
+    }
+    match run() {
+        Ok(()) => 0,
+        Err(step) => {
+            Line::new().push(b"fstest: FAIL step ").num(u64::from(step)).push(b"\n").print();
+            i32::from(step)
+        }
+    }
+}
+
+fn run() -> Result<(), u8> {
+    open_and_read()?;
+    lookups()?;
+    fd_numbers()
+}
+
+/// Steps 1-4. They leave fd 3 inside the message and fd 4 at its end.
+fn open_and_read() -> Result<(), u8> {
+    check(open(MESSAGE, O_RDONLY) == 3, 1)?;
+    check(reads(3, 0, 5), 1)?;
+    ok(b"open and read /etc/message");
+
+    check(open(MESSAGE, O_RDONLY) == 4, 2)?;
+    check(reads(4, 0, 3) && reads(3, 5, 3), 2)?;
+    ok(b"a second open has its own position");
+
+    let mut at = 3;
+    let mut buf = [0u8; 1000];
+    loop {
+        let n = sys::read(4, &mut buf);
+        check(n >= 0, 3)?;
+        if n == 0 {
+            break;
+        }
+        check(is_message(&buf[..n as usize], at), 3)?;
+        at += n as usize;
+    }
+    check(at == MESSAGE_LEN && sys::read(4, &mut buf) == 0, 3)?;
+    ok(b"read to EOF");
+
+    check(sys::read_raw(3, UNMAPPED, 10) == -EFAULT, 4)?;
+    check(sys::read_raw(3, KERNEL_IMAGE, 10) == -EFAULT, 4)?;
+    check(reads(3, 8, 10), 4)?;
+    ok(b"read into a bad buffer gives -EFAULT, position kept");
+    Ok(())
+}
+
+/// Steps 5-7.
+fn lookups() -> Result<(), u8> {
+    for path in [&b"/nope\0"[..], b"/missing/../init\0", b"\0"] {
+        check(open(path, O_RDONLY) == -ENOENT, 5)?;
+    }
+    check(open(b"/init/\0", O_RDONLY) == -ENOTDIR, 5)?;
+    check(open(b"/init/../etc\0", O_RDONLY) == -ENOTDIR, 5)?;
+    // A name of 256 bytes, one more than `NAME_MAX`.
+    let mut name = [b'a'; 258];
+    name[0] = b'/';
+    name[257] = 0;
+    check(open(&name, O_RDONLY) == -ENAMETOOLONG, 5)?;
+    // No NUL within `PATH_MAX` bytes.
+    let long = [b'/'; 4096];
+    check(open(&long, O_RDONLY) == -ENAMETOOLONG, 5)?;
+    check(sys::openat_raw(AT_FDCWD, UNMAPPED, O_RDONLY, 0) == -EFAULT, 5)?;
+    check(opens(b"//etc/./message\0", O_RDONLY) && opens(b"/../etc/message\0", O_RDONLY), 5)?;
+    ok(b"path lookup errors");
+
+    let d = open(b"/etc\0", O_RDONLY);
+    let mut buf = [0u8; 4];
+    check(d == 5 && sys::read(5, &mut buf) == -EISDIR && sys::close(5) == 0, 6)?;
+    check(open(b"/etc\0", O_WRONLY) == -EISDIR, 6)?;
+    check(open(MESSAGE, O_DIRECTORY) == -ENOTDIR, 6)?;
+    check(open(MESSAGE, O_WRONLY) == -EACCES, 6)?;
+    check(open(MESSAGE, O_RDONLY | O_TRUNC) == -EACCES, 6)?;
+    for flags in [3, 0x4000_0000, O_CREAT | O_DIRECTORY] {
+        check(open(MESSAGE, flags) == -EINVAL, 6)?;
+    }
+    check(opens(MESSAGE, O_RDONLY | O_LARGEFILE | O_NOCTTY), 6)?;
+    ok(b"directories and open flags");
+
+    check(open(b"/etc\0", O_DIRECTORY) == 5, 7)?;
+    check(sys::openat(5, b"message\0", O_RDONLY, 0) == 6 && reads(6, 0, 5) && sys::close(6) == 0, 7)?;
+    check(opens(b"etc/message\0", O_RDONLY), 7)?;
+    check(sys::openat(3, b"x\0", O_RDONLY, 0) == -ENOTDIR, 7)?;
+    check(sys::openat(99, b"x\0", O_RDONLY, 0) == -EBADF, 7)?;
+    check(sys::openat(99, MESSAGE, O_RDONLY, 0) == 6 && sys::close(6) == 0, 7)?;
+    check(sys::close(5) == 0, 7)?;
+    ok(b"openat relative to a directory fd");
+    Ok(())
+}
+
+/// Steps 8-10. They end with only fds 0-2 open.
+fn fd_numbers() -> Result<(), u8> {
+    let mut buf = [0u8; 1];
+    check(sys::write(3, b"x") == -EBADF, 8)?;
+    check(sys::close(3) == 0 && sys::close(3) == -EBADF, 8)?;
+    check(sys::read(3, &mut buf) == -EBADF, 8)?;
+    check(open(MESSAGE, O_RDONLY) == 3, 8)?;
+    ok(b"close, and the lowest free fd is reused");
+
+    check(sys::dup3(3, 3, 0) == -EINVAL && sys::dup3(3, 10, 1) == -EINVAL, 9)?;
+    check(sys::dup3(99, 10, 0) == -EBADF && sys::dup3(3, 64, 0) == -EBADF, 9)?;
+    check(sys::dup3(3, 10, 0) == 10 && reads(10, 0, 5) && reads(3, 5, 5), 9)?;
+    // fd 4 is at the end of the file, so now 10 is too.
+    check(sys::dup3(4, 10, 0) == 10 && sys::read(10, &mut buf) == 0 && reads(3, 10, 5), 9)?;
+    check(sys::close(3) == 0 && sys::close(4) == 0 && sys::close(10) == 0, 9)?;
+    ok(b"dup3 shares a position and replaces the target");
+
+    for fd in 3..FD_SLOTS {
+        check(open(MESSAGE, O_RDONLY) == fd, 10)?;
+    }
+    check(open(MESSAGE, O_RDONLY) == -EMFILE, 10)?;
+    for fd in 3..FD_SLOTS {
+        check(sys::close(fd as u32) == 0, 10)?;
+    }
+    // A failed open gives its slot back.
+    check(open(b"/nope\0", O_RDONLY) == -ENOENT, 10)?;
+    check(open(MESSAGE, O_RDONLY) == 3 && sys::close(3) == 0, 10)?;
+    ok(b"64 fds, then -EMFILE");
+    Ok(())
+}

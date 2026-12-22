@@ -10,7 +10,8 @@ use crate::kernel::sched::core::current;
 use crate::kernel::task::Task;
 use alloc::sync::Arc;
 use klib::fs::fdtable::FdTable;
-use klib::uapi::errno::EBADF;
+use klib::uapi::errno::{EBADF, EINVAL};
+use klib::uapi::fcntl::O_CLOEXEC;
 
 /// The open file of `fd` in the running task; `-EBADF` if there is none
 /// (`fget`, `file.c:1110`).
@@ -23,6 +24,55 @@ pub fn fget(fd: u32) -> Result<Arc<File>, i64> {
 pub fn close_fd(fd: u32) -> Result<(), i64> {
     let file = current().files.lock().close(fd);
     file.map(drop).ok_or(-EBADF)
+}
+
+/// A free fd of the running task that a call has taken but not filled yet.
+/// If the call fails, dropping this gives the fd back (Linux `FD_PREPARE`,
+/// `include/linux/file.h:162-253`).
+pub struct FdReservation {
+    fd: u32,
+}
+
+/// Takes the lowest free fd; `-EMFILE` if there is none
+/// (`get_unused_fd_flags`).
+pub fn get_unused_fd() -> Result<FdReservation, i64> {
+    let fd = current().files.lock().reserve()?;
+    Ok(FdReservation { fd })
+}
+
+impl FdReservation {
+    pub fn fd(&self) -> u32 {
+        self.fd
+    }
+
+    /// Makes the fd refer to `file` (`fd_install`).
+    pub fn install(self, file: Arc<File>, cloexec: bool) {
+        current().files.lock().install(self.fd, file, cloexec);
+        // The slot is no longer a reservation, so `drop` must not free it.
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for FdReservation {
+    /// `put_unused_fd`.
+    fn drop(&mut self) {
+        current().files.lock().unreserve(self.fd);
+    }
+}
+
+/// `dup3(oldfd, newfd, flags)` (`ksys_dup3`, `file.c:1423-1460`): makes
+/// `newfd` a second fd for `oldfd`'s file, closing what it was, and returns
+/// it. `-EINVAL` for a flag other than `O_CLOEXEC`, or if the two are equal.
+pub fn sys_dup3(oldfd: u32, newfd: u32, flags: i32) -> i64 {
+    if flags & !O_CLOEXEC != 0 {
+        return -EINVAL;
+    }
+    let displaced = current().files.lock().dup3(oldfd, newfd, flags & O_CLOEXEC != 0);
+    // The guard is gone, so the file `newfd` had can be dropped.
+    match displaced {
+        Ok(_) => i64::from(newfd),
+        Err(e) => e,
+    }
 }
 
 /// A copy of `task`'s table for its new child: the same open files

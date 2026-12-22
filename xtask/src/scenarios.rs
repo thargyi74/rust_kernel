@@ -115,6 +115,19 @@ pub const SCENARIOS: &[Scenario] = &[
                 "forktest: a spinning child preempted its parent OK",
                 "init: forktest[",
                 "] exited with code 0",
+                // Files (M5): openat, read, close and dup3.
+                "fstest: open and read /etc/message OK",
+                "fstest: a second open has its own position OK",
+                "fstest: read to EOF OK",
+                "fstest: read into a bad buffer gives -EFAULT, position kept OK",
+                "fstest: path lookup errors OK",
+                "fstest: directories and open flags OK",
+                "fstest: openat relative to a directory fd OK",
+                "fstest: close, and the lowest free fd is reused OK",
+                "fstest: dup3 shares a position and replaces the target OK",
+                "fstest: 64 fds, then -EMFILE OK",
+                "init: fstest[",
+                "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
                 // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
                 // other process to have made progress since the one before.
@@ -141,6 +154,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Unable to handle kernel",
                 "hello: FAIL",
                 "forktest: FAIL",
+                "fstest: FAIL",
                 "user panic",
                 "init: FAIL",
                 "spin 1: FAIL",

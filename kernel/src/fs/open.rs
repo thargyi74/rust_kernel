@@ -3,15 +3,15 @@
 //! `may_open` from `fs/namei.c`.
 
 use crate::fs::char_dev::chrdev_open;
-use crate::fs::file::close_fd;
+use crate::fs::file::{close_fd, get_unused_fd};
 use crate::fs::file_table::{File, FileOps};
 use crate::fs::inode::{FileData, Inode, InodeKind};
-use crate::fs::namei::lookup;
+use crate::fs::namei::{getname, lookup, start_dir};
 use crate::fs::ramfs::{DirFile, RegularFile, root};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use klib::fs::open::OpenFlags;
-use klib::uapi::errno::{EACCES, EISDIR};
+use klib::fs::open::{OpenFlags, build_open_flags};
+use klib::uapi::errno::{EACCES, EISDIR, ENOTDIR};
 
 /// Opens `inode` (`may_open` and `do_dentry_open`, `namei.c:4231-4271`,
 /// `open.c:934-1012`). To write to a directory gives `-EISDIR`, and to a
@@ -32,6 +32,43 @@ pub fn vfs_open(inode: &Arc<Inode>, flags: &OpenFlags) -> Result<Arc<File>, i64>
 /// (`filp_open`, `open.c:1389`).
 pub fn filp_open(path: &[u8], flags: &OpenFlags) -> Result<Arc<File>, i64> {
     vfs_open(&lookup(&root(), path)?, flags)
+}
+
+/// Opens the file that `path` names from `start` (`do_file_open` and
+/// `path_openat`, `namei.c`). `O_DIRECTORY` on anything else gives
+/// `-ENOTDIR`. No directory takes new files yet, so `O_CREAT` gives
+/// `-EACCES`.
+pub fn do_file_open(start: &Arc<Inode>, path: &[u8], flags: &OpenFlags) -> Result<Arc<File>, i64> {
+    if flags.create {
+        return Err(-EACCES);
+    }
+    let inode = lookup(start, path)?;
+    if flags.directory && !inode.is_dir() {
+        return Err(-ENOTDIR);
+    }
+    vfs_open(&inode, flags)
+}
+
+/// `openat(dfd, filename, flags, mode)` (`do_sys_openat2`,
+/// `open.c:1408-1440`): opens a file on the lowest free fd and returns it.
+/// The fd is taken before the file is opened, so an open that succeeds
+/// always has an fd to go to.
+pub fn sys_openat(dfd: i32, filename: u64, flags: i32, mode: u16) -> i64 {
+    match do_sys_openat2(dfd, filename, flags, mode) {
+        Ok(fd) => i64::from(fd),
+        Err(e) => e,
+    }
+}
+
+fn do_sys_openat2(dfd: i32, filename: u64, flags: i32, mode: u16) -> Result<u32, i64> {
+    let flags = build_open_flags(flags, mode)?;
+    let path = getname(filename)?;
+    let start = start_dir(dfd, &path)?;
+    let reservation = get_unused_fd()?;
+    let file = do_file_open(&start, &path, &flags)?;
+    let fd = reservation.fd();
+    reservation.install(file, flags.cloexec);
+    Ok(fd)
 }
 
 /// `close(fd)` (`open.c:1545`).

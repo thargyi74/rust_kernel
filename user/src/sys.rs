@@ -14,7 +14,10 @@ use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
-/// `:213-214`, `:264-265`, `:309`; `close` and `read` at `:75`, `:82`).
+/// `:213-214`, `:264-265`, `:309`; `dup3`, `openat`, `close` and `read` at
+/// `:36`, `:74-75`, `:82`).
+const NR_DUP3: u64 = 24;
+const NR_OPENAT: u64 = 56;
 const NR_CLOSE: u64 = 57;
 const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
@@ -38,6 +41,28 @@ pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
 pub const EMFILE: i64 = 24;
 pub const ENAMETOOLONG: i64 = 36;
+
+/// `openat`'s flags, with arm64's values
+/// (`arch/arm64/include/uapi/asm/fcntl.h:23-26`,
+/// `include/uapi/asm-generic/fcntl.h:18-66`).
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_CREAT: u32 = 0x40;
+pub const O_NOCTTY: u32 = 0x100;
+pub const O_TRUNC: u32 = 0x200;
+pub const O_DIRECTORY: u32 = 0x4000;
+pub const O_LARGEFILE: u32 = 0x2_0000;
+pub const O_CLOEXEC: u32 = 0x8_0000;
+/// As a directory fd: the working directory (`linux/fcntl.h:106`).
+pub const AT_FDCWD: i32 = -100;
+
+/// The length of `/etc/message`.
+pub const MESSAGE_LEN: usize = 12_288;
+
+/// Byte `i` of `/etc/message` (`xtask/src/initramfs.rs`).
+pub fn message_byte(i: usize) -> u8 {
+    if i % 64 == 63 { b'\n' } else { b'a' + (i % 26) as u8 }
+}
 
 /// The signal a child sends its parent at exit (`signal.h:28`); `fork` is
 /// `clone(SIGCHLD)`.
@@ -248,6 +273,23 @@ pub fn peek_i32(addr: u64) -> i32 {
     // through a successful system call, so it is mapped and readable, and
     // 4-byte aligned; no Rust object lives there, so nothing aliases it.
     unsafe { core::ptr::read_volatile(addr as *const i32) }
+}
+
+/// `openat(dfd, path, flags, mode)`: the new fd, or a negative errno.
+/// `path` ends in a NUL.
+pub fn openat(dfd: i32, path: &[u8], flags: u32, mode: u32) -> i64 {
+    openat_raw(dfd, path.as_ptr() as u64, flags, mode)
+}
+
+/// `openat` with any path address, so a program can hand the kernel a bad
+/// one.
+pub fn openat_raw(dfd: i32, addr: u64, flags: u32, mode: u32) -> i64 {
+    syscall6(NR_OPENAT, [dfd as i64 as u64, addr, flags as u64, mode as u64, 0, 0])
+}
+
+/// `dup3(old, new, flags)`: `new`, or a negative errno.
+pub fn dup3(old: u32, new: u32, flags: u32) -> i64 {
+    syscall3(NR_DUP3, old as u64, new as u64, flags as u64)
 }
 
 /// `read(fd, buf, len)`: the bytes read, 0 at the end of the file, or a
