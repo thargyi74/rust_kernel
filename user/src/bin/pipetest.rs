@@ -156,7 +156,10 @@ fn exits_0(pid: i64) -> bool {
     pid > 0 && sys::wait4(pid as i32, &mut status, 0) == pid && status == 0
 }
 
-/// Steps 8-9: a sleeper that only the other process can wake.
+/// Steps 8-9: one process sleeps, and the other one ends the wait. First
+/// the parent sleeps and the child closes its end by exiting. But an exit
+/// wakes the parent wherever it sleeps, so then the child sleeps: only the
+/// close itself can wake it.
 fn two_processes() -> Result<(), u8> {
     check(new_pipe(0), 8)?;
     let child = spawn(|| {
@@ -169,10 +172,14 @@ fn two_processes() -> Result<(), u8> {
     });
     check(close(W) == 0 && gives(b"late") && gives(b""), 8)?;
     check(exits_0(child) && close(R) == 0, 8)?;
+    check(new_pipe(0), 8)?;
+    let child = spawn(|| if close(W) == 0 && gives(b"") { 0 } else { 1 });
+    spin_ms(20);
+    check(close(W) == 0 && exits_0(child) && close(R) == 0, 8)?;
     ok(b"a blocked reader wakes at EOF");
 
-    // The pipe is full before the child starts, so however long this
-    // process waits for the CPU, only the write below can see the reader go.
+    // The pipe is full before each child starts, so however long a process
+    // waits for the CPU, only the last write can see the reader go.
     let full = [b'f'; 2 * PIPE_BUF];
     check(new_pipe(0) && write(W, &full) == 8192, 9)?;
     let child = spawn(|| {
@@ -185,6 +192,10 @@ fn two_processes() -> Result<(), u8> {
     });
     check(close(R) == 0 && write(W, &full[..PIPE_BUF]) == -EPIPE, 9)?;
     check(exits_0(child) && close(W) == 0, 9)?;
+    check(new_pipe(0) && write(W, &full) == 8192, 9)?;
+    let child = spawn(|| if close(R) == 0 && write(W, &[b'x'; 100]) == -EPIPE { 0 } else { 1 });
+    spin_ms(20);
+    check(close(R) == 0 && exits_0(child) && close(W) == 0, 9)?;
     ok(b"a blocked writer gets -EPIPE when the reader goes");
     Ok(())
 }
