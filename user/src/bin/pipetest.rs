@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Pipes from user space: `pipe2`, blocking and `O_NONBLOCK` reads and
-//! writes, EOF, `-EPIPE`, and what a failed `pipe2` leaves behind (M5 plan,
-//! Task 11). Each step prints `pipetest: <what> OK`, or
+//! writes, EOF, `-EPIPE`, what a failed `pipe2` leaves behind, a program
+//! with its output on a pipe, and atomic writes (M5 plan, Tasks 11-12; step
+//! 10 is M5's exit test). Each step prints `pipetest: <what> OK`, or
 //! `pipetest: FAIL step N` and returns N. With `argv[1] == "quiet"` it
 //! prints only failures. It must start with only fds 0-2 open; each step
 //! starts and ends that way too, so a new pipe is always fds 3 and 4.
@@ -16,8 +17,8 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, Line, O_APPEND, O_NONBLOCK, O_RDONLY, close, dup3, pipe2,
-    pipe2_raw, read, spin_ms, write,
+    AT_FDCWD, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
+    close, dup3, message_byte, pipe2, pipe2_raw, read, sched_yield, spin_ms, write,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -62,7 +63,9 @@ fn main(args: &sys::Args) -> i32 {
 fn run() -> Result<(), u8> {
     one_process()?;
     failed_pipe2()?;
-    two_processes()
+    two_processes()?;
+    cat_through_a_pipe()?;
+    atomic_writes()
 }
 
 /// Whether `pipe2(flags)` works and gives fds `R` and `W`.
@@ -183,5 +186,92 @@ fn two_processes() -> Result<(), u8> {
     check(close(R) == 0 && write(W, &full[..PIPE_BUF]) == -EPIPE, 9)?;
     check(exits_0(child) && close(W) == 0, 9)?;
     ok(b"a blocked writer gets -EPIPE when the reader goes");
+    Ok(())
+}
+
+/// Step 10: the M5 exit test. The message is larger than the pipe, so both
+/// sides must sleep and wake each other.
+fn cat_through_a_pipe() -> Result<(), u8> {
+    check(new_pipe(O_CLOEXEC), 10)?;
+    let child = spawn(|| {
+        if dup3(W, 1, 0) != 1 {
+            return 1;
+        }
+        // `cat` exits with 2 if exec left `R` or `W` open.
+        let argv = [c"cat".as_ptr() as u64, c"/etc/message".as_ptr() as u64, 0];
+        let envp = [0u64];
+        sys::execve(c"/cat".as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64);
+        127
+    });
+    check(close(W) == 0, 10)?;
+    let mut buf = [0u8; 100];
+    let mut total = 0;
+    loop {
+        let n = read(R, &mut buf);
+        check(n >= 0, 10)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n as usize] {
+            check(b == message_byte(total), 10)?;
+            total += 1;
+        }
+    }
+    // EOF came before anybody reaped `cat`: its exit closed the write end.
+    check(total == MESSAGE_LEN && exits_0(child) && close(R) == 0, 10)?;
+    ok(b"cat /etc/message through a pipe: 12288 bytes, then EOF");
+    Ok(())
+}
+
+/// How many records each writer of step 11 writes.
+const RECORDS: usize = 8;
+
+/// A writer of step 11: `RECORDS` atomic writes, all of `letter`.
+fn write_records(letter: u8) -> i32 {
+    let record = [letter; PIPE_BUF];
+    if close(R) != 0 {
+        return 1;
+    }
+    for _ in 0..RECORDS {
+        if write(W, &record) != PIPE_BUF as i64 {
+            return 2;
+        }
+    }
+    0
+}
+
+/// Step 11: two writers fight for a pipe that is often partly full.
+fn atomic_writes() -> Result<(), u8> {
+    check(new_pipe(0), 11)?;
+    let a = spawn(|| write_records(b'A'));
+    let b = spawn(|| write_records(b'B'));
+    check(close(W) == 0, 11)?;
+    let mut buf = [0u8; 1000];
+    let mut total = 0;
+    let mut letter = 0;
+    // How many records began with `A`, and with `B`.
+    let mut records = [0; 2];
+    loop {
+        let n = read(R, &mut buf);
+        check(n >= 0, 11)?;
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n as usize] {
+            if total % PIPE_BUF == 0 {
+                letter = byte;
+                check(byte == b'A' || byte == b'B', 11)?;
+                records[usize::from(byte - b'A')] += 1;
+            }
+            check(byte == letter, 11)?;
+            total += 1;
+        }
+        // A wake-up does not preempt: without this the pipe would be empty
+        // before a writer ran, and the writers would never meet.
+        sched_yield();
+    }
+    check(records == [RECORDS; 2] && total == 2 * RECORDS * PIPE_BUF, 11)?;
+    check(exits_0(a) && exits_0(b) && close(R) == 0, 11)?;
+    ok(b"two writers' 4096-byte records stay whole");
     Ok(())
 }

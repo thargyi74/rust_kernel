@@ -147,6 +147,9 @@ pub const SCENARIOS: &[Scenario] = &[
                 "pipetest: pipe2 with one free slot gives -EMFILE OK",
                 "pipetest: a blocked reader wakes at EOF OK",
                 "pipetest: a blocked writer gets -EPIPE when the reader goes OK",
+                // The M5 exit test, and PIPE_BUF.
+                "pipetest: cat /etc/message through a pipe: 12288 bytes, then EOF OK",
+                "pipetest: two writers' 4096-byte records stay whole OK",
                 "init: pipetest[",
                 "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
