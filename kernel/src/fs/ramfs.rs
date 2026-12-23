@@ -2,6 +2,10 @@
 //! The one file system: a tree in memory. Linux counterpart:
 //! `fs/ramfs/inode.c` and `fs/libfs.c`. Linux keeps the names in the dentry
 //! cache; here each directory has a map of its entries.
+//!
+//! Files come from the archive and never change, or programs create them in
+//! a writable directory (`/tmp`): scratch files, whose number and size are
+//! bounded.
 
 use crate::fs::file_table::{File, FileOps};
 use crate::fs::inode::{FileData, Inode, InodeKind};
@@ -9,9 +13,10 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use foundation::sync::SpinLock;
-use foundation::uaccess::{UserPtr, copy_to_user};
+use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use klib::fs::path::Tree;
-use klib::uapi::errno::{EFAULT, EINVAL, EISDIR};
+use klib::uapi::errno::{EACCES, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, ENOENT, ENOMEM, ENOSPC, ENOTDIR};
+use klib::uapi::stat::S_IFREG;
 
 /// A directory's entries. The links down are strong and the link up is
 /// weak, so the tree has no reference cycle.
@@ -99,7 +104,161 @@ impl Tree for Ramfs {
     }
 }
 
-/// How much a read copies to user memory at a time (M5 plan, Decision 11).
+/// The most scratch files that exist at once.
+pub const SCRATCH_MAX_FILES: usize = 16;
+/// The most bytes one scratch file holds.
+pub const SCRATCH_MAX_FILE: usize = 64 * 1024;
+/// The most bytes all scratch files hold together.
+pub const SCRATCH_MAX_BYTES: usize = 256 * 1024;
+
+/// What the live scratch files use.
+struct ScratchUsage {
+    inodes: usize,
+    bytes: usize,
+}
+
+/// The innermost fs lock: it may be taken under a directory's `children` or
+/// a scratch file's data.
+static SCRATCH: SpinLock<ScratchUsage> = SpinLock::new(ScratchUsage { inodes: 0, bytes: 0 });
+
+/// How many scratch files exist, unlinked but open ones included, and how
+/// many bytes they hold.
+pub fn scratch_usage() -> (usize, usize) {
+    let usage = SCRATCH.lock();
+    (usage.inodes, usage.bytes)
+}
+
+/// What a scratch file holds. It is charged to `SCRATCH` until the file's
+/// last owner drops it: a directory entry, or an open file.
+pub struct ScratchData {
+    bytes: Vec<u8>,
+}
+
+impl ScratchData {
+    /// An empty file; `-ENOSPC` if there are `SCRATCH_MAX_FILES` already.
+    fn new() -> Result<ScratchData, i64> {
+        let mut usage = SCRATCH.lock();
+        if usage.inodes >= SCRATCH_MAX_FILES {
+            return Err(-ENOSPC);
+        }
+        usage.inodes += 1;
+        Ok(ScratchData { bytes: Vec::new() })
+    }
+
+    /// Copies the bytes from `pos` on to `out`, and returns how many.
+    fn read_at(&self, pos: u64, out: &mut [u8]) -> usize {
+        let rest = self.bytes.get(pos as usize..).unwrap_or(&[]);
+        let n = rest.len().min(out.len());
+        out[..n].copy_from_slice(&rest[..n]);
+        n
+    }
+
+    /// Writes the front part of `piece` that the limits allow at `pos`, and
+    /// returns its length. A gap before `pos` reads as zeros. `-EFBIG` at or
+    /// past the end of the largest file (`generic_write_checks`), `-ENOSPC`
+    /// if the file cannot grow at all, `-ENOMEM` if there is no memory.
+    fn write_at(&mut self, pos: u64, piece: &[u8]) -> Result<usize, i64> {
+        if pos >= SCRATCH_MAX_FILE as u64 {
+            return Err(-EFBIG);
+        }
+        let pos = pos as usize;
+        let len = self.bytes.len();
+        let mut usage = SCRATCH.lock();
+        // Only growth counts: old bytes can always be written again.
+        let longest = SCRATCH_MAX_FILE.min(len + (SCRATCH_MAX_BYTES - usage.bytes));
+        let end = (pos + piece.len()).min(longest);
+        if end <= pos {
+            return Err(-ENOSPC);
+        }
+        if end > len {
+            self.bytes.try_reserve(end - len).map_err(|_| -ENOMEM)?;
+            self.bytes.resize(end, 0);
+            usage.bytes += end - len;
+        }
+        self.bytes[pos..end].copy_from_slice(&piece[..end - pos]);
+        Ok(end - pos)
+    }
+
+    /// Makes the file empty, and gives its memory back.
+    fn truncate(&mut self) {
+        let old = core::mem::take(&mut self.bytes);
+        SCRATCH.lock().bytes -= old.len();
+    }
+}
+
+impl Drop for ScratchData {
+    fn drop(&mut self) {
+        let mut usage = SCRATCH.lock();
+        usage.inodes -= 1;
+        usage.bytes -= self.bytes.len();
+    }
+}
+
+/// The directory in `dir`; `-ENOTDIR` for any other file.
+fn directory(dir: &Inode) -> Result<&Directory, i64> {
+    match &dir.kind {
+        InodeKind::Dir(d) => Ok(d),
+        _ => Err(-ENOTDIR),
+    }
+}
+
+/// The file `name` in `dir`, made if it is missing, for an `open` with
+/// `O_CREAT` (`lookup_open` and `ramfs_create`); the `bool` says whether it
+/// is new. With `excl` (`O_EXCL`) an existing name gives `-EEXIST`, and
+/// without it a directory gives `-EISDIR` (`namei.c:4805-4809`). To make a
+/// file: `-EACCES` in a directory that is not writable, and `-ENOSPC` with
+/// `SCRATCH_MAX_FILES` already there. Of `perm` only the read and write bits
+/// count, so a scratch file can never be executed.
+pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(Arc<Inode>, bool), i64> {
+    let d = directory(dir)?;
+    let mut children = d.children.lock();
+    if let Some(inode) = children.get(name) {
+        return match inode {
+            _ if excl => Err(-EEXIST),
+            inode if inode.is_dir() => Err(-EISDIR),
+            inode => Ok((inode.clone(), false)),
+        };
+    }
+    if !d.writable {
+        return Err(-EACCES);
+    }
+    let data = FileData::Scratch(SpinLock::new(ScratchData::new()?));
+    let inode = Arc::new(Inode { mode: S_IFREG | (perm & 0o666), kind: InodeKind::File(data) });
+    children.insert(name.to_vec(), inode.clone());
+    Ok((inode, true))
+}
+
+/// Removes the file `name` from `dir` (`vfs_unlink` and `simple_unlink`).
+/// The file itself lives on while it is open. `-ENOENT` for a missing name,
+/// `-EACCES` in a directory that is not writable, `-EISDIR` for a directory.
+pub fn unlink(dir: &Arc<Inode>, name: &[u8]) -> Result<(), i64> {
+    let d = directory(dir)?;
+    let removed = {
+        let mut children = d.children.lock();
+        let is_dir = children.get(name).ok_or(-ENOENT)?.is_dir();
+        if !d.writable {
+            return Err(-EACCES);
+        }
+        if is_dir {
+            return Err(-EISDIR);
+        }
+        children.remove(name)
+    };
+    // After the guard.
+    drop(removed);
+    Ok(())
+}
+
+/// Empties a scratch file, for `O_TRUNC` (`do_truncate`). Nothing else can
+/// be opened with it, but a device, where it means nothing.
+pub fn truncate(inode: &Inode) {
+    if let InodeKind::File(FileData::Scratch(data)) = &inode.kind {
+        data.lock().truncate();
+    }
+}
+
+/// How much a read or write copies from or to user memory at a time (M5
+/// plan, Decision 11).
 const CHUNK: usize = 256;
 
 /// An open regular file.
@@ -112,12 +271,22 @@ impl FileOps for RegularFile {
     /// that was copied. A piece that faults does not count: the call returns
     /// the bytes before it, or `-EFAULT` if there are none.
     fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
-        let InodeKind::File(FileData::Archive(data)) = self.inode.kind else { return Err(-EINVAL) };
+        let InodeKind::File(data) = &self.inode.kind else { return Err(-EINVAL) };
+        let mut buf_piece = [0; CHUNK];
         let mut done = 0;
         while done < count {
             let pos = file.pos();
-            let rest = data.get(pos as usize..).unwrap_or(&[]);
-            let piece = &rest[..rest.len().min(count - done).min(CHUNK)];
+            let want = (count - done).min(CHUNK);
+            let piece = match data {
+                FileData::Archive(bytes) => {
+                    let rest = bytes.get(pos as usize..).unwrap_or(&[]);
+                    &rest[..rest.len().min(want)]
+                }
+                FileData::Scratch(data) => {
+                    let n = data.lock().read_at(pos, &mut buf_piece[..want]);
+                    &buf_piece[..n]
+                }
+            };
             if piece.is_empty() {
                 break;
             }
@@ -131,9 +300,28 @@ impl FileOps for RegularFile {
         Ok(done)
     }
 
-    /// `vfs_open` opens no archive file for writing, so nothing gets here.
-    fn write(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
-        Err(-EINVAL)
+    /// Writes at the file's position, and moves it past each piece that was
+    /// written. The call returns the bytes written before the first error, or
+    /// that error if there are none.
+    fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+        // `vfs_open` opens no archive file for writing.
+        let InodeKind::File(FileData::Scratch(data)) = &self.inode.kind else { return Err(-EINVAL) };
+        let mut buf_piece = [0; CHUNK];
+        let mut done = 0;
+        while done < count {
+            let piece = &mut buf_piece[..(count - done).min(CHUNK)];
+            // `sys_write` checked the whole range, so this does not wrap.
+            let copied = copy_from_user(piece, UserPtr(buf.0 + done as u64)).map_err(|_| -EFAULT);
+            let pos = file.pos();
+            match copied.and_then(|()| data.lock().write_at(pos, piece)) {
+                Ok(n) => {
+                    file.set_pos(pos + n as u64);
+                    done += n;
+                }
+                Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
+            }
+        }
+        Ok(done)
     }
 }
 

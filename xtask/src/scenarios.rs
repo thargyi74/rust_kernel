@@ -130,6 +130,11 @@ pub const SCENARIOS: &[Scenario] = &[
                 "fstest: fork shares the open file, not the table OK",
                 "fstest: a failed exec keeps every fd OK",
                 "fstest: exec closes close-on-exec fds only OK",
+                // Scratch files (M5 plan, Review Focus 1, 2 and 5).
+                "fstest: create, write and read back /tmp/a OK",
+                "fstest: the boot files cannot be changed OK",
+                "fstest: an unlinked file lives while it is open OK",
+                "fstest: /tmp limits give -ENOSPC and -EFBIG OK",
                 "init: fstest[",
                 "] exited with code 0",
                 // Two spinning processes interleave under preemption, each

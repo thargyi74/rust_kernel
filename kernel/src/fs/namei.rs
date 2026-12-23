@@ -5,13 +5,13 @@
 
 use crate::fs::file::fget;
 use crate::fs::inode::Inode;
-use crate::fs::ramfs::{Ramfs, root};
+use crate::fs::ramfs::{self, Ramfs, root};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use foundation::uaccess::{UserPtr, strncpy_from_user};
-use klib::fs::path::{Last, walk, walk_parent};
-use klib::uapi::errno::{EBADF, EFAULT, ENAMETOOLONG, ENOENT, ENOTDIR};
+use klib::fs::path::{Last, Tree, walk, walk_parent};
+use klib::uapi::errno::{EBADF, EFAULT, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR};
 use klib::uapi::fcntl::AT_FDCWD;
 use klib::uapi::limits::PATH_MAX;
 
@@ -58,4 +58,33 @@ pub fn lookup(start: &Arc<Inode>, path: &[u8]) -> Result<Arc<Inode>, i64> {
 /// component, which may be missing there (`path_parentat`).
 pub fn lookup_parent<'p>(start: &Arc<Inode>, path: &'p [u8]) -> Result<(Arc<Inode>, Last<'p>), i64> {
     walk_parent(&Ramfs, &root(), start, path)
+}
+
+/// `unlinkat(dfd, pathname, flag)` (`filename_unlinkat`,
+/// `namei.c:5676-5748`): removes the name of a file; the file itself lives
+/// on while it is open. `-EINVAL` for any flag: `AT_REMOVEDIR` comes with
+/// `mkdir` in M6 (M5 plan, Decision 6).
+pub fn sys_unlinkat(dfd: i32, pathname: u64, flag: i32) -> i64 {
+    match do_unlinkat(dfd, pathname, flag) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn do_unlinkat(dfd: i32, pathname: u64, flag: i32) -> Result<(), i64> {
+    if flag != 0 {
+        return Err(-EINVAL);
+    }
+    let path = getname(pathname)?;
+    let (dir, last) = lookup_parent(&start_dir(dfd, &path)?, &path)?;
+    match last {
+        Last::NotNormal => Err(-EISDIR),
+        // Only a directory's name may end in a slash (`:5703-5708`).
+        Last::Name { name, trailing_slash: true } => match Ramfs.lookup(&dir, name) {
+            None => Err(-ENOENT),
+            Some(inode) if inode.is_dir() => Err(-EISDIR),
+            Some(_) => Err(-ENOTDIR),
+        },
+        Last::Name { name, trailing_slash: false } => ramfs::unlink(&dir, name),
+    }
 }

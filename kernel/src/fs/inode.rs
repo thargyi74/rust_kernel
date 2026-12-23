@@ -3,7 +3,8 @@
 //! counterpart: `struct inode` (`include/linux/fs.h:762-858`) and
 //! `fs/inode.c`, cut down: a mode and the contents.
 
-use crate::fs::ramfs::Directory;
+use crate::fs::ramfs::{Directory, ScratchData};
+use foundation::sync::SpinLock;
 use klib::uapi::stat::{S_IFDIR, S_IFMT};
 
 /// A file of any type. An `Arc<Inode>` keeps it alive: a directory entry
@@ -25,6 +26,9 @@ pub enum InodeKind {
 pub enum FileData {
     /// In the archive built into the kernel: borrowed, and never changed.
     Archive(&'static [u8]),
+    /// In memory of its own: a file that a program created. A leaf lock,
+    /// never held across a user copy.
+    Scratch(SpinLock<ScratchData>),
 }
 
 impl Inode {

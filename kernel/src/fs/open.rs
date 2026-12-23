@@ -6,12 +6,13 @@ use crate::fs::char_dev::chrdev_open;
 use crate::fs::file::{close_fd, get_unused_fd};
 use crate::fs::file_table::{File, FileOps};
 use crate::fs::inode::{FileData, Inode, InodeKind};
-use crate::fs::namei::{getname, lookup, start_dir};
-use crate::fs::ramfs::{DirFile, RegularFile, root};
+use crate::fs::namei::{getname, lookup, lookup_parent, start_dir};
+use crate::fs::ramfs::{self, DirFile, RegularFile, root};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use klib::fs::open::{OpenFlags, build_open_flags};
-use klib::uapi::errno::{EACCES, EISDIR, ENOTDIR};
+use klib::fs::path::Last;
+use klib::uapi::errno::{EACCES, EEXIST, EISDIR, ENOTDIR};
 
 /// Opens `inode` (`may_open` and `do_dentry_open`, `namei.c:4231-4271`,
 /// `open.c:934-1012`). To write to a directory gives `-EISDIR`, and to a
@@ -36,17 +37,50 @@ pub fn filp_open(path: &[u8], flags: &OpenFlags) -> Result<Arc<File>, i64> {
 
 /// Opens the file that `path` names from `start` (`do_file_open` and
 /// `path_openat`, `namei.c`). `O_DIRECTORY` on anything else gives
-/// `-ENOTDIR`. No directory takes new files yet, so `O_CREAT` gives
-/// `-EACCES`.
+/// `-ENOTDIR`. `O_TRUNC` empties the file once nothing can fail any more.
 pub fn do_file_open(start: &Arc<Inode>, path: &[u8], flags: &OpenFlags) -> Result<Arc<File>, i64> {
     if flags.create {
-        return Err(-EACCES);
+        return open_create(start, path, flags);
     }
     let inode = lookup(start, path)?;
     if flags.directory && !inode.is_dir() {
         return Err(-ENOTDIR);
     }
-    vfs_open(&inode, flags)
+    let file = vfs_open(&inode, flags)?;
+    if flags.trunc {
+        ramfs::truncate(&inode);
+    }
+    Ok(file)
+}
+
+/// [`do_file_open`] with `O_CREAT`, which `build_open_flags` refuses
+/// together with `O_DIRECTORY`. A path that ends in `/`, `.` or `..` cannot
+/// name a new file (`namei.c:4708-4710`, `:4805-4809`).
+fn open_create(start: &Arc<Inode>, path: &[u8], flags: &OpenFlags) -> Result<Arc<File>, i64> {
+    let (dir, last) = lookup_parent(start, path)?;
+    let name = match last {
+        Last::Name { name, trailing_slash: false } => name,
+        Last::NotNormal if flags.excl => return Err(-EEXIST),
+        _ => return Err(-EISDIR),
+    };
+    let (inode, new) = ramfs::create(&dir, name, flags.mode, flags.excl)?;
+    match vfs_open(&inode, flags) {
+        Ok(file) => {
+            if flags.trunc {
+                ramfs::truncate(&inode);
+            }
+            Ok(file)
+        }
+        Err(e) => {
+            // Linux takes the open file first (`path_openat`), so an open
+            // that fails with `-ENFILE` makes no file. Nothing ran since
+            // `create`, so the name is still ours.
+            if new {
+                ramfs::unlink(&dir, name)?;
+            }
+            Err(e)
+        }
+    }
 }
 
 /// `openat(dfd, filename, flags, mode)` (`do_sys_openat2`,

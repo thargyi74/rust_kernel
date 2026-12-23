@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Files from user space: `openat`, `read`, `close` and `dup3`, the errors
-//! Linux gives for them, and what `fork` and `execve` do with fds (M5 plan,
-//! Tasks 8-9). Each step prints
+//! Linux gives for them, what `fork` and `execve` do with fds, and scratch
+//! files in `/tmp` with `unlinkat` (M5 plan, Tasks 8-10). Each step prints
 //! `fstest: <what> OK`, or `fstest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures. It must start with only
 //! fds 0-2 open. Linux counterpart: none (`tools/testing/selftests` has
@@ -16,8 +16,9 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, EACCES, EBADF, EFAULT, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, Line, MESSAGE_LEN,
-    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_LARGEFILE, O_NOCTTY, O_RDONLY, O_TRUNC, O_WRONLY, message_byte,
+    AT_FDCWD, AT_REMOVEDIR, EACCES, EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT,
+    ENOEXEC, ENOSPC, ENOTDIR, Line, MESSAGE_LEN, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY,
+    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, message_byte,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -82,7 +83,9 @@ fn run() -> Result<(), u8> {
     open_and_read()?;
     lookups()?;
     fd_numbers()?;
-    fork_and_exec()
+    fork_and_exec()?;
+    scratch_files()?;
+    scratch_limits()
 }
 
 /// Steps 1-4. They leave fd 3 inside the message and fd 4 at its end.
@@ -259,5 +262,114 @@ fn fd_numbers() -> Result<(), u8> {
     check(open(b"/nope\0", O_RDONLY) == -ENOENT, 10)?;
     check(open(MESSAGE, O_RDONLY) == 3 && sys::close(3) == 0, 10)?;
     ok(b"64 fds, then -EMFILE");
+    Ok(())
+}
+
+const TMP_A: &[u8] = b"/tmp/a\0";
+const SCRATCH: &[u8] = b"scratch\n";
+
+/// `openat(path, flags, mode 0o777)`, where `path` ends in a NUL.
+fn create(path: &[u8], flags: u32) -> i64 {
+    sys::openat(AT_FDCWD, path, flags | O_CREAT, 0o777)
+}
+
+fn unlink(path: &[u8]) -> i64 {
+    sys::unlinkat(AT_FDCWD, path, 0)
+}
+
+/// Whether one read of up to 16 bytes from `fd` gives exactly `want`.
+fn gives(fd: u32, want: &[u8]) -> bool {
+    let mut buf = [0xffu8; 16];
+    sys::read(fd, &mut buf) == want.len() as i64 && &buf[..want.len()] == want
+}
+
+/// Steps 14-16. They end with only fds 0-2 open and nothing in `/tmp`.
+fn scratch_files() -> Result<(), u8> {
+    check(create(TMP_A, O_EXCL | O_RDWR) == 3 && create(TMP_A, O_EXCL | O_RDWR) == -EEXIST, 14)?;
+    check(sys::write(3, SCRATCH) == 8, 14)?;
+    check(open(TMP_A, O_RDONLY) == 4 && gives(4, SCRATCH) && gives(4, b""), 14)?;
+    // `O_CREAT` opens a file that is there, and keeps what it holds.
+    check(create(TMP_A, O_RDONLY) == 5 && gives(5, SCRATCH) && sys::close(5) == 0, 14)?;
+    // fd 5 has read nothing yet when fd 6 truncates the file.
+    check(open(TMP_A, O_RDONLY) == 5, 14)?;
+    check(open(TMP_A, O_WRONLY | O_TRUNC) == 6 && gives(5, b""), 14)?;
+    // fd 3 is at byte 8 of the empty file: the gap reads as zeros.
+    check(sys::write(3, b"x") == 1 && gives(5, b"\0\0\0\0\0\0\0\0x"), 14)?;
+    for fd in 3..7 {
+        check(sys::close(fd) == 0, 14)?;
+    }
+    ok(b"create, write and read back /tmp/a");
+
+    check(open(b"/init\0", O_WRONLY) == -EACCES, 15)?;
+    check(open(b"/tmp/../init\0", O_RDWR) == -EACCES, 15)?;
+    check(open(b"/tmp/../init\0", O_RDONLY | O_TRUNC) == -EACCES, 15)?;
+    check(create(b"/init\0", O_WRONLY) == -EACCES && create(b"/init\0", O_EXCL) == -EEXIST, 15)?;
+    check(create(b"/tmp/../x\0", O_WRONLY) == -EACCES && create(b"/etc/new\0", O_WRONLY) == -EACCES, 15)?;
+    check(unlink(b"/tmp/../init\0") == -EACCES && unlink(MESSAGE) == -EACCES, 15)?;
+    let argv = [0u64];
+    check(exec(TMP_A, argv.as_ptr() as u64) == -EACCES, 15)?;
+    check(create(b"/tmp/.\0", O_RDWR) == -EISDIR && create(b"/tmp/.\0", O_EXCL) == -EEXIST, 15)?;
+    check(create(b"/tmp/new/\0", O_RDWR) == -EISDIR && create(b"/tmp\0", O_RDONLY) == -EISDIR, 15)?;
+    check(unlink(b"/tmp/.\0") == -EISDIR && unlink(b"/tmp/\0") == -EISDIR, 15)?;
+    check(sys::unlinkat(AT_FDCWD, TMP_A, AT_REMOVEDIR) == -EINVAL, 15)?;
+    check(unlink(b"/tmp/nope\0") == -ENOENT && unlink(b"/tmp/nope/\0") == -ENOENT, 15)?;
+    check(unlink(b"/tmp/a/\0") == -ENOTDIR && unlink(TMP_A) == 0, 15)?;
+    ok(b"the boot files cannot be changed");
+
+    check(create(TMP_A, O_EXCL | O_WRONLY) == 3 && sys::write(3, SCRATCH) == 8, 16)?;
+    check(open(TMP_A, O_RDONLY) == 4, 16)?;
+    check(unlink(TMP_A) == 0 && open(TMP_A, O_RDONLY) == -ENOENT, 16)?;
+    check(create(TMP_A, O_EXCL | O_RDWR) == 5 && gives(5, b""), 16)?;
+    check(gives(4, SCRATCH), 16)?;
+    check(unlink(TMP_A) == 0, 16)?;
+    for fd in 3..6 {
+        check(sys::close(fd) == 0, 16)?;
+    }
+    ok(b"an unlinked file lives while it is open");
+    Ok(())
+}
+
+/// The path of scratch file `n`, below 17: `/tmp/f0` to `/tmp/f16`.
+fn scratch_path(n: u8) -> [u8; 9] {
+    let mut path = *b"/tmp/f\0\0\0";
+    if n < 10 {
+        path[6] = b'0' + n;
+    } else {
+        path[6] = b'1';
+        path[7] = b'0' + (n - 10);
+    }
+    path
+}
+
+/// Step 17. It ends with only fds 0-2 open and nothing in `/tmp`.
+fn scratch_limits() -> Result<(), u8> {
+    for n in 0..16 {
+        check(create(&scratch_path(n), O_EXCL | O_WRONLY) == 3 + i64::from(n), 17)?;
+    }
+    check(create(&scratch_path(16), O_WRONLY) == -ENOSPC, 17)?;
+    // An unlinked file counts until its last fd is closed.
+    check(unlink(&scratch_path(0)) == 0 && create(&scratch_path(16), O_WRONLY) == -ENOSPC, 17)?;
+    check(sys::close(3) == 0 && create(&scratch_path(16), O_WRONLY) == 3, 17)?;
+
+    let buf = [b's'; 5000];
+    // f1 to f4 are fds 4 to 7: 64 KiB each, 256 KiB in all.
+    for fd in 4..8 {
+        for _ in 0..13 {
+            check(sys::write(fd, &buf) == 5000, 17)?;
+        }
+        check(sys::write(fd, &buf) == 536 && sys::write(fd, &buf) == -EFBIG, 17)?;
+    }
+    check(sys::write(8, &buf) == -ENOSPC, 17)?;
+    // Truncating f1 gives its bytes back.
+    check(open(&scratch_path(1), O_WRONLY | O_TRUNC) == 19, 17)?;
+    check(sys::write(8, &buf) == 5000 && sys::close(19) == 0, 17)?;
+
+    for n in 1..17 {
+        check(unlink(&scratch_path(n)) == 0, 17)?;
+    }
+    for fd in 3..19 {
+        check(sys::close(fd) == 0, 17)?;
+    }
+    ok(b"/tmp limits give -ENOSPC and -EFBIG");
     Ok(())
 }

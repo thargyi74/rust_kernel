@@ -14,9 +14,10 @@ use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
-/// `:213-214`, `:264-265`, `:309`; `dup3`, `openat`, `close` and `read` at
-/// `:36`, `:74-75`, `:82`).
+/// `:213-214`, `:264-265`, `:309`; `dup3`, `unlinkat`, `openat`, `close`
+/// and `read` at `:36`, `:48`, `:74-75`, `:82`).
 const NR_DUP3: u64 = 24;
+const NR_UNLINKAT: u64 = 35;
 const NR_OPENAT: u64 = 56;
 const NR_CLOSE: u64 = 57;
 const NR_READ: u64 = 63;
@@ -37,10 +38,13 @@ pub const ENOEXEC: i64 = 8;
 pub const EBADF: i64 = 9;
 pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
+pub const EEXIST: i64 = 17;
 pub const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
 pub const EMFILE: i64 = 24;
+pub const EFBIG: i64 = 27;
+pub const ENOSPC: i64 = 28;
 pub const ENAMETOOLONG: i64 = 36;
 
 /// `openat`'s flags, with arm64's values
@@ -48,7 +52,9 @@ pub const ENAMETOOLONG: i64 = 36;
 /// `include/uapi/asm-generic/fcntl.h:18-66`).
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
 pub const O_CREAT: u32 = 0x40;
+pub const O_EXCL: u32 = 0x80;
 pub const O_NOCTTY: u32 = 0x100;
 pub const O_TRUNC: u32 = 0x200;
 pub const O_DIRECTORY: u32 = 0x4000;
@@ -56,6 +62,8 @@ pub const O_LARGEFILE: u32 = 0x2_0000;
 pub const O_CLOEXEC: u32 = 0x8_0000;
 /// As a directory fd: the working directory (`linux/fcntl.h:106`).
 pub const AT_FDCWD: i32 = -100;
+/// `unlinkat`'s flag: remove a directory (`linux/fcntl.h:181`).
+pub const AT_REMOVEDIR: u32 = 0x200;
 
 /// The length of `/etc/message`.
 pub const MESSAGE_LEN: usize = 12_288;
@@ -286,6 +294,12 @@ pub fn openat(dfd: i32, path: &[u8], flags: u32, mode: u32) -> i64 {
 /// one.
 pub fn openat_raw(dfd: i32, addr: u64, flags: u32, mode: u32) -> i64 {
     syscall6(NR_OPENAT, [dfd as i64 as u64, addr, flags as u64, mode as u64, 0, 0])
+}
+
+/// `unlinkat(dfd, path, flags)`: 0, or a negative errno. `path` ends in a
+/// NUL.
+pub fn unlinkat(dfd: i32, path: &[u8], flags: u32) -> i64 {
+    syscall3(NR_UNLINKAT, dfd as i64 as u64, path.as_ptr() as u64, flags as u64)
 }
 
 /// `dup3(old, new, flags)`: `new`, or a negative errno.

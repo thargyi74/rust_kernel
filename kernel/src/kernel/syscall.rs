@@ -6,6 +6,7 @@
 
 use crate::fs::exec::sys_execve;
 use crate::fs::file::sys_dup3;
+use crate::fs::namei::sys_unlinkat;
 use crate::fs::open::{sys_close, sys_openat};
 use crate::fs::read_write::{sys_read, sys_write};
 use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
@@ -23,6 +24,7 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Read { fd, buf, count } => sys_read(fd, buf, count),
         Syscall::Openat { dfd, filename, flags, mode } => sys_openat(dfd, filename, flags, mode),
         Syscall::Dup3 { oldfd, newfd, flags } => sys_dup3(oldfd, newfd, flags),
+        Syscall::Unlinkat { dfd, pathname, flag } => sys_unlinkat(dfd, pathname, flag),
         Syscall::Close { fd } => sys_close(fd),
         Syscall::Write { fd, buf, count } => sys_write(fd, buf, count),
         Syscall::Exit { code } | Syscall::ExitGroup { code } => sys_exit(code),
@@ -34,8 +36,7 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Getpid => sys_getpid(),
         Syscall::Getppid => sys_getppid(),
         // Decoded, but not built yet (M5 Part 3).
-        Syscall::Pipe2 { .. }
-        | Syscall::Unlinkat { .. } => -ENOSYS,
+        Syscall::Pipe2 { .. } => -ENOSYS,
         Syscall::Unknown { nr } => {
             pr_info!("rust_kernel: unknown system call {}", nr);
             -ENOSYS
