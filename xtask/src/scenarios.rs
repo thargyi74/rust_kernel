@@ -55,9 +55,9 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: path walk self-test OK",
                 // PID 1 is `kernel_init`; its children take PIDs 2-5.
                 "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
-                // Five runs of forktest after a warm-up leave the free-page
-                // count as it was (Review Focus 4).
-                "rust_kernel: leak self-test OK (5 runs of forktest, free pages unchanged)",
+                // Five runs of each after a warm-up leave every live count as
+                // it was.
+                "rust_kernel: leak self-test OK (5 runs of forktest, fstest and pipetest; pages, files, pipes and scratch unchanged)",
                 "rust_kernel: scheduler self-test OK (sched-a ",
                 // PID 1 execs /init, which runs each program as its child.
                 // The PIDs are not pinned: the leak test uses a number of

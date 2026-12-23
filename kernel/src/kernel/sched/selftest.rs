@@ -5,6 +5,9 @@
 
 use super::core::{cond_resched, current, current_runtime_ns};
 use super::kernel_thread;
+use crate::fs::file_table::nr_files;
+use crate::fs::pipe::nr_pipes;
+use crate::fs::ramfs::scratch_usage;
 use crate::kernel::exit::{do_exit, kernel_wait};
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::task::Pid;
@@ -167,37 +170,63 @@ fn orphan(code: usize) {
     do_exit(exit_status(code as i32))
 }
 
-/// How many measured runs of `forktest` the leak self-test makes.
+/// How many measured runs of each program the leak self-test makes.
 const LEAK_RUNS: usize = 5;
 
-/// From PID 1 (M4 plan, Review Focus 4): runs `forktest quiet` once to
-/// warm up (the heap and the kernel-stack tables keep pages they have
-/// taken), records the free-page count, runs it `LEAK_RUNS` more times,
-/// and checks that the count is unchanged: fork, exec, exit and wait give
-/// back every kernel stack, page table, user page and `Task`.
+/// What must not grow when programs come and go. The live counts see what
+/// the page count cannot: an object that is smaller than a page.
+#[derive(Debug, PartialEq, Eq)]
+struct Live {
+    pages: u64,
+    files: usize,
+    pipes: usize,
+    scratch_inodes: usize,
+    scratch_bytes: usize,
+}
+
+impl Live {
+    fn now() -> Live {
+        let (scratch_inodes, scratch_bytes) = scratch_usage();
+        Live { pages: nr_free_pages(), files: nr_files(), pipes: nr_pipes(), scratch_inodes, scratch_bytes }
+    }
+}
+
+/// From PID 1 (M4 plan, Review Focus 4; M5 plan, Decision 12): runs the
+/// test programs once to warm up (the heap and the kernel-stack tables keep
+/// pages they have taken), records the live counts, runs them `LEAK_RUNS`
+/// more times, and checks that nothing changed: fork, exec, exit and wait
+/// give back every kernel stack, page table, user page and `Task`, and the
+/// file calls every open file, pipe and scratch file.
 pub fn leak_selftest() {
     leak_run();
-    let before = nr_free_pages();
+    let before = Live::now();
     for _ in 0..LEAK_RUNS {
         leak_run();
     }
-    let after = nr_free_pages();
+    let after = Live::now();
     if after != before {
-        panic!("leak self-test: {before} free pages before {LEAK_RUNS} runs of forktest, {after} after");
+        panic!("leak self-test: before {LEAK_RUNS} runs {before:?}, after them {after:?}");
     }
     pr_info!(
-        "rust_kernel: leak self-test OK ({} runs of forktest, free pages unchanged): {} pages free",
+        "rust_kernel: leak self-test OK ({} runs of forktest, fstest and pipetest; pages, files, pipes and scratch unchanged): {} pages free",
         LEAK_RUNS,
-        after
+        after.pages
     );
 }
 
-/// Runs `forktest quiet` as a child, which must exit 0, then reaps the
-/// orphan it leaves to `init` (and any other) until none is left.
+/// Runs each program as a child, which must exit 0, then reaps the orphan
+/// that `forktest` leaves to `init` (and any other) until none is left.
 fn leak_run() {
-    match call_usermodehelper(b"/forktest", &[b"forktest", b"quiet"]) {
-        Ok((_, 0)) => {}
-        other => panic!("leak self-test: forktest gave {other:x?}"),
+    const PROGRAMS: [(&[u8], &[&[u8]]); 3] = [
+        (b"/forktest", &[b"forktest", b"quiet"]),
+        (b"/fstest", &[b"fstest", b"quiet"]),
+        (b"/pipetest", &[b"pipetest", b"quiet"]),
+    ];
+    for (path, argv) in PROGRAMS {
+        match call_usermodehelper(path, argv) {
+            Ok((_, 0)) => {}
+            other => panic!("leak self-test: {} gave {other:x?}", path.escape_ascii()),
+        }
     }
     loop {
         match kernel_wait(WaitFor::Any) {
