@@ -252,3 +252,84 @@ The user answered on 2026-12-16: option A for all five questions.
    - **A (recommended).** Support output now. Return `-EIO` on nonempty console reads until M6 adds the TTY.
    - **B.** Add raw serial input now. This brings receive interrupts, buffering and input wake-ups into M5.
    - **Answer (user, 2026-12-16): A.**
+
+## What really happened (M5 built 2026-12-19 to 2026-12-23)
+
+**The real boot log** (QEMU 11.1.3 `virt`, `cortex-a72`, 512 MiB, debug build), only the lines that M5 added or changed. `README.md` has the whole log.
+
+```
+Memory: 514564K/524288K available (592K kernel code, 84K rwdata, 6312K rodata, 9724K reserved)
+rust_kernel: rootfs: 15 entries unpacked from the built-in initramfs
+rust_kernel: path walk self-test OK
+rust_kernel: leak self-test OK (5 runs of forktest, fstest and pipetest; pages, files, pipes and scratch unchanged): 128592 pages free
+fstest: open and read /etc/message OK
+fstest: a second open has its own position OK
+fstest: read to EOF OK
+fstest: read into a bad buffer gives -EFAULT, position kept OK
+fstest: path lookup errors OK
+fstest: directories and open flags OK
+fstest: openat relative to a directory fd OK
+fstest: close, and the lowest free fd is reused OK
+fstest: dup3 shares a position and replaces the target OK
+fstest: 64 fds, then -EMFILE OK
+fstest: fork shares the open file, not the table OK
+fstest: a failed exec keeps every fd OK
+fstest: exec closes close-on-exec fds only OK
+fstest: create, write and read back /tmp/a OK
+fstest: the boot files cannot be changed OK
+fstest: an unlinked file lives while it is open OK
+fstest: /tmp limits give -ENOSPC and -EFBIG OK
+init: fstest[134] exited with code 0
+pipetest: pipe2 gives a read end and a write end OK
+pipetest: read with a bad buffer keeps the data OK
+pipetest: nonblocking empty and full OK
+pipetest: EOF after the writer closes OK
+pipetest: write with no reader gives -EPIPE OK
+pipetest: pipe2 with a bad pointer leaks no fd OK
+pipetest: pipe2 with one free slot gives -EMFILE OK
+pipetest: a blocked reader wakes at EOF OK
+pipetest: a blocked writer gets -EPIPE when the reader goes OK
+pipetest: cat /etc/message through a pipe: 12288 bytes, then EOF OK
+pipetest: two writers' 4096-byte records stay whole OK
+init: pipetest[139] exited with code 0
+reboot: Power down
+```
+
+**The numbers:**
+- **The archive** has 15 entries. Its files are borrowed from the image, so unpacking copies no file bytes.
+- **The leak self-test** runs `forktest`, `fstest` and `pipetest` five times after a warm-up. The free pages, open files, pipes, scratch files and scratch bytes are all unchanged.
+- **The exit test** moves 12,288 bytes through an 8 KiB pipe in 100-byte reads, so both sides must sleep and wake each other.
+
+**How it was built.** Three parts, 13 tasks, and a fresh Opus review at the end of each part. No new `unsafe`, and `foundation` did not change.
+- Part 1 (the pure parts in `klib`): one Important issue. The path walk collected its components in a `Vec`: 48 KiB for a hostile path, and a panic if that failed. It now allocates nothing.
+- Part 2 (the tree and file descriptors): no kernel bug. One test hole was fixed: `fstest` did not see a failed exec that loses its close-on-exec fds.
+- Part 3 (scratch files and pipes): no kernel bug. One Important test gap was fixed. In `pipetest` steps 8 and 9 the parent slept and its child closed the pipe by exiting. But a child's exit wakes its parent wherever it sleeps, so the steps passed even when closing a pipe end woke nobody. Now the child sleeps too, and only the close can wake it.
+
+**Changes made while building** (the full list, with what each costs if wrong, is in the plan's ledger, `.superpowers/sdd/2026-12-16-m5-files/progress.md`, which git ignores):
+- **Forked fds came early.** `fork` copies the fd table since Task 7, not Task 9: without it no forked program has a console.
+- **`O_CREAT | O_EXCL` on `/`, `.` or `..`** gives `-EEXIST`, as in Linux (`namei.c:4806-4807`). The plan said `-EISDIR`, which is right only without `O_EXCL`.
+- **An open that fails after it made a file** (`-ENFILE`) removes the file again. Linux takes the open file first, so it makes none.
+- **`pipetest` step 9** fills the pipe before the fork, so a slow machine cannot make it fail.
+- **A leaked file in the leak test's mutation** must have an inode. A leaked pipe end makes `pipetest` wait for ever, before the leak test compares anything.
+- **Mutation checks** showed that the tests can fail: no wake-up after a read, no wake-up when an end closes, `exit` without closing the fds, broken `PIPE_BUF` writes, and leaked files and pipes.
+
+**Where we differ from Linux on purpose:**
+- Unknown `openat` flags give `-EINVAL`; Linux ignores them.
+- A pipe write copies its bytes in first, so a bad buffer gives `-EFAULT` where Linux gives `-EPIPE` or `-EAGAIN`.
+- Every waiter on a pipe is woken. Linux wakes one writer or reader at a time.
+- There is no `SIGPIPE`: a write with no reader only gives `-EPIPE`.
+
+**Before later milestones:**
+- **M6:** `lseek`, `getdents64`, `fcntl`, `O_APPEND`, `mkdir`/`rmdir`, `chdir`/`getcwd`; credentials instead of protection by construction; `SIGPIPE`; TTY input; FIFOs. A process that blocks on its own pipe cannot be killed until there are signals.
+- **M7:** a sleeping lock for the file position, per-CPU or atomic counters, and a pipe read that does not count on nothing running between `peek` and `consume`.
+
+**Small issues the reviews found and we did not fix (minors):**
+- Part 1:
+  - Test gaps: `dup3(0, 64)`, an archive name whose own parent is missing (`etc/x/y` without `etc/x`), a 4094-byte archive name, a set-user-ID bit, and the errno values themselves.
+  - A name over 255 bytes gives `-ENAMETOOLONG` before the walk starts. Linux finds a missing or wrong parent first (`-ENOENT`, `-ENOTDIR`).
+- Part 2:
+  - `fstest` never passes `O_CLOEXEC` to `dup3`.
+  - `xtask/src/policy.rs` says only `Weak::upgrade` compares and exchanges a `usize`; `Arc::downgrade` does too. The entry is still safe.
+  - `kernel/src/fs/read_write.rs` cites `ksys_read` at `:554-583`; it is at `:706`.
+- Part 3:
+  - No test in the tree reaches the system-wide limits (1,024 open files, 64 pipes). The reviewer ran both in a scratch copy, and they were right.
