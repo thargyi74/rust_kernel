@@ -5,6 +5,7 @@
 pub mod core;
 pub mod idle;
 pub mod selftest;
+pub mod wait;
 
 use self::core::{current, wake_up_new_task};
 use crate::kernel::pid::{TASKLIST, alloc_pid};

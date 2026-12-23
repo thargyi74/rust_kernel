@@ -14,12 +14,13 @@ use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
-/// `:213-214`, `:264-265`, `:309`; `dup3`, `unlinkat`, `openat`, `close`
-/// and `read` at `:36`, `:48`, `:74-75`, `:82`).
+/// `:213-214`, `:264-265`, `:309`; `dup3`, `unlinkat`, `openat`, `close`,
+/// `pipe2` and `read` at `:36`, `:48`, `:74-75`, `:77`, `:82`).
 const NR_DUP3: u64 = 24;
 const NR_UNLINKAT: u64 = 35;
 const NR_OPENAT: u64 = 56;
 const NR_CLOSE: u64 = 57;
+const NR_PIPE2: u64 = 59;
 const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
@@ -31,11 +32,12 @@ const NR_CLONE: u64 = 220;
 const NR_EXECVE: u64 = 221;
 const NR_WAIT4: u64 = 260;
 
-/// Error numbers (`errno-base.h:6-28`, `errno.h:8`).
+/// Error numbers (`errno-base.h:6-36`, `errno.h:8`).
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
 pub const ENOEXEC: i64 = 8;
 pub const EBADF: i64 = 9;
+pub const EAGAIN: i64 = 11;
 pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
 pub const EEXIST: i64 = 17;
@@ -45,6 +47,7 @@ pub const EINVAL: i64 = 22;
 pub const EMFILE: i64 = 24;
 pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
+pub const EPIPE: i64 = 32;
 pub const ENAMETOOLONG: i64 = 36;
 
 /// `openat`'s flags, with arm64's values
@@ -57,6 +60,8 @@ pub const O_CREAT: u32 = 0x40;
 pub const O_EXCL: u32 = 0x80;
 pub const O_NOCTTY: u32 = 0x100;
 pub const O_TRUNC: u32 = 0x200;
+pub const O_APPEND: u32 = 0x400;
+pub const O_NONBLOCK: u32 = 0x800;
 pub const O_DIRECTORY: u32 = 0x4000;
 pub const O_LARGEFILE: u32 = 0x2_0000;
 pub const O_CLOEXEC: u32 = 0x8_0000;
@@ -305,6 +310,18 @@ pub fn unlinkat(dfd: i32, path: &[u8], flags: u32) -> i64 {
 /// `dup3(old, new, flags)`: `new`, or a negative errno.
 pub fn dup3(old: u32, new: u32, flags: u32) -> i64 {
     syscall3(NR_DUP3, old as u64, new as u64, flags as u64)
+}
+
+/// `pipe2(fds, flags)`: 0 with the read end in `fds[0]` and the write end
+/// in `fds[1]`, or a negative errno.
+pub fn pipe2(fds: &mut [i32; 2], flags: u32) -> i64 {
+    pipe2_raw(fds.as_mut_ptr() as u64, flags)
+}
+
+/// `pipe2` with any address, so a program can hand the kernel a bad one. It
+/// must not be the address of a Rust object: use [`pipe2`] for those.
+pub fn pipe2_raw(addr: u64, flags: u32) -> i64 {
+    syscall3(NR_PIPE2, addr, flags as u64, 0)
 }
 
 /// `read(fd, buf, len)`: the bytes read, 0 at the end of the file, or a

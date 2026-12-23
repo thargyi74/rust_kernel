@@ -137,6 +137,18 @@ pub const SCENARIOS: &[Scenario] = &[
                 "fstest: /tmp limits give -ENOSPC and -EFBIG OK",
                 "init: fstest[",
                 "] exited with code 0",
+                // Pipes (Review Focus 2 and 3).
+                "pipetest: pipe2 gives a read end and a write end OK",
+                "pipetest: read with a bad buffer keeps the data OK",
+                "pipetest: nonblocking empty and full OK",
+                "pipetest: EOF after the writer closes OK",
+                "pipetest: write with no reader gives -EPIPE OK",
+                "pipetest: pipe2 with a bad pointer leaks no fd OK",
+                "pipetest: pipe2 with one free slot gives -EMFILE OK",
+                "pipetest: a blocked reader wakes at EOF OK",
+                "pipetest: a blocked writer gets -EPIPE when the reader goes OK",
+                "init: pipetest[",
+                "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
                 // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
                 // other process to have made progress since the one before.
@@ -165,6 +177,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "forktest: FAIL",
                 "fstest: FAIL",
                 "cat: FAIL",
+                "pipetest: FAIL",
                 "user panic",
                 "init: FAIL",
                 "spin 1: FAIL",

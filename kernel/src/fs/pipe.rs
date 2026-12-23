@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Pipes. Linux counterpart: `fs/pipe.c`. The bytes and the rule for atomic
+//! writes are `klib::fs::pipe`; this file adds the two ends, sleeping and
+//! waking.
+//!
+//! The pipe's lock is a leaf: under it there is no user copy, no
+//! `schedule()` and no wake-up. A call that sleeps follows the steps in
+//! `kernel::sched::wait`.
+
+use crate::fs::file::get_unused_fd;
+use crate::fs::file_table::{File, FileOps};
+use crate::kernel::sched::core::{current, schedule};
+use crate::kernel::sched::wait::{WaitQueue, wake_all};
+use crate::kernel::task::{Task, TaskState};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use foundation::sync::{SpinLock, SpinLockGuard};
+use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
+use klib::fs::open::pipe2_flags;
+use klib::fs::pipe::{PIPE_BUF, PipeRing, writable_now};
+use klib::uapi::errno::{EAGAIN, EBADF, EFAULT, ENFILE, ENOMEM, EPIPE};
+
+/// The most pipes in the whole system.
+pub const PIPE_MAX: usize = 64;
+
+/// How many `Pipe`s exist. A leaf lock.
+static NR_PIPES: SpinLock<usize> = SpinLock::new(0);
+
+/// How many pipes exist in the whole system.
+pub fn nr_pipes() -> usize {
+    *NR_PIPES.lock()
+}
+
+/// How much a read copies to user memory at a time (M5 plan, Decision 11).
+const CHUNK: usize = 256;
+
+/// One pipe (Linux `struct pipe_inode_info`). Its two ends keep it alive.
+struct Pipe {
+    inner: SpinLock<PipeInner>,
+}
+
+struct PipeInner {
+    ring: PipeRing,
+    /// How many read ends and write ends are open: 1 or 0 each, as every
+    /// fd for an end shares one `File`.
+    readers: u32,
+    writers: u32,
+    /// Readers that wait for bytes, or for the last writer to go.
+    rd_wait: WaitQueue,
+    /// Writers that wait for space, or for the last reader to go.
+    wr_wait: WaitQueue,
+}
+
+impl Pipe {
+    /// A new pipe's two ends (`alloc_pipe_info`). `-ENFILE` if there are
+    /// `PIPE_MAX` pipes already, `-ENOMEM` if there is no memory.
+    fn new_ends() -> Result<(PipeReader, PipeWriter), i64> {
+        let ring = PipeRing::new().ok_or(-ENOMEM)?;
+        {
+            let mut n = NR_PIPES.lock();
+            if *n >= PIPE_MAX {
+                return Err(-ENFILE);
+            }
+            *n += 1;
+        }
+        let (rd_wait, wr_wait) = (WaitQueue::new(), WaitQueue::new());
+        let inner = PipeInner { ring, readers: 1, writers: 1, rd_wait, wr_wait };
+        let pipe = Arc::new(Pipe { inner: SpinLock::new(inner) });
+        Ok((PipeReader(pipe.clone()), PipeWriter(pipe)))
+    }
+
+    /// Sleeps on the queue that `queue` picks, until a waker of that queue,
+    /// or anything else, wakes the running task `me`. Takes the guard under
+    /// which the caller saw that it must wait. The caller checks again.
+    fn sleep(
+        &self,
+        mut inner: SpinLockGuard<'_, PipeInner>,
+        me: &Arc<Task>,
+        queue: fn(&mut PipeInner) -> &mut WaitQueue,
+    ) -> Result<(), i64> {
+        queue(&mut inner).add(me)?;
+        // A plain store: `set_current_state` would take the run-queue lock.
+        me.set_state(TaskState::Interruptible);
+        drop(inner);
+        schedule();
+        // A child's exit wakes its parent wherever it sleeps.
+        queue(&mut self.inner.lock()).remove(me);
+        Ok(())
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        *NR_PIPES.lock() -= 1;
+    }
+}
+
+/// The read end of a pipe. Its drop is the last reader's `pipe_release`.
+struct PipeReader(Arc<Pipe>);
+
+/// The write end of a pipe. Its drop is the last writer's `pipe_release`.
+struct PipeWriter(Arc<Pipe>);
+
+impl FileOps for PipeReader {
+    /// `anon_pipe_read` (`pipe.c:343-479`): the bytes that are there, up to
+    /// `count`. An empty pipe gives 0 once it has no writer; until then
+    /// the call sleeps, or gives `-EAGAIN` with `O_NONBLOCK`. Bytes that
+    /// could not be copied out stay in the pipe.
+    fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let me = current();
+        loop {
+            let inner = self.0.inner.lock();
+            if !inner.ring.is_empty() {
+                break;
+            }
+            if inner.writers == 0 {
+                return Ok(0);
+            }
+            if file.nonblock() {
+                return Err(-EAGAIN);
+            }
+            self.0.sleep(inner, &me, |p| &mut p.rd_wait)?;
+        }
+        let mut stage = [0; CHUNK];
+        let mut done = 0;
+        while done < count {
+            let n = self.0.inner.lock().ring.peek(&mut stage[..(count - done).min(CHUNK)]);
+            if n == 0 {
+                break;
+            }
+            // `sys_read` checked the whole range, so this does not wrap.
+            if copy_to_user(UserPtr(buf.0 + done as u64), &stage[..n]).is_err() {
+                return if done > 0 { Ok(done) } else { Err(-EFAULT) };
+            }
+            let writers = {
+                let mut inner = self.0.inner.lock();
+                // Still the same bytes: nothing ran since the peek (one
+                // CPU, and the copy does not sleep).
+                inner.ring.consume(n);
+                // Any space at all may be what a writer waits for.
+                inner.wr_wait.take()
+            };
+            wake_all(writers);
+            done += n;
+        }
+        Ok(done)
+    }
+
+    fn write(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
+        Err(-EBADF)
+    }
+}
+
+impl FileOps for PipeWriter {
+    fn read(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
+        Err(-EBADF)
+    }
+
+    /// `anon_pipe_write` (`pipe.c:507-676`): all `count` bytes, sleeping
+    /// while the pipe is full. It ends early when the last reader goes, when
+    /// a piece cannot be copied in, or with `O_NONBLOCK` when the pipe is
+    /// full; then it returns the bytes written before that, or `-EPIPE`,
+    /// `-EFAULT` or `-EAGAIN` if there are none. (Linux also sends
+    /// `SIGPIPE`; we have no signals yet.)
+    fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+        let me = current();
+        let mut stage = [0; PIPE_BUF];
+        let mut done = 0;
+        let end = |done: usize, e: i64| if done > 0 { Ok(done) } else { Err(e) };
+        while done < count {
+            let piece = &mut stage[..(count - done).min(PIPE_BUF)];
+            // `sys_write` checked the whole range, so this does not wrap.
+            if copy_from_user(piece, UserPtr(buf.0 + done as u64)).is_err() {
+                return end(done, -EFAULT);
+            }
+            let mut rest = &piece[..];
+            while !rest.is_empty() {
+                let mut inner = self.0.inner.lock();
+                if inner.readers == 0 {
+                    return end(done, -EPIPE);
+                }
+                let n = writable_now(inner.ring.space(), rest.len(), count);
+                if n == 0 {
+                    if file.nonblock() {
+                        return end(done, -EAGAIN);
+                    }
+                    if let Err(e) = self.0.sleep(inner, &me, |p| &mut p.wr_wait) {
+                        return end(done, e);
+                    }
+                    continue;
+                }
+                inner.ring.push(&rest[..n]);
+                let readers = inner.rd_wait.take();
+                drop(inner);
+                wake_all(readers);
+                rest = &rest[n..];
+                done += n;
+            }
+        }
+        Ok(done)
+    }
+}
+
+impl Drop for PipeReader {
+    /// Writers that sleep will never have space: they get `-EPIPE`
+    /// (`pipe_release`, `pipe.c:808-829`).
+    fn drop(&mut self) {
+        let writers = {
+            let mut inner = self.0.inner.lock();
+            inner.readers -= 1;
+            inner.wr_wait.take()
+        };
+        wake_all(writers);
+    }
+}
+
+impl Drop for PipeWriter {
+    /// Readers that sleep will never have more bytes: they get EOF.
+    fn drop(&mut self) {
+        let readers = {
+            let mut inner = self.0.inner.lock();
+            inner.writers -= 1;
+            inner.rd_wait.take()
+        };
+        wake_all(readers);
+    }
+}
+
+/// `pipe2(fildes, flags)` (`do_pipe2`, `pipe.c:1115-1140`): makes a pipe,
+/// and writes the fds of its read end and its write end to `fildes`. A call
+/// that fails takes no fd: every step before the two `install`s gives back
+/// what it took when it is dropped.
+pub fn sys_pipe2(fildes: u64, flags: i32) -> i64 {
+    match do_pipe2(fildes, flags) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn do_pipe2(fildes: u64, flags: i32) -> Result<(), i64> {
+    let flags = pipe2_flags(flags)?;
+    let r = get_unused_fd()?;
+    let w = get_unused_fd()?;
+    let (reader, writer) = Pipe::new_ends()?;
+    let reader = File::new(Box::new(reader), true, false, flags.nonblock, None)?;
+    let writer = File::new(Box::new(writer), false, true, flags.nonblock, None)?;
+    let mut fds = [0; 8];
+    fds[..4].copy_from_slice(&(r.fd() as i32).to_le_bytes());
+    fds[4..].copy_from_slice(&(w.fd() as i32).to_le_bytes());
+    copy_to_user(UserPtr(fildes), &fds).map_err(|_| -EFAULT)?;
+    r.install(reader, flags.cloexec);
+    w.install(writer, flags.cloexec);
+    Ok(())
+}

@@ -45,3 +45,8 @@ bench = false
 name = "cat"
 test = false
 bench = false
+
+[[bin]]
+name = "pipetest"
+test = false
+bench = false

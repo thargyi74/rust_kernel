@@ -10,6 +10,7 @@ pub mod file_table;
 pub mod inode;
 pub mod namei;
 pub mod open;
+pub mod pipe;
 pub mod ramfs;
 pub mod read_write;
 pub mod selftest;
