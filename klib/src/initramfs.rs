@@ -202,6 +202,8 @@ pub enum NodeKind<'a> {
     File(&'a [u8]),
     /// `dev/console`, the one device.
     Console,
+    /// One more name of a file: its index in `validate`'s result.
+    Link(usize),
 }
 
 /// A checked entry.
@@ -211,6 +213,8 @@ pub struct Node<'a> {
     pub path: &'a [u8],
     /// The permission bits, `mode & 0o7777`.
     pub perm: u32,
+    /// How many names the file has. Not checked for a directory.
+    pub nlink: u32,
     pub kind: NodeKind<'a>,
 }
 
@@ -225,7 +229,8 @@ pub enum UnpackError {
     Unsupported { offset: usize, mode: u32 },
     BodyOnNonFile { offset: usize },
     BadDevice { offset: usize },
-    HardLink { offset: usize },
+    /// The names of one file do not fit together, or some are missing.
+    BadLink { offset: usize },
     /// More than `MAX_ENTRIES`.
     TooMany,
     /// More than `MAX_DEPTH`.
@@ -243,7 +248,7 @@ impl fmt::Display for UnpackError {
             Unsupported { offset, mode } => write!(f, "Unsupported mode {mode:#o} at byte {offset}"),
             BodyOnNonFile { offset } => write!(f, "BodyOnNonFile at byte {offset}"),
             BadDevice { offset } => write!(f, "BadDevice at byte {offset}"),
-            HardLink { offset } => write!(f, "HardLink at byte {offset}"),
+            BadLink { offset } => write!(f, "BadLink at byte {offset}"),
             TooMany => write!(f, "TooMany: over {MAX_ENTRIES} entries"),
             TooDeep { offset } => write!(f, "TooDeep at byte {offset}"),
         }
@@ -253,18 +258,60 @@ impl fmt::Display for UnpackError {
 /// Checks every entry of `archive` and says what it makes, in order. Each
 /// entry's parent comes before it. Stricter than Linux, which makes what
 /// it can and skips the rest (`do_name`, `initramfs.c:370-425`): only
-/// directories, regular files with one name, and the console.
+/// directories, regular files and the console.
+///
+/// A file with several names has one entry for each. They have the same
+/// inode number, and the first one holds the data (`maybe_link`,
+/// `initramfs.c:355-365`).
 pub fn validate(archive: &[u8]) -> Result<Vec<Node<'_>>, UnpackError> {
-    let mut nodes = Vec::new();
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut seen: Vec<Entry> = Vec::new();
     for entry in entries(archive) {
         let entry = entry.map_err(UnpackError::Cpio)?;
         if nodes.len() == MAX_ENTRIES {
             return Err(UnpackError::TooMany);
         }
-        let node = check_entry(&nodes, &entry)?;
+        let mut node = check_entry(&nodes, &entry)?;
+        if let Some(first) = check_link(&seen, &entry)? {
+            node.kind = NodeKind::Link(first);
+        }
         nodes.push(node);
+        seen.push(entry);
     }
-    Ok(nodes)
+    // `check_link` refused every name too many.
+    let names = |e: &Entry| seen.iter().filter(|other| same_file(e, other)).count();
+    match seen.iter().find(|e| is_linked(e) && names(e) != e.nlink as usize) {
+        Some(first) => Err(UnpackError::BadLink { offset: first.offset }),
+        None => Ok(nodes),
+    }
+}
+
+/// Whether `e` says that it is one of several names. A directory's `nlink`
+/// counts something else.
+fn is_linked(e: &Entry) -> bool {
+    e.nlink >= 2 && e.mode & !PERM_BITS != S_IFDIR
+}
+
+fn same_file(a: &Entry, b: &Entry) -> bool {
+    (a.dev_major, a.dev_minor, a.ino) == (b.dev_major, b.dev_minor, b.ino)
+}
+
+/// The index of the entry that `entry` is one more name for, if there is
+/// one in `before`. Inode numbers matter only where a linked file is
+/// involved, so an archive whose numbers are all 0 is fine.
+fn check_link(before: &[Entry], entry: &Entry) -> Result<Option<usize>, UnpackError> {
+    let bad = Err(UnpackError::BadLink { offset: entry.offset });
+    if is_linked(entry) && entry.mode & !PERM_BITS != S_IFREG {
+        return bad;
+    }
+    let mut names = before.iter().enumerate().filter(|(_, e)| same_file(e, entry) && (is_linked(e) || is_linked(entry)));
+    let Some((index, first)) = names.next() else { return Ok(None) };
+    let facts = |e: &Entry| (e.mode, e.uid, e.gid, e.nlink);
+    // `first` is one name, `names` holds the others in front of this one.
+    if facts(first) != facts(entry) || !entry.data.is_empty() || names.count() + 2 > entry.nlink as usize {
+        return bad;
+    }
+    Ok(Some(index))
 }
 
 /// What `entry` makes, after the entries in `before`.
@@ -293,7 +340,6 @@ fn check_entry<'a>(before: &[Node<'a>], entry: &Entry<'a>) -> Result<Node<'a>, U
     let perm = mode & PERM_BITS;
     // All the bits above the permissions, so a stray high bit is refused.
     let kind = match mode & !PERM_BITS {
-        S_IFREG if entry.nlink > 1 => return Err(UnpackError::HardLink { offset }),
         S_IFREG => NodeKind::File(entry.data),
         S_IFDIR | S_IFCHR if !entry.data.is_empty() => return Err(UnpackError::BodyOnNonFile { offset }),
         S_IFDIR => NodeKind::Dir,
@@ -301,7 +347,7 @@ fn check_entry<'a>(before: &[Node<'a>], entry: &Entry<'a>) -> Result<Node<'a>, U
         S_IFCHR => return Err(UnpackError::BadDevice { offset }),
         _ => return Err(UnpackError::Unsupported { offset, mode }),
     };
-    Ok(Node { path, perm, kind })
+    Ok(Node { path, perm, nlink: entry.nlink, kind })
 }
 
 #[cfg(test)]
@@ -317,8 +363,13 @@ mod tests {
     const CHR: u32 = 0o020_600;
 
     /// The header fields that tests change, by their place in the header.
+    const INO: usize = 0;
+    const UID: usize = 2;
+    const GID: usize = 3;
     const NLINK: usize = 4;
     const FILESIZE: usize = 6;
+    const DEV_MAJOR: usize = 7;
+    const DEV_MINOR: usize = 8;
     const RDEV_MAJOR: usize = 9;
     const RDEV_MINOR: usize = 10;
     const NAMESIZE: usize = 11;
@@ -585,7 +636,10 @@ mod tests {
             Raw::new("tmp", 0o041_777, b"").set(NLINK, 2),
             Raw::new("init", 0o100_755, b"elf"),
         ]);
-        let node = |path, perm, kind| Node { path, perm, kind };
+        let node = |path, perm, kind| {
+            let nlink = if kind == NodeKind::Dir { 2 } else { 1 };
+            Node { path, perm, nlink, kind }
+        };
         assert_eq!(
             validate(&a),
             Ok(vec![
@@ -672,9 +726,72 @@ mod tests {
         }
     }
 
+    /// One of `nlink` names of the file with inode number 7.
+    fn link(name: &str, nlink: u32, data: &[u8]) -> Raw {
+        Raw::new(name, REG, data).set(INO, 7).set(NLINK, nlink)
+    }
+
     #[test]
-    fn rejects_hard_link() {
-        refuses(&[file("x")], file("y").set(NLINK, 2), |offset| UnpackError::HardLink { offset });
+    fn links_point_at_the_first_name() {
+        let a = archive(&[
+            file("other"),
+            link("a", 3, b"data"),
+            link("b", 3, b""),
+            file("between"),
+            link("c", 3, b""),
+            // The same number on another device is another file.
+            link("d", 2, b"two").set(DEV_MINOR, 1),
+            link("e", 2, b"").set(DEV_MINOR, 1),
+            link("f", 2, b"").set(DEV_MAJOR, 1),
+            link("g", 2, b"").set(DEV_MAJOR, 1),
+        ]);
+        let other = (1, NodeKind::File(b"data"));
+        let want = [
+            other,
+            (3, NodeKind::File(b"data")),
+            (3, NodeKind::Link(1)),
+            other,
+            (3, NodeKind::Link(1)),
+            (2, NodeKind::File(b"two")),
+            (2, NodeKind::Link(5)),
+            (2, NodeKind::File(b"")),
+            (2, NodeKind::Link(7)),
+        ];
+        let kinds: Vec<_> = validate(&a).unwrap().iter().map(|n| (n.nlink, n.kind)).collect();
+        assert_eq!(kinds, want);
+    }
+
+    #[test]
+    fn bad_links_are_refused() {
+        // The error is at the entry after `good`. (The first names alone
+        // are no good archive, because names are missing.)
+        let bad = |good: &[Raw], bad: Raw| {
+            let offset = concat(good).len();
+            let a = archive(&[good, &[bad]].concat());
+            assert_eq!(validate(&a), Err(UnpackError::BadLink { offset }));
+        };
+        let first = link("a", 2, b"data");
+        bad(&[first.clone()], link("b", 2, b"data"));
+        bad(&[first.clone()], Raw::new("b", 0o100_755, b"").set(INO, 7).set(NLINK, 2));
+        bad(&[first.clone()], link("b", 2, b"").set(UID, 1));
+        bad(&[first.clone()], link("b", 2, b"").set(GID, 1));
+        bad(&[first.clone()], link("b", 3, b""));
+        bad(&[first.clone()], link("b", 1, b""));
+        bad(&[link("a", 1, b"data")], link("b", 2, b""));
+        bad(&[first.clone(), link("b", 2, b"")], link("c", 2, b""));
+        // Only regular files can have two names.
+        let dir_7 = dir("d").set(INO, 7);
+        bad(&[first.clone()], dir_7.clone());
+        bad(&[dir_7], first.clone());
+        bad(&[dir("dev"), first], device("dev/console", 5, 1).set(INO, 7).set(NLINK, 2));
+        bad(&[dir("dev")], device("dev/console", 5, 1).set(NLINK, 2));
+
+        // Missing names: the error is at the first one.
+        let offset = concat(&[file("x")]).len();
+        let missing = [file("x"), link("a", 3, b"data"), link("b", 3, b""), file("y")];
+        assert_eq!(validate(&archive(&missing)), Err(UnpackError::BadLink { offset }));
+        assert_eq!(validate(&archive(&missing[..2])), Err(UnpackError::BadLink { offset }));
+        assert_eq!(validate(&archive(&[link("a", u32::MAX, b"")])), Err(UnpackError::BadLink { offset: 0 }));
     }
 
     #[test]

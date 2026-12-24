@@ -13,7 +13,7 @@ const S_IFCHR: u32 = 0o020_000;
 /// An archive being written.
 pub struct Writer {
     out: Vec<u8>,
-    /// How many entries there are: the last one's inode number.
+    /// The last inode number given out.
     ino: u32,
 }
 
@@ -30,6 +30,19 @@ impl Writer {
     /// A regular file holding `data`.
     pub fn file(&mut self, name: &str, perm: u32, data: &[u8]) {
         self.entry(name, S_IFREG | perm, 1, (0, 0), data);
+    }
+
+    /// A regular file with several names (hard links). The first entry
+    /// holds `data` and the others are empty, as `klib` wants it. Linux's
+    /// tool gives the data to the last one (`gen_init_cpio.c:416-423`), and
+    /// its kernel takes both.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 18 of the M6 plan uses it"))]
+    pub fn linked_file(&mut self, names: &[&str], perm: u32, data: &[u8]) {
+        self.ino += 1;
+        for (i, name) in names.iter().enumerate() {
+            let data = if i == 0 { data } else { b"" };
+            self.raw(self.ino, name, S_IFREG | perm, names.len() as u32, (0, 0), data);
+        }
     }
 
     /// A character device.
@@ -75,7 +88,7 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use klib::initramfs::{Entry, entries};
+    use klib::initramfs::{Entry, NodeKind, entries, validate};
 
     fn sample() -> Vec<u8> {
         let mut w = Writer::new();
@@ -111,6 +124,31 @@ mod tests {
                 entry(0, 1, S_IFDIR | 0o755, 2, b"etc", b""),
                 entry(116, 2, S_IFREG | 0o644, 1, b"etc/message", b"hello"),
                 Entry { rdev_major: 5, rdev_minor: 1, ..entry(248, 3, S_IFCHR | 0o600, 1, b"etc/console", b"") },
+            ]
+        );
+    }
+
+    #[test]
+    fn linked_files_round_trip_through_klib() {
+        let mut w = Writer::new();
+        w.dir("bin", 0o755);
+        w.linked_file(&["bin/busybox", "bin/sh", "bin/ls"], 0o755, b"program");
+        w.linked_file(&["one"], 0o644, b"1");
+        w.file("two", 0o644, b"2");
+        let archive = w.finish();
+        let seen: Vec<_> = entries(&archive).map(|e| e.unwrap()).map(|e| (e.ino, e.nlink, e.data)).collect();
+        let program = &b"program"[..];
+        assert_eq!(seen, [(1, 2, &b""[..]), (2, 3, program), (2, 3, b""), (2, 3, b""), (3, 1, b"1"), (4, 1, b"2")]);
+        let kinds: Vec<_> = validate(&archive).unwrap().iter().map(|n| (n.path, n.perm, n.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (&b"bin"[..], 0o755, NodeKind::Dir),
+                (b"bin/busybox", 0o755, NodeKind::File(program)),
+                (b"bin/sh", 0o755, NodeKind::Link(1)),
+                (b"bin/ls", 0o755, NodeKind::Link(1)),
+                (b"one", 0o644, NodeKind::File(b"1")),
+                (b"two", 0o644, NodeKind::File(b"2")),
             ]
         );
     }

@@ -15,6 +15,7 @@ pub mod fdt;
 pub mod fs;
 pub mod initramfs;
 pub mod mm;
+pub mod params;
 pub mod prandom;
 pub mod process;
 pub mod sched;

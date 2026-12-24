@@ -38,6 +38,7 @@ pub fn populate_rootfs() {
             NodeKind::File(data) => {
                 Arc::new(Inode { mode: S_IFREG | node.perm, kind: InodeKind::File(FileData::Archive(data)) })
             }
+            NodeKind::Link(_) => panic!("initramfs: hard links are not supported yet"),
             NodeKind::Console => {
                 Arc::new(Inode { mode: S_IFCHR | node.perm, kind: InodeKind::CharDev { major: 5, minor: 1 } })
             }
