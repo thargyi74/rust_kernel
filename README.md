@@ -169,6 +169,69 @@ cargo xtask test 2>&1 | tee "$HOME/oakar-test.log"
 
 Look for a successful exit and the final line `xtask: all checks passed`. For an interactive boot, run `cargo xtask run`. The current guest uses one emulated Cortex-A72, 512 MiB RAM and a serial console. The normal boot runs its checks and powers off.
 
+### 5. Connect the Mac over SSH
+
+Code is written on the Mac, and every build and test runs on the PC. With SSH, the Mac can send its source to Ubuntu and start the tests there. Do this once. It needs Windows 11 22H2 or newer, and both computers on the same private network.
+
+**On the Mac**, make a key for this one purpose. Copy the line that the last command prints.
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/oakar_pc
+ssh-add --apple-use-keychain ~/.ssh/oakar_pc
+cat ~/.ssh/oakar_pc.pub
+```
+
+**In Ubuntu**, install the SSH server on port 2222. It accepts keys only, no passwords. Put the copied line in place of `PASTE THE LINE HERE`.
+
+```bash
+sudo apt install -y openssh-server rsync python3
+printf 'Port 2222\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' |
+  sudo tee /etc/ssh/sshd_config.d/10-oakar.conf
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+echo 'PASTE THE LINE HERE' >> ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+whoami
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Keep the last two results: your Ubuntu user name, and the server's fingerprint.
+
+**In Windows**, add these lines to the file `.wslconfig` in your user folder (`notepad "$env:USERPROFILE\.wslconfig"`). They turn on [mirrored networking](https://learn.microsoft.com/en-us/windows/wsl/networking#mirrored-mode-networking), so that the Mac can reach Ubuntu.
+
+```ini
+[wsl2]
+networkingMode=mirrored
+```
+
+Then, in PowerShell as Administrator, open the port and restart WSL. `ipconfig` shows the PC's IPv4 address.
+
+```powershell
+New-NetFirewallHyperVRule -Name "Oakar-SSH" -DisplayName "Oakar SSH" -Direction Inbound -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts 2222
+wsl --shutdown
+ipconfig
+```
+
+Open Ubuntu again and **keep its window open** while you work, because WSL stops when it is idle. `ss -ltn` should list port 2222. Never forward this port to the internet in your router.
+
+**On the Mac**, add this to `~/.ssh/config`, with your own address and user name. Keep them out of this repository, because it is public.
+
+```
+Host oakar-pc
+    HostName <the PC's IPv4 address>
+    Port 2222
+    User <your Ubuntu user name>
+    IdentityFile ~/.ssh/oakar_pc
+    IdentitiesOnly yes
+```
+
+Now test it from the Mac. The first time, compare the fingerprint with the one from Ubuntu before you answer `yes`.
+
+```sh
+ssh oakar-pc '. "$HOME/.cargo/env" && uname -sm && rustc --version && qemu-system-aarch64 --version'
+```
+
+The tests run in `~/oakar-work` on the PC. That folder is a copy of the Mac's source. Don't edit files there: the next run replaces them.
+
 ### Optional Linux reference
 
 Only source study needs `reference/linux`. Git ignores that folder. The build and tests use the fixtures included in the project.

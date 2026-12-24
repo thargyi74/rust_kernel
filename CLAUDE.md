@@ -11,7 +11,13 @@
 - All `unsafe` code lives in `foundation`. Every other crate has `#![forbid(unsafe_code)]`, except `vmlinux`, whose one-line entry glue needs `#[unsafe(no_mangle)]`.
 - No crates.io crates, only `core` and `alloc`. `cargo xtask test` checks this.
 - The license is GPL-2.0-only. Every `.rs` file starts with the SPDX line and names its Linux counterpart.
-- Run `. "$HOME/.cargo/env"` first in every shell.
+- Run `. "$HOME/.cargo/env"` first in every shell on the PC.
+
+**Machines (the user's permanent policy, 2026-12-24)**
+- **MacBook: development only.** Write and review source, keep the documents, commit, prepare source archives. Never run `cargo` or QEMU here, not even for a quick check.
+- **Windows PC: the testing laboratory** (Ubuntu under WSL 2). Every build, unit test, QEMU run, benchmark and experiment runs there. Never edit source there.
+- Claude's session runs on the Mac and starts the commands on the PC over SSH, with the name `oakar-pc` (setup: `README.md`, "Connect the Mac over SSH").
+- If the PC does not answer, report the open checks and leave them open.
 
 **Git**
 - Never edit or commit anything under `reference/`.
@@ -77,8 +83,8 @@ Every milestone goes through the steps below. Each step is its own fresh session
 - M6 step 2, Plan, written (2026-12-24). The plan is `docs/superpowers/plans/2026-12-24-m6-busybox.md`: 23 tasks in 6 parts. It has 24 "Proposed by Claude" decisions that wait for the user's review.
 - M6 step 3, Build Part 1 (Tasks 1–5): done and reviewed (2026-12-24, `a8928bc..13109f0`), pushed (2026-12-24). The signal state, the signal frame, the line discipline, the memory-area and `mmap` rules, static PIE in the ELF parser, hard links, the boot command line and the system-call names are in `klib`. The fresh Opus reviewer found no Critical or Important issues. Two of its minors (test gaps in the line discipline) were raised to Important and fixed: three new tests, each seen to fail with a mutation. 5 minors are deferred in the ledger `.superpowers/sdd/2026-12-24-m6-busybox/progress.md` (git-ignored; keep it until Part 6's review), with notes for Tasks 7, 10 and 16.
 - The user reviewed the M6 plan's 24 "Proposed by Claude" decisions on 2026-12-24: 21 accepted; 2 (check Alpine's signature), 4 (a memory reserve that can be changed) and 16 (`writev` to a pipe is atomic up to 4,096 bytes) revised, and the plan is updated. Part 1 needs no change.
-- **From 2026-12-24, builds, tests, QEMU and benchmarks run only on the user's Windows PC (Ubuntu under WSL 2), never on the Mac.** Without the PC, report the open checks and leave them open.
-- **Next: on the PC, the plan's section "Before Part 2: move to the test PC". Then M6 step 3, Build Part 2 (Tasks 6–9), also on the PC.**
+- The user chose on 2026-12-24 how the two machines work together: code on the Mac, tests on the PC over SSH (see "Machines"). The SSH connection is not set up or tested yet.
+- **Next: the user sets up SSH (`README.md`, "Windows PC setup"). Then, in a fresh session on the Mac: the plan's section "Before Part 2: connect the test PC", and M6 step 3, Build Part 2 (Tasks 6–9).**
 
 **Redox side step, outside the milestone cycle — done on 2026-11-27.** The release comparison and its two open questions are in [the Redox overview](docs/study/redox-overview.md). The prerequisite for the M3 study is complete.
 - **When:** after M2 closes, before the M3 study (the user chose this on 2026-11-27). The M2 Close session should end by reminding the user to start the Redox session next. If a session is asked for the M3 study while this side step is still open, it should remind the user first.
