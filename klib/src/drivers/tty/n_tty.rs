@@ -726,6 +726,43 @@ mod tests {
         assert_eq!(line(&mut t).unwrap(), "two\n");
     }
 
+    /// A line end that a flush forgets would cut a later line in two, when
+    /// the ring comes around to its place.
+    #[test]
+    fn a_flush_forgets_the_line_ends() {
+        for keys in [&b"a\rb\r\x04c\x03"[..], b"a\rb\r\x04c"] {
+            let mut t = tty();
+            type_in(&mut t, keys);
+            t.flush_input();
+            let long = [&[b'x'; 1000][..], b"\n"].concat();
+            for round in 0..5 {
+                type_in(&mut t, &long);
+                assert_eq!(read(&mut t, 8192).unwrap(), long, "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn signals_work_in_raw_mode_too() {
+        let mut t = tty();
+        lflag(&mut t, ICANON | ECHO, 0);
+        assert_eq!(type_in(&mut t, b"ab\x03"), (Vec::new(), alloc::vec![2]));
+        assert_eq!(line(&mut t), None, "the input is emptied");
+        assert_eq!(type_in(&mut t, b"\x1c\x1ac").1, [3, 20]);
+        assert_eq!(line(&mut t).unwrap(), "c");
+    }
+
+    /// In raw mode there is no line to finish, so a full buffer keeps every
+    /// byte it has and drops the new ones.
+    #[test]
+    fn a_full_raw_buffer_keeps_what_it_has() {
+        let mut t = tty();
+        lflag(&mut t, ICANON | ECHO | ISIG, 0);
+        let keys: Vec<u8> = (0..5000).map(|i| b'a' + (i % 26) as u8).collect();
+        type_in(&mut t, &keys);
+        assert_eq!(read(&mut t, 8192).unwrap(), keys[..4095]);
+    }
+
     #[test]
     fn counters_wrap() {
         let mut t = tty();
