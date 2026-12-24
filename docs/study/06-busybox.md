@@ -63,12 +63,17 @@ I made one call at a time fail with `-ENOSYS` (`strace -e inject=…`) and ran t
 | `fcntl` | `echo x > file` fails |
 | `dup3`, `pipe2` | Pipes and redirection fail |
 | `wait4` | Output in the wrong order, wrong exit status |
-| `rt_sigreturn` | The shell stops after its first `SIGCHLD` |
+| `rt_sigreturn` | The shell is lost after its first `SIGCHLD`: it ended in my run, and called `rt_sigreturn` again and again in the review's run |
 | `writev` | `ls` output, the prompt and error messages are lost |
-| `getuid` | Everything ran, but one write to `/tmp` printed `Permission denied` |
+| `getuid` | Everything ran, but one write to `/tmp` printed `Permission denied`. The review's run, with another script, did not show this. The reason is not known |
 | `ppoll` | Works, but prints `poll: Function not implemented` at each prompt |
 | `ioctl` | Works. The shell stops editing lines itself and reads whole lines |
 | `brk`, `munmap`, `sendfile`, `uname`, `getpid`, `getppid`, `set_tid_address`, `rt_sigaction`, `rt_sigprocmask`, `nanosleep` + `geteuid` | The commands still work |
+
+Two details of the flags, from the traces:
+
+- With a controlling terminal, the shell calls `wait4` with `WUNTRACED` (`strace` prints `WSTOPPED`, the same bit), alone or with `WNOHANG` (`include/uapi/linux/wait.h:5-7`). Our [`sys_wait4`](../../kernel/src/kernel/exit.rs) refuses that bit today, and the shell then reports exit status 255 for every command.
+- For a redirection the shell calls `fcntl(fd, F_DUPFD_CLOEXEC, 10)`: a copy of the fd, at number 10 or higher. It also uses `F_SETFD`.
 
 ### Five results that change the design
 
@@ -128,6 +133,8 @@ new sp ─► └─────────────────────
 
 **The way back.** The return function calls `rt_sigreturn`. The kernel reads the whole frame back: the mask, all registers, and the FP state (`arch/arm64/kernel/signal.c:1132-1169`, `arch/arm64/kernel/signal.c:1019-1078`).
 
+**It must not lose `x0`.** A signal can arrive just after a call succeeded. In my trace `SIGCHLD` came after a `wait4` that returned PID 357, and `rt_sigreturn` "returned" 357 too. So Linux returns the restored `x0` as the result of `rt_sigreturn`. It also forgets that this was a system call, so an old `x0` that looks like a restart code starts nothing (`arch/arm64/kernel/signal.c:1038-1041`).
+
 **This is the most dangerous call in M6.** The frame is user memory, so the program can write anything in it, `pstate` included. `pstate` says which exception level `eret` returns to. A kernel that trusts it gives EL1 to any program. Linux checks it in `valid_user_regs`: the mode must be EL0, 64-bit, with interrupts not masked (`arch/arm64/kernel/ptrace.c:2548-2564`).
 
 ### 3. Restarting a system call
@@ -135,7 +142,7 @@ new sp ─► └─────────────────────
 A signal wakes `read` in the middle of its sleep. What should `read` return?
 
 1. The sleeping call returns an internal code: `-ERESTARTSYS` (`read`, `wait4`) or `-ERESTARTNOHAND` (`ppoll`, `rt_sigsuspend`).
-2. `arch_do_signal_or_restart` sees it. It puts back the old `x0` and moves `pc` back by 4 bytes, onto the `svc` (`arch/arm64/kernel/signal.c:1632-1701`).
+2. `arch_do_signal_or_restart` sees it. It puts back the old `x0` and moves `pc` back by 4 bytes, onto the `svc` (`arch/arm64/kernel/signal.c:1632-1701`). This happens before the frame is built, so the frame holds the right values.
 3. No handler runs → the call simply runs again. The program sees nothing.
 4. A handler runs → `-EINTR`, unless the code was `-ERESTARTSYS` and the handler has `SA_RESTART`.
 5. `nanosleep` uses `-ERESTART_RESTARTBLOCK`, because running it again would sleep the full time again. `restart_syscall` continues it (`kernel/time/hrtimer.c:2427-2460`, `kernel/signal.c:3245-3249`). In my traces this happened only after Ctrl-Z and `fg`.
@@ -179,6 +186,10 @@ The settings live in `struct termios`: four flag words and an array of control c
 There are 32 registers of 16 bytes, plus `FPSR` and `FPCR`: 528 bytes in all (`arch/arm64/include/uapi/asm/ptrace.h:95-100`). Linux's kernel code does not use them, so they can stay in the CPU during a system call.
 
 `fpsimd_thread_switch` saves the old task's registers. It does not load the new ones. It sets `TIF_FOREIGN_FPSTATE`, and the load happens just before the return to user mode, if the registers belong to someone else (`arch/arm64/kernel/fpsimd.c:1580-1612`, `arch/arm64/kernel/fpsimd.c:1764-1798`). `exec` clears them, so a new program cannot see the old one's data (`arch/arm64/kernel/fpsimd.c:1649-1692`).
+
+`fork` and `vfork` do **not** clear them. `arch_dup_task_struct` saves the parent's live registers first, so the child starts with a copy (`arch/arm64/kernel/process.c:349-362`).
+
+The signal frame uses another order: `fpsr` and `fpcr` come before the 32 registers there, and after them in the task (`arch/arm64/include/uapi/asm/sigcontext.h:77-82`). A plain copy of the 528 bytes would be wrong.
 
 ### 8. Memory calls and the static PIE
 
@@ -224,9 +235,11 @@ Busybox needs one name per command (`/bin/sh`, `/bin/ls`, …). In a cpio archiv
 | Read the frame, change state step by step | Copy the whole frame in, check it, then change the state all at once | Simpler to reason about; a bad frame changes nothing |
 | vDSO return function | The program must give `SA_RESTORER`. If it sets a handler without it, `rt_sigaction` returns `-EINVAL` | No vDSO. A clear error at once |
 | A fault kills (our M4 way) | A fault sends a forced signal. The default still prints our report and kills. EL0 `brk` gives `SIGTRAP` | Programs can catch `SIGSEGV`; the M4 list asked for this |
-| FP state loaded late | At a switch between tasks: save the old, load the new, for user tasks only. `exec` and new processes start with zeros | 528 bytes is cheap on one CPU. The late load can come with M7, after measuring |
+| FP state loaded late | At a switch between tasks: save the old, load the new, for user tasks only. A child of `fork` or `vfork` gets its own copy of the parent's live registers. Only a successful `exec` starts with zeros | 528 bytes is cheap on one CPU. The late load can come with M7, after measuring |
+| `rt_sigreturn` returns the restored `x0` | The same: the hook returns the restored `x0`, because [`el0_svc`](../../foundation/src/arch/aarch64/traps.rs) always writes the result there. The saved call number is cleared, so nothing restarts | Returning 0 would lose the result of the interrupted call |
+| `wait4` reports stopped children with `WUNTRACED` | Accept the flag, but report only exits: no child can stop yet. Other unknown flags still give `-EINVAL` | The shell always passes it with a terminal (question 1) |
 | `CPACR_EL1` | Turn FP on for EL0. The kernel stays soft-float; only the save and load code in `foundation` uses the registers | A small test shows that `global_asm!` with `.arch_extension simd` builds for our soft-float target |
-| `mm_struct` with a reference count | `Task.mm` becomes a shared pointer to a locked `AddressSpace`. A `vfork` child holds a second reference | `vfork` is the normal way to start a command. No page is copied |
+| `mm_struct` with a reference count | `Task.mm` becomes a shared pointer to a locked `AddressSpace`. A `vfork` child holds a second reference. The parent is woken once, by a **successful** `exec` or by the child's exit, a kill included. A failed `exec` wakes nobody | `vfork` is the normal way to start a command. No page is copied |
 | VMA tree with split and merge | `VmaSet` learns to remove a range, cutting areas in two. The table gets `unmap`, with a TLB flush. `PROT_NONE` areas can exist | Needed by `munmap` and `MAP_FIXED`. The set logic is pure |
 | `mmap` | Only private memory without a file. W+X gives `-EACCES`; Linux allows it | It keeps our W^X rule |
 | `brk` | A real one, though busybox can live without it | It is small, and other C libraries need it |
@@ -235,7 +248,7 @@ Busybox needs one name per command (`/bin/sh`, `/bin/ls`, …). In a cpio archiv
 | `n_tty` | A pure state machine in `klib`: one byte in; out come echo bytes, a signal, "line ready". Line mode and raw mode, echo, erase, `ISIG`, `VMIN`/`VTIME` 1/0 only | Terminal bugs are hard to see in QEMU and easy to test on the Mac |
 | All of `termios` | Accept the default flags and the ones the shell changes. Store the others, but do nothing | The shell writes back what it read |
 | `poll_wait` on each file | `FileOps` gets `poll` with a wait queue. `ppoll` puts the task on all queues, plus a timeout | We have wait queues from M5. The timeout and `nanosleep` need a list of sleepers that the 250 Hz tick checks |
-| 64 KiB fixed stack area (ours) | 8 MiB, as Linux's default limit. Pages still come on demand | Each signal frame takes 4.7 KB |
+| 64 KiB fixed stack area (ours) | 8 MiB, as Linux's default limit. Pages still come on demand. The limit for arguments stays 32 KiB: it must no longer follow the stack size | Each signal frame takes 4.7 KB |
 | Unknown calls | Print the name from `syscall.tbl`, once per number | Busybox repeats `sendfile`; the log must not fill the screen |
 | `sendfile` | Not now | `cat` falls back to `read` and `write` |
 
@@ -245,16 +258,25 @@ Busybox needs one name per command (`/bin/sh`, `/bin/ls`, …). In a cpio archiv
 
 The project's long-term goal is to stop known kinds of attacks. M6 opens three doors, and one stays closed:
 
-- **`rt_sigreturn`**: a forged frame. Force `pstate`; check `sp`, sizes and record types. Test it with a program that writes a bad frame and must not get EL1.
+- **`rt_sigreturn`**: a forged frame. Force `pstate`; check `sp`, sizes and record types. Take only the condition flags from the user's `pstate`. Refuse a record that appears twice, or no end record. Remove `SIGKILL` and `SIGSTOP` from the restored mask (`kernel/signal.c:3275-3279`). A bad frame changes nothing and gives `SIGSEGV`. Test it with a program that writes a bad frame and must not get EL1.
 - **Data leaks**: the frame and `struct stat` have padding. Build them from zeroed buffers. Clear the FP registers on `exec`.
-- **`kill`**: everyone is user 0 today, so every process can signal every other. PID 1 is protected by Linux's rule.
+- **`kill`**: everyone is user 0 today, so every process can signal every other. PID 1 is protected by Linux's rule. Kernel threads must never be a target.
 - **`TIOCSTI`** (closed): it pushes fake keys into a terminal. Linux's own help text calls it "a malicious privilege escalation mechanism" (`drivers/tty/Kconfig:147-166`). We never add it.
+
+More checks for the plan:
+
+- **`TIOCSPGRP`**: the new foreground group must belong to the terminal's session.
+- **Limits.** Bound the counts given to `ppoll` and `writev`, and the number of mappings. Running out of memory must fail the call, not stop the kernel.
+- **`munmap`**: flush the TLB before a freed page is used again.
+- **`exec` arguments.** [`copy_string`](../../kernel/src/fs/exec.rs) zeroes the whole remaining budget for each string. With 1,800 one-byte arguments that is 29.8 MB of zeroing. Reuse one small buffer.
+- **`AT_RANDOM` is not secure.** [`load_elf_binary`](../../kernel/src/fs/binfmt_elf.rs) fills it from the timer and a test generator. musl uses these bytes for its stack protection, so that protection is weak for now. It needs a real random source before random load addresses.
 
 ### What would demonstrate the design
 
 - **Host tests.** Signal sets and default actions; frame build and parse, with bad sizes, bad types and bad `pstate`; the line discipline with real key sequences (erase, Ctrl-D in the middle of a line, a line longer than 4095 bytes); VMA cuts at the start, middle and end; an `ET_DYN` file at two bases.
-- **Our own test programs in QEMU.** A handler runs and returns with all registers unchanged, FP included. `read` and `wait4` are interrupted with and without `SA_RESTART`. `SIGPIPE` ends a writer. `vfork`: a write by the child is seen by the parent, and the parent does not run early. Two processes keep different FP values under preemption.
-- **The exit test.** `xtask` starts QEMU, waits for the prompt, types a line, waits for the answer, and so on, with a time limit. Today [`run_with_timeout`](../../xtask/src/qemu.rs) closes the input, so this part is new. The last line typed is `poweroff -f`.
+- **Our own test programs in QEMU.** A handler runs and returns with all registers unchanged, FP included. `read` and `wait4` are interrupted with and without `SA_RESTART`. `SIGPIPE` ends a writer. `vfork`: a write by the child is seen by the parent, and the parent does not run early. A `vfork` child whose `exec` fails still blocks its parent. A `fork` child starts with the parent's FP values, and later changes stay separate. A `SIGCHLD` handler does not change the result of `wait4`. Two processes keep different FP values under preemption.
+- **The exit test.** `xtask` starts QEMU, waits for the prompt, types a line, waits for the answer, and so on, with a time limit. Today [`run_with_timeout`](../../xtask/src/qemu.rs) closes the input, so this part is new. The last line typed is `poweroff -f`. Check the output **and** the exit status (`echo $?`): without `getdents64`, `ls` prints nothing.
+- **Old tests that must change.** `hello` expects a console read to give `-EIO` at once; with a real terminal it would wait forever. `pipetest` expects a writer to survive a broken pipe; it must ignore `SIGPIPE` there, and a new test checks that `SIGPIPE` kills by default. The archive parser refuses every hard link; it must accept correct ones and refuse links that do not match.
 - **The leak test** also counts signal and terminal objects, and runs a `vfork` program.
 
 ### Decisions carried from earlier milestones
@@ -264,34 +286,47 @@ The project's long-term goal is to stop known kinds of attacks. M6 opens three d
 | Copy-on-write `fork` | Not now. `vfork` removes the common case (question 3) |
 | `brk`, `mmap`, `munmap`, FP/SIMD state | Do them; busybox needs them |
 | `SIGCHLD`, `SIGPIPE`, `-ERESTARTSYS`, `SIGTRAP` for `brk` | Do them |
-| Credentials, `CAP_SYS_BOOT` for `reboot` | Everyone is user 0 (question 5) |
+| Credentials, `CAP_SYS_BOOT` for `reboot` | Everyone is user 0 (question 5). The review suggested that only PID 1 may power off. Not now: `poweroff -f` typed in the shell runs as a child |
 | Wake-up preemption | Not now. A key may wait for the next tick (4 ms). Measure the echo delay first |
 | ASIDs, lazy TLB, kernel image in the high half | Not now. Look again before M7 |
 | `lseek`, `O_APPEND`, `mkdir`/`rmdir`, `chdir`/`getcwd` | Do `O_APPEND`, `chdir` and `getcwd`. The others are not in the exit test |
 | `HOME=/` and the read-only root | The shell tries to write `/.ash_history` and goes on if it cannot. No change |
 
+## What the review changed
+
+The user brought a review of this note on 2026-12-24. Each point was checked against Linux and our code before it went in. It corrected one mistake (a new process **copies** the FP registers) and added two missing facts (`WUNTRACED`, and the `x0` of `rt_sigreturn`). It also gave the list of old tests to change and the extra security checks above.
+
+The review's speed measurements were not repeated here, so this note does not use them. One idea to check later: each `exec` of busybox copies about 1.06 MiB (272 pages) from the archive, because we load a program's pages at once.
+
 ## Open questions
+
+The user answered on 2026-12-24: option A for all five questions.
 
 1. **How much terminal control should M6 have?**
    - **A (recommended).** Sessions, process groups, a controlling terminal, Ctrl-C and Ctrl-\\. No "stop" (Ctrl-Z, `fg`, `bg`). For a shell that is PID 1, real Linux ignores Ctrl-Z too. This is the last part of the plan, after the exit test passes.
    - **B.** Only what the exit test needs. The shell says "job control turned off", and Ctrl-C does nothing. Smaller, but a running `cat` can end only with Ctrl-D.
    - **C.** Everything in A, plus stop and continue. It adds a new task state, `SIGCONT`, and more `wait4` rules, and we can see it only in a second shell.
+   - **Answer (user, 2026-12-24): A.**
 
 2. **Where does the busybox file come from?**
    - **A (recommended).** A new command, `cargo xtask fetch-busybox`. It downloads Alpine's `busybox-static` with the Mac's `curl`, checks a SHA-256 written in our code, and keeps the file in a git-ignored folder. It also accepts a file you already have, because Alpine removes old versions.
    - **B.** Build busybox from source in Docker. We control every option, but it is slow and needs Docker running.
    - **C.** Commit the 1.1 MB binary. Easy, but the repository is public, and the GPL then asks us to offer its source too.
+   - **Answer (user, 2026-12-24): A.**
 
 3. **How should processes share memory?**
    - **A (recommended).** Real `vfork`: the child borrows the parent's memory, and the parent sleeps. Plain `fork` still copies every page.
    - **B.** A, plus copy-on-write for plain `fork`. It is interesting, but it needs a count for every page and careful TLB work: about one more plan part.
    - **C.** Treat `vfork` as a plain `fork`. Least work, but each command copies the shell's pages, and a program that needs the sharing would break.
+   - **Answer (user, 2026-12-24): A.**
 
 4. **How does the kernel choose the shell?**
    - **A (recommended).** Read `rdinit=` and the words after `--` from the boot command line, as Linux does. Our own `/init` stays the default, so all old tests stay the same. The commands are hard links to one busybox file.
    - **B.** A second kernel build whose `/init` starts the shell. No command-line parser, but one more build, and it is less like Linux.
+   - **Answer (user, 2026-12-24): A.**
 
 5. **Which protections belong in M6?**
    - **A (recommended).** The ones for the new calls: the checked signal frame, no W+X memory, no `TIOCSTI`, cleared registers. Everyone stays user 0, and programs load at a fixed address. Users, permissions and random addresses then get their own security milestone.
    - **B.** A, plus random load addresses now. The random seed can come from the device tree, as in Linux (`drivers/of/fdt.c:1111-1121`). Failures would be harder to repeat.
    - **C.** A, plus users and permissions now. This touches files, signals and `reboot`, and makes M6 much bigger.
+   - **Answer (user, 2026-12-24): A.**
