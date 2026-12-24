@@ -6,6 +6,7 @@ pub mod errno;
 pub mod fcntl;
 pub mod ioctls;
 pub mod limits;
+pub mod mman;
 pub mod reboot;
 pub mod sched;
 pub mod signal;

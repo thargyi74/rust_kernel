@@ -36,6 +36,25 @@ pub const KERNEL_SLOT_END: u64 = 2 * TASK_SIZE;
 pub const STACK_TOP: u64 = TASK_SIZE;
 pub const STACK_SIZE: u64 = 0x1_0000;
 
+/// Where a position-independent program is loaded (Linux
+/// `ELF_ET_DYN_BASE`; there a program without an interpreter goes to the
+/// `mmap` area). A multiple of 64 KiB, the largest segment alignment that
+/// we accept. Always the same address for now: random ones come with their
+/// own security milestone (M6 study note, question 5).
+pub const ELF_ET_DYN_BASE: u64 = 0x1000_0000;
+
+/// `mmap` fills the space below this, from the top down. Above it lie a gap
+/// of 1 MiB (`stack_guard_gap`, `mm/mmap.c`) and room for a stack of 8 MiB.
+pub const MMAP_TOP: u64 = 0x3f70_0000;
+
+/// No program can map anything below this, so a null pointer in the kernel
+/// never reaches user memory (`CONFIG_DEFAULT_MMAP_MIN_ADDR`). Linux lets
+/// user 0 go below it; we do not.
+pub const MMAP_MIN_ADDR: u64 = 0x1_0000;
+
+/// The most areas one address space can have (Linux `max_map_count`, 65530).
+pub const VMA_MAX: usize = 256;
+
 /// Kernel stacks are `THREAD_SIZE` bytes, aligned to `THREAD_ALIGN`, so an
 /// overflow into the unmapped `THREAD_SIZE` below shows in `sp` bit
 /// `THREAD_SHIFT` (`memory.h:115-138`, with `VMAP_STACK`).

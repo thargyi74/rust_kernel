@@ -7,7 +7,7 @@ use crate::mm::mmap::AddressSpace;
 use klib::elf::{ElfError, parse};
 use klib::exec::{AuxInfo, StackError, build_initial_stack};
 use klib::mm::addr::PAGE_SIZE;
-use klib::mm::layout::{STACK_SIZE, STACK_TOP, TASK_SIZE};
+use klib::mm::layout::{ELF_ET_DYN_BASE, STACK_SIZE, STACK_TOP, TASK_SIZE};
 use klib::mm::vma::{Prot, Vma};
 use klib::prandom::XorShift64;
 use klib::uapi::errno::EINVAL;
@@ -29,7 +29,7 @@ pub fn load_elf_binary(
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Result<(AddressSpace, u64, u64), i64> {
-    let elf = parse(file, TASK_SIZE).map_err(ElfError::errno)?;
+    let elf = parse(file, TASK_SIZE, ELF_ET_DYN_BASE).map_err(ElfError::errno)?;
     // `BAD_ADDR(elf_entry)` (`binfmt_elf.c:1280-1283`): `parse` does not
     // check the entry point.
     if elf.entry >= TASK_SIZE {

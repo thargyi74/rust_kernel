@@ -3,6 +3,7 @@
 //! counterpart: `fs/binfmt_elf.c`, `load_elf_binary` (`:829-1376`), with
 //! the constants of `include/uapi/linux/elf.h` and `elf-em.h`.
 
+use crate::mm::layout::MMAP_MIN_ADDR;
 use crate::mm::vma::Prot;
 use crate::uapi::errno::{EINVAL, ENOEXEC};
 use alloc::vec::Vec;
@@ -13,6 +14,9 @@ const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u8 = 1;
 /// `e_type` of an executable at a fixed address (`elf.h:74`).
 const ET_EXEC: u16 = 2;
+/// `e_type` of a file that runs at any address (`elf.h:75`): a static PIE,
+/// or a shared library.
+const ET_DYN: u16 = 3;
 /// `e_machine` for ARM64 (`elf-em.h:46`).
 const EM_AARCH64: u16 = 183;
 /// Segment types (`elf.h:29-34`).
@@ -27,10 +31,13 @@ const EHDR_SIZE: usize = 64;
 pub const PHDR_SIZE: usize = 56;
 /// The largest program-header table Linux reads (`binfmt_elf.c:533-534`).
 const MAX_PHDRS_BYTES: usize = 65536;
+/// The largest `p_align` of a position-independent file (64 KiB, for arm64's
+/// largest page size). The base address is a multiple of it.
+const MAX_ALIGN: u64 = 0x1_0000;
 const PAGE_MASK: u64 = 0xfff;
 
 /// One `PT_LOAD` segment: `filesz` bytes from `offset` in the file go to
-/// `vaddr`, and the rest of `memsz` is zero.
+/// `vaddr`, and the rest of `memsz` is zero. The load bias is in `vaddr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadSegment {
     pub vaddr: u64,
@@ -48,6 +55,8 @@ pub struct ElfImage {
     pub phdr_addr: u64,
     pub phnum: u16,
     pub segments: Vec<LoadSegment>,
+    /// The page-aligned end of the highest segment: the heap starts here.
+    pub end: u64,
 }
 
 /// Why a file was refused. The checks run in this order.
@@ -61,6 +70,7 @@ pub enum ElfError {
     WrongMachine,
     BadPhdrs,
     Interpreter,
+    BadAlign,
     BadSegment,
     Truncated,
     WriteExec,
@@ -95,11 +105,15 @@ fn u64_at(f: &[u8], at: usize) -> Option<u64> {
     bytes(f, at).map(u64::from_le_bytes)
 }
 
-/// Check `file` and list its segments. Every user address must be below
-/// `task_size`. Stricter than Linux (M4 plan, Decision 12): only
-/// `ET_EXEC`, no interpreter, no W+X segment and no two segments on one
-/// page.
-pub fn parse(file: &[u8], task_size: u64) -> Result<ElfImage, ElfError> {
+/// Check `file` and list its segments. Every page must lie in
+/// `[MMAP_MIN_ADDR, task_size)`. Stricter than Linux (M4 plan, Decision 12):
+/// no interpreter, no W+X segment and no two segments on one page.
+///
+/// An `ET_EXEC` file has fixed addresses. An `ET_DYN` file is moved so that
+/// the page of its first segment lies at `dyn_base`, a multiple of 64 KiB
+/// (the "load bias", `binfmt_elf.c:1073-1175`). It relocates itself when it
+/// starts. The caller checks `entry`.
+pub fn parse(file: &[u8], task_size: u64, dyn_base: u64) -> Result<ElfImage, ElfError> {
     use ElfError::*;
     if file.len() < EHDR_SIZE || file[..4] != *b"\x7fELF" {
         return Err(BadMagic);
@@ -115,9 +129,11 @@ pub fn parse(file: &[u8], task_size: u64) -> Result<ElfImage, ElfError> {
     if file[6] != EV_CURRENT || u32_at(file, 20) != Some(u32::from(EV_CURRENT)) {
         return Err(BadVersion);
     }
-    if hdr16(16) != ET_EXEC {
-        return Err(NotExec);
-    }
+    let is_dyn = match hdr16(16) {
+        ET_EXEC => false,
+        ET_DYN => true,
+        _ => return Err(NotExec),
+    };
     if hdr16(18) != EM_AARCH64 {
         return Err(WrongMachine);
     }
@@ -141,6 +157,10 @@ pub fn parse(file: &[u8], task_size: u64) -> Result<ElfImage, ElfError> {
 
     let mut segments: Vec<LoadSegment> = Vec::new();
     let mut phdr_addr = 0;
+    let mut image_end = 0;
+    // Where the first segment's page is in the file's own addresses, and
+    // where it goes.
+    let mut bias = (!is_dyn).then_some((0, 0));
     for ph in phdrs {
         let ph = &ph[..];
         // Each chunk is 56 bytes, so these reads cannot fail.
@@ -155,6 +175,17 @@ pub fn parse(file: &[u8], task_size: u64) -> Result<ElfImage, ElfError> {
         if u32_at(ph, 0) != Some(PT_LOAD) || memsz == 0 {
             continue;
         }
+        if is_dyn && field(48) > MAX_ALIGN {
+            return Err(BadAlign);
+        }
+        let (from, to) = *bias.get_or_insert((vaddr & !PAGE_MASK, dyn_base));
+        // No wrap in either direction: a segment may lie below the first.
+        let vaddr = if vaddr >= from {
+            to.checked_add(vaddr - from)
+        } else {
+            to.checked_sub(from - vaddr)
+        };
+        let vaddr = vaddr.filter(|v| v & !PAGE_MASK >= MMAP_MIN_ADDR).ok_or(BadSegment)?;
         let end = vaddr.checked_add(memsz).filter(|&e| e <= task_size);
         let Some(end) = end.filter(|_| filesz <= memsz) else {
             return Err(BadSegment);
@@ -193,6 +224,7 @@ pub fn parse(file: &[u8], task_size: u64) -> Result<ElfImage, ElfError> {
         if offset <= phoff && phoff < offset + filesz {
             phdr_addr = phoff - offset + vaddr;
         }
+        image_end = image_end.max(last);
         segments.push(LoadSegment {
             vaddr,
             memsz,
@@ -201,14 +233,16 @@ pub fn parse(file: &[u8], task_size: u64) -> Result<ElfImage, ElfError> {
             prot,
         });
     }
-    if segments.is_empty() {
+    // There is a bias as soon as there is a segment.
+    let Some((from, to)) = bias.filter(|_| !segments.is_empty()) else {
         return Err(NoSegments);
-    }
+    };
     Ok(ElfImage {
-        entry,
+        entry: entry.wrapping_sub(from).wrapping_add(to),
         phdr_addr,
         phnum,
         segments,
+        end: image_end,
     })
 }
 
@@ -219,6 +253,7 @@ mod tests {
     use alloc::vec::Vec;
 
     const TASK: u64 = 0x4000_0000;
+    const BASE: u64 = 0x1000_0000;
     const FILE_LEN: usize = 0x2000;
 
     #[derive(Clone, Copy)]
@@ -229,6 +264,7 @@ mod tests {
         vaddr: u64,
         filesz: u64,
         memsz: u64,
+        align: u64,
     }
 
     /// One RX `PT_LOAD` at 0x40_0000 holding the start of the file.
@@ -239,6 +275,7 @@ mod tests {
         vaddr: 0x40_0000,
         filesz: 0x200,
         memsz: 0x200,
+        align: 0x1000,
     };
 
     fn put(b: &mut [u8], at: usize, v: &[u8]) {
@@ -248,15 +285,20 @@ mod tests {
     /// A minimal valid file: the header, then `phdrs` at offset 64, padded
     /// to `FILE_LEN` bytes.
     fn elf(phdrs: &[Ph]) -> Vec<u8> {
+        typed(ET_EXEC, 0x40_0078, phdrs)
+    }
+
+    /// The same, with another `e_type` and entry point.
+    fn typed(e_type: u16, entry: u64, phdrs: &[Ph]) -> Vec<u8> {
         let mut b = vec![0u8; FILE_LEN];
         put(&mut b, 0, b"\x7fELF");
         b[4] = 2; // ELFCLASS64
         b[5] = 1; // ELFDATA2LSB
         b[6] = 1; // EV_CURRENT
-        put(&mut b, 16, &2u16.to_le_bytes()); // ET_EXEC
+        put(&mut b, 16, &e_type.to_le_bytes());
         put(&mut b, 18, &183u16.to_le_bytes()); // EM_AARCH64
         put(&mut b, 20, &1u32.to_le_bytes()); // e_version
-        put(&mut b, 24, &0x40_0078u64.to_le_bytes()); // e_entry
+        put(&mut b, 24, &entry.to_le_bytes()); // e_entry
         put(&mut b, 32, &64u64.to_le_bytes()); // e_phoff
         put(&mut b, 52, &64u16.to_le_bytes()); // e_ehsize
         put(&mut b, 54, &56u16.to_le_bytes()); // e_phentsize
@@ -270,13 +312,13 @@ mod tests {
             put(&mut b, at + 24, &p.vaddr.to_le_bytes());
             put(&mut b, at + 32, &p.filesz.to_le_bytes());
             put(&mut b, at + 40, &p.memsz.to_le_bytes());
-            put(&mut b, at + 48, &0x1000u64.to_le_bytes());
+            put(&mut b, at + 48, &p.align.to_le_bytes());
         }
         b
     }
 
     fn err(file: &[u8]) -> ElfError {
-        parse(file, TASK).unwrap_err()
+        parse(file, TASK, BASE).unwrap_err()
     }
 
     fn one(p: Ph) -> ElfError {
@@ -285,7 +327,7 @@ mod tests {
 
     #[test]
     fn minimal_exec_parses() {
-        let img = parse(&elf(&[RX]), TASK).unwrap();
+        let img = parse(&elf(&[RX]), TASK, BASE).unwrap();
         assert_eq!(img.entry, 0x40_0078);
         assert_eq!(img.phnum, 1);
         assert_eq!(img.segments.len(), 1);
@@ -337,10 +379,97 @@ mod tests {
     }
 
     #[test]
-    fn et_dyn_is_refused() {
-        let mut f = elf(&[RX]);
-        put(&mut f, 16, &3u16.to_le_bytes());
-        assert_eq!(err(&f), ElfError::NotExec);
+    fn other_types_are_refused() {
+        // ET_NONE, ET_REL, ET_CORE.
+        for e_type in [0, 1, 4] {
+            assert_eq!(err(&typed(e_type, 0, &[RX])), ElfError::NotExec);
+        }
+    }
+
+    /// A static PIE as busybox is one: text at 0, data on a later page.
+    const PIE_TEXT: Ph = Ph { vaddr: 0, align: 0x1_0000, ..RX };
+    const PIE_DATA: Ph = Ph {
+        flags: PF_R | PF_W,
+        offset: 0x1010,
+        vaddr: 0x2_1010,
+        filesz: 0x20,
+        memsz: 0x1ff1,
+        ..PIE_TEXT
+    };
+
+    #[test]
+    fn et_dyn_at_two_bases() {
+        let f = typed(ET_DYN, 0x78, &[PIE_TEXT, PIE_DATA]);
+        for base in [0x1000_0000, 0x2000_0000] {
+            let img = parse(&f, TASK, base).unwrap();
+            assert_eq!((img.entry, img.phdr_addr, img.phnum), (base + 0x78, base + 0x40, 2));
+            // 0x2_1010 + 0x1ff1 = 0x2_3001: one byte on the last page.
+            assert_eq!(img.end, base + 0x2_4000);
+            let at: Vec<_> = img.segments.iter().map(|s| (s.vaddr, s.memsz, s.offset, s.filesz)).collect();
+            assert_eq!(at, [(base, 0x200, 0, 0x200), (base + 0x2_1010, 0x1ff1, 0x1010, 0x20)]);
+        }
+        // The page of the first segment goes to the base, wherever it was.
+        let text = Ph { vaddr: 0x7_0010, ..PIE_TEXT };
+        let img = parse(&typed(ET_DYN, 0x7_0078, &[text]), TASK, BASE).unwrap();
+        assert_eq!((img.segments[0].vaddr, img.entry, img.end), (BASE + 0x10, BASE + 0x78, BASE + 0x1000));
+        assert_eq!(img.phdr_addr, BASE + 0x50);
+        // Without the program headers in memory, there is no address to move.
+        let text = Ph { offset: 0x1000, ..PIE_TEXT };
+        assert_eq!(parse(&typed(ET_DYN, 0, &[text]), TASK, BASE).unwrap().phdr_addr, 0);
+    }
+
+    #[test]
+    fn et_dyn_with_interp_is_refused() {
+        let interp = Ph { ty: PT_INTERP, offset: 0x100, vaddr: 0x100, filesz: 0x10, memsz: 0x10, ..PIE_TEXT };
+        assert_eq!(err(&typed(ET_DYN, 0x78, &[interp, PIE_TEXT])), ElfError::Interpreter);
+    }
+
+    #[test]
+    fn et_dyn_past_task_size_is_refused() {
+        let room = TASK - BASE;
+        let data = |vaddr| Ph { offset: 0, filesz: 0, memsz: 0x1000, vaddr, ..PIE_DATA };
+        let file = |vaddr| typed(ET_DYN, 0x78, &[PIE_TEXT, data(vaddr)]);
+        assert_eq!(parse(&file(room - 0x1000), TASK, BASE).unwrap().end, TASK);
+        for vaddr in [room - 0xfff, room, TASK, u64::MAX - 0x1000, u64::MAX] {
+            assert_eq!(err(&file(vaddr)), ElfError::BadSegment, "{vaddr:#x}");
+        }
+        assert_eq!(err(&file(0)), ElfError::Overlap);
+    }
+
+    /// Page 0 and its neighbors are never mapped, so a null pointer in the
+    /// kernel cannot reach a program's memory. The load bias must not help.
+    #[test]
+    fn low_addresses_are_refused() {
+        assert_eq!(one(Ph { vaddr: 0, ..RX }), ElfError::BadSegment);
+        assert_eq!(one(Ph { vaddr: 0xffff, filesz: 1, memsz: 1, ..RX }), ElfError::BadSegment);
+        assert!(parse(&elf(&[Ph { vaddr: 0x1_0000, ..RX }]), TASK, BASE).is_ok());
+        // The first segment goes to the base, so this one lands on page 0.
+        let first = Ph { vaddr: BASE, ..PIE_TEXT };
+        assert_eq!(err(&typed(ET_DYN, 0, &[first, Ph { vaddr: 0, ..PIE_DATA }])), ElfError::BadSegment);
+    }
+
+    #[test]
+    fn et_dyn_alignment() {
+        let f = |align| typed(ET_DYN, 0x78, &[PIE_TEXT, Ph { align, ..PIE_DATA }]);
+        for align in [0, 1, 0x1000, 0x1_0000] {
+            assert!(parse(&f(align), TASK, BASE).is_ok(), "{align:#x}");
+        }
+        for align in [0x1_0001, 0x2_0000, 0x20_0000, u64::MAX] {
+            assert_eq!(err(&f(align)), ElfError::BadAlign, "{align:#x}");
+        }
+        // A fixed address is what it is.
+        assert!(parse(&elf(&[Ph { align: 0x20_0000, ..RX }]), TASK, BASE).is_ok());
+    }
+
+    #[test]
+    fn et_exec_ignores_the_base() {
+        let data = Ph { flags: PF_R | PF_W, vaddr: 0x40_1000, memsz: 0x1001, ..RX };
+        // The end is the highest one, not the last one in the table.
+        for phdrs in [[RX, data], [data, RX]] {
+            let img = parse(&elf(&phdrs), TASK, BASE).unwrap();
+            assert_eq!(img, parse(&elf(&phdrs), TASK, 0x2000_0000).unwrap());
+            assert_eq!((img.entry, img.end), (0x40_0078, 0x40_3000));
+        }
     }
 
     #[test]
@@ -392,6 +521,7 @@ mod tests {
             vaddr: 0x40_0100,
             filesz: 0x10,
             memsz: 0x10,
+            align: 1,
         };
         assert_eq!(err(&elf(&[RX, interp])), ElfError::Interpreter);
     }
@@ -483,7 +613,7 @@ mod tests {
             vaddr: 0x40_1000,
             ..data
         };
-        assert_eq!(parse(&elf(&[RX, data]), TASK).unwrap().segments.len(), 2);
+        assert_eq!(parse(&elf(&[RX, data]), TASK, BASE).unwrap().segments.len(), 2);
     }
 
     #[test]
@@ -501,7 +631,7 @@ mod tests {
 
     #[test]
     fn phdr_addr_inside_first_segment() {
-        assert_eq!(parse(&elf(&[RX]), TASK).unwrap().phdr_addr, 0x40_0040);
+        assert_eq!(parse(&elf(&[RX]), TASK, BASE).unwrap().phdr_addr, 0x40_0040);
     }
 
     #[test]
@@ -511,6 +641,6 @@ mod tests {
             vaddr: 0x40_1000,
             ..RX
         };
-        assert_eq!(parse(&elf(&[text]), TASK).unwrap().phdr_addr, 0);
+        assert_eq!(parse(&elf(&[text]), TASK, BASE).unwrap().phdr_addr, 0);
     }
 }
