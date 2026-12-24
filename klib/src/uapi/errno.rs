@@ -8,6 +8,8 @@ pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 /// No such process (`errno-base.h:7`).
 pub const ESRCH: i64 = 3;
+/// Interrupted system call (`errno-base.h:8`).
+pub const EINTR: i64 = 4;
 /// I/O error (`errno-base.h:9`).
 pub const EIO: i64 = 5;
 /// No such device or address (`errno-base.h:10`).
@@ -32,6 +34,8 @@ pub const EFAULT: i64 = 14;
 pub const EBUSY: i64 = 16;
 /// File exists (`errno-base.h:21`).
 pub const EEXIST: i64 = 17;
+/// No such device (`errno-base.h:23`).
+pub const ENODEV: i64 = 19;
 /// Not a directory (`errno-base.h:24`).
 pub const ENOTDIR: i64 = 20;
 /// Is a directory (`errno-base.h:25`).
@@ -42,12 +46,16 @@ pub const EINVAL: i64 = 22;
 pub const ENFILE: i64 = 23;
 /// Too many open files (`errno-base.h:28`).
 pub const EMFILE: i64 = 24;
+/// Not a typewriter (`errno-base.h:29`): an `ioctl` the file does not know.
+pub const ENOTTY: i64 = 25;
 /// File too large (`errno-base.h:31`).
 pub const EFBIG: i64 = 27;
 /// No space left on device (`errno-base.h:32`).
 pub const ENOSPC: i64 = 28;
 /// Broken pipe (`errno-base.h:36`).
 pub const EPIPE: i64 = 32;
+/// Math result not representable (`errno-base.h:38`): `getcwd`'s buffer is too small.
+pub const ERANGE: i64 = 34;
 /// File name too long (`errno.h:8`).
 pub const ENAMETOOLONG: i64 = 36;
 /// Invalid system call number (`errno.h:18`).

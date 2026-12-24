@@ -18,6 +18,7 @@ pub mod mm;
 pub mod prandom;
 pub mod process;
 pub mod sched;
+pub mod signal;
 pub mod syscall;
 pub mod time;
 pub mod uapi;
