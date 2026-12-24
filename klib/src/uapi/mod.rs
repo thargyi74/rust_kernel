@@ -4,10 +4,12 @@
 
 pub mod errno;
 pub mod fcntl;
+pub mod ioctls;
 pub mod limits;
 pub mod reboot;
 pub mod sched;
 pub mod signal;
 pub mod stat;
+pub mod termbits;
 pub mod unistd;
 pub mod wait;
