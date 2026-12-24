@@ -2,7 +2,10 @@
 
 A Linux-like kernel written in pure Rust, built as a learning project. We study Linux's code line by line and its architecture, then rebuild each part in Rust. ARM64 comes first, then x86-64 and RISC-V.
 
+**Testing happens on a separate [Windows PC](#windows-pc-setup).** Use the Mac for editing and source review only.
+
 - Plan and roadmap: [`docs/superpowers/plans/2026-11-25-rust-kernel.md`](docs/superpowers/plans/2026-11-25-rust-kernel.md)
+- [Oakar OS — Grand Architecture Plan](docs/OAKAR-OS-GRAND-PLAN.md) follows this kernel through to a lightweight native Rust desktop.
 - Study notes: [`docs/study/`](docs/study/)
 - License: GPL-2.0-only, the same as Linux (see `LICENSE`).
 
@@ -22,7 +25,7 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 | **M3** Exceptions | Fault reports, interrupts, timer tick, first system calls | Done | [study](docs/study/03-exceptions.md), [plan](docs/superpowers/plans/2026-11-27-m3-exceptions.md) |
 | **M4** Processes | Scheduler, `fork`/`exec`/`exit`/`wait`, address spaces, page faults | Done | [study](docs/study/04-processes.md), [plan](docs/superpowers/plans/2026-11-30-m4-processes.md) |
 | **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | Done | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
-| **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | Future | |
+| **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | In progress | [study](docs/study/06-busybox.md), [plan](docs/superpowers/plans/2026-12-24-m6-busybox.md) |
 | **M7** Multi-core | Secondary CPUs, per-CPU data, IPIs, per-CPU run queues | Future | |
 | **M8** x86-64 | Port to x86-64 | Future | |
 | **M9** RISC-V | Port to RISC-V (riscv64) | Future | |
@@ -93,7 +96,7 @@ Any other number gives `-ENOSYS`.
 
 **M9: RISC-V.** Done when the same scenarios pass on `qemu-system-riscv64`.
 
-**Later, not planned yet:** virtio-blk with ext2, networking, booting at EL2, RCU, and real hardware.
+**Beyond M9.** The [Oakar OS plan](docs/OAKAR-OS-GRAND-PLAN.md) proposes persistent storage, networking, a desktop and real hardware support. Booting at EL2 and RCU remain open kernel topics.
 
 **The language stays Rust.** We will look at Rattle again only when it is maintained, supports freestanding kernels, and has ARM64, x86-64 and RISC-V targets.
 
@@ -105,17 +108,70 @@ Any other number gives `-ENOSYS`.
 - **`fork` copies every page in use** (no copy-on-write), and each switch of address space flushes the TLB (no ASIDs).
 - This is a learning project. Don't use it for real work.
 
-## Prerequisites (macOS, Apple Silicon)
+## Windows PC setup
 
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-source "$HOME/.cargo/env"
-brew install qemu
+Run the following steps on the separate Windows PC. The recommended setup uses Ubuntu under [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/install). The host tests use the Unix commands `sh` and `sleep`. [QEMU](https://www.qemu.org/docs/master/system/target-arm.html) emulates the ARM64 guest even on an Intel or AMD PC. The current kernel boots inside QEMU and needs no changes to Windows boot settings or disk partitions.
+
+### 1. Set up Ubuntu
+
+If Ubuntu is already installed under WSL 2, skip installation. Otherwise open PowerShell as Administrator and run
+
+```powershell
+wsl --install -d Ubuntu
 ```
 
-`rust-toolchain.toml` selects Rust `stable` (tested with 1.100.0), plus the components and the bare-metal target the kernel needs. rustup installs them the first time you run `cargo` here.
+Restart Windows if prompted. Open Ubuntu and finish creating your Linux user. In PowerShell, `wsl --list --verbose` should show version 2 for Ubuntu. Run the remaining commands in **Ubuntu**.
 
-The Linux source we study goes in `reference/linux`. Git ignores that folder, and it's for reading only:
+### 2. Install the build tools
+
+```bash
+sudo apt update
+sudo apt install -y build-essential ca-certificates curl git qemu-system-arm unzip
+qemu-system-aarch64 --version
+```
+
+If the Linux version of Rust is missing, install [rustup for WSL](https://rust-lang.org/tools/install/) inside Ubuntu.
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+source "$HOME/.cargo/env"
+```
+
+`rust-toolchain.toml` selects stable Rust, Clippy, rustfmt, LLVM tools and the `aarch64-unknown-none-softfloat` target. Rustup installs them on first use in the project.
+
+### 3. Get the source
+
+Keep the project in [Ubuntu's home directory](https://learn.microsoft.com/en-us/windows/wsl/filesystems). To test a local snapshot, copy `oakar-source.zip` to `C:\Oakar\oakar-source.zip` on the PC. The commands below extract it into a fresh directory and print its location.
+
+```bash
+work=$(mktemp -d "$HOME/oakar.XXXXXXXX") &&
+  unzip -q /mnt/c/Oakar/oakar-source.zip -d "$work" &&
+  cd "$work/oakar" &&
+  pwd
+```
+
+Alternatively, for a revision already pushed to GitHub, use a fresh checkout in Ubuntu. A clone only includes published commits.
+
+```bash
+git clone https://github.com/thargyi74/rust_kernel.git "$HOME/rust_kernel"
+cd "$HOME/rust_kernel"
+git rev-parse --short HEAD
+```
+
+### 4. Run the suite on the PC
+
+From the directory containing `Cargo.toml`, run
+
+```bash
+set -o pipefail
+cargo xtask test 2>&1 | tee "$HOME/oakar-test.log"
+```
+
+Look for a successful exit and the final line `xtask: all checks passed`. For an interactive boot, run `cargo xtask run`. The current guest uses one emulated Cortex-A72, 512 MiB RAM and a serial console. The normal boot runs its checks and powers off.
+
+### Optional Linux reference
+
+Only source study needs `reference/linux`. Git ignores that folder. The build and tests use the fixtures included in the project.
 
 ```sh
 git clone https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git reference/linux
@@ -123,6 +179,8 @@ git -C reference/linux checkout v7.3
 ```
 
 ## Build, run, test
+
+Run these commands in Ubuntu on the Windows PC.
 
 | Command | What it does |
 |---|---|
@@ -316,8 +374,8 @@ The PIDs, the stack depths, the free-page count and the scheduler times change f
 
 | Crate | Builds for | `unsafe`? | Linux counterpart |
 |---|---|---|---|
-| `xtask` | the Mac | forbidden (host tool) | `scripts/`, `Makefile` |
-| `klib` | the Mac + kernel | forbidden | `lib/` and the algorithms of `mm/` that can be tested on the host: device-tree walker, memblock, buddy allocator, the memory layout, slab size classes, tick math, the EEVDF run queue, the process tree, the ELF parser, VMAs and the exec stack, the cpio parser, paths, file-descriptor slots and the pipe ring, system-call decoding, Linux's user-visible numbers (`uapi`). Also pure CPU data formats in `klib/src/arch/<arch>/` (page-table descriptors, MAIR/TCR values, ESR decoding and Linux's fault tables) and device facts (GIC, arch timer) |
+| `xtask` | test host | forbidden (host tool) | `scripts/`, `Makefile` |
+| `klib` | test host + kernel | forbidden | `lib/` and the algorithms of `mm/` that can be tested on the host: device-tree walker, memblock, buddy allocator, the memory layout, slab size classes, tick math, the EEVDF run queue, the process tree, the ELF parser, VMAs and the exec stack, the cpio parser, paths, file-descriptor slots and the pipe ring, system-call decoding, Linux's user-visible numbers (`uapi`). Also pure CPU data formats in `klib/src/arch/<arch>/` (page-table descriptors, MAIR/TCR values, ESR decoding and Linux's fault tables) and device facts (GIC, arch timer) |
 | `foundation` | kernel | **only here** (and `user/src/sys.rs`) | `arch/*` (exception entry, the GIC, the timer, the context switch, user copies); the low-level parts of `mm/` (MMU on, page allocator, `GlobalAlloc` heap, kernel stacks, user page tables); locking (`SpinLock`) |
 | `kernel` | kernel | forbidden | `init/`, `kernel/`, `mm/`, `fs/`, `drivers/`, `usr/` (the embedded user programs) |
 | `vmlinux` | kernel | entry glue only | `vmlinux` (the final linked image) |
