@@ -531,6 +531,123 @@ pub fn check_registers(id: u64, rounds: u64) -> u64 {
     mismatches
 }
 
+/// The FP/SIMD registers as `fp_fill` loads them and `fp_check` stores them:
+/// `v0`-`v31` as two 64-bit halves each, then `FPSR` and `FPCR`.
+#[repr(C, align(16))]
+#[derive(PartialEq, Eq)]
+struct FpBlock {
+    v: [u64; 64],
+    fpsr: u64,
+    fpcr: u64,
+}
+
+impl FpBlock {
+    /// The values that `seed` stands for: all zeros for seed 0, and for any
+    /// other small seed a different value in every half of every register.
+    fn from_seed(seed: u64) -> FpBlock {
+        let base = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut v = [0; 64];
+        for (i, pair) in v.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            pair[0] = base.wrapping_mul(i as u64 + 1);
+            pair[1] = pair[0].rotate_left(17);
+        }
+        // `FPSR` bits 0-4 are the exception flags; `FPCR` bits 22-26 are the
+        // rounding mode, FZ, DN and AHP. Every CPU lets us write them.
+        FpBlock { v, fpsr: seed & 0x1f, fpcr: (seed & 0x1f) << 22 }
+    }
+}
+
+/// Loads every FP/SIMD register, `FPSR` and `FPCR` with values made from
+/// `seed`. The compiler never uses them: the programs are built soft-float.
+pub fn fp_fill(seed: u64) {
+    let block = FpBlock::from_seed(seed);
+    // SAFETY: the block reads `block`, which is live and 16-byte aligned,
+    // and writes x9, x10 (operands) and the FP/SIMD registers. On this
+    // soft-float target the compiler keeps nothing in those, so they need
+    // no clobber list.
+    unsafe {
+        asm!(
+            ".arch_extension fp",
+            ".arch_extension simd",
+            "ldp q0, q1, [x9, #0]",
+            "ldp q2, q3, [x9, #32]",
+            "ldp q4, q5, [x9, #64]",
+            "ldp q6, q7, [x9, #96]",
+            "ldp q8, q9, [x9, #128]",
+            "ldp q10, q11, [x9, #160]",
+            "ldp q12, q13, [x9, #192]",
+            "ldp q14, q15, [x9, #224]",
+            "ldp q16, q17, [x9, #256]",
+            "ldp q18, q19, [x9, #288]",
+            "ldp q20, q21, [x9, #320]",
+            "ldp q22, q23, [x9, #352]",
+            "ldp q24, q25, [x9, #384]",
+            "ldp q26, q27, [x9, #416]",
+            "ldp q28, q29, [x9, #448]",
+            "ldp q30, q31, [x9, #480]",
+            "ldr x10, [x9, #512]",
+            "msr fpsr, x10",
+            "ldr x10, [x9, #520]",
+            "msr fpcr, x10",
+            in("x9") &raw const block,
+            out("x10") _,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+}
+
+/// Whether the registers hold exactly what `fp_fill(seed)` loaded. For seed
+/// 0: whether they are all zero.
+pub fn fp_check(seed: u64) -> bool {
+    let mut now = FpBlock { v: [0; 64], fpsr: 0, fpcr: 0 };
+    // SAFETY: the block writes `now`, which is live, 16-byte aligned and
+    // borrowed by nobody else, and x10 (an operand). It only reads the
+    // FP/SIMD registers.
+    unsafe {
+        asm!(
+            ".arch_extension fp",
+            ".arch_extension simd",
+            "stp q0, q1, [x9, #0]",
+            "stp q2, q3, [x9, #32]",
+            "stp q4, q5, [x9, #64]",
+            "stp q6, q7, [x9, #96]",
+            "stp q8, q9, [x9, #128]",
+            "stp q10, q11, [x9, #160]",
+            "stp q12, q13, [x9, #192]",
+            "stp q14, q15, [x9, #224]",
+            "stp q16, q17, [x9, #256]",
+            "stp q18, q19, [x9, #288]",
+            "stp q20, q21, [x9, #320]",
+            "stp q22, q23, [x9, #352]",
+            "stp q24, q25, [x9, #384]",
+            "stp q26, q27, [x9, #416]",
+            "stp q28, q29, [x9, #448]",
+            "stp q30, q31, [x9, #480]",
+            "mrs x10, fpsr",
+            "str x10, [x9, #512]",
+            "mrs x10, fpcr",
+            "str x10, [x9, #520]",
+            in("x9") &raw mut now,
+            out("x10") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    now == FpBlock::from_seed(seed)
+}
+
+/// Runs `fp_check(seed)` again and again for `ms` milliseconds; false at the
+/// first one that fails.
+pub fn fp_check_for(seed: u64, ms: u64) -> bool {
+    let ticks = read_cntfrq() * ms / 1000;
+    let start = read_cntvct();
+    while read_cntvct().wrapping_sub(start) < ticks {
+        if !fp_check(seed) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Reads 8 bytes at `addr`, for the user-fault test.
 pub fn read_u64(addr: u64) -> u64 {
     // SAFETY: the program calls this only with an address it may not read

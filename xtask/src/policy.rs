@@ -15,6 +15,10 @@
 //! or `dc zva`. On real hardware they are unreliable or fault on the Device
 //! memory the CPU sees then; QEMU runs them fine, so no boot scenario can
 //! catch them. [`functions_using`] finds them in the kernel's disassembly.
+//!
+//! "No FP in the kernel": the FP/SIMD registers hold a user program's values
+//! while the kernel runs, and only a task switch saves them. So only
+//! [`FP_FUNCTIONS`] may name them.
 
 use std::collections::BTreeSet;
 
@@ -60,7 +64,11 @@ pub fn rmw_allowed(name: &str) -> bool {
     ALLOWED_RMW.contains(&name) || ALLOWED_RMW_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Instructions the MMU-off rule forbids.
+/// The only functions of the kernel that name an FP/SIMD register
+/// (`foundation/src/arch/aarch64/fpsimd.rs`), sorted.
+pub const FP_FUNCTIONS: &[&str] = &["fpsimd_load_state", "fpsimd_save_state"];
+
+/// Classes of instructions that only some functions may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forbidden {
     /// An atomic read-modify-write: the exclusives (`ldxr`/`stxr` and
@@ -68,6 +76,22 @@ pub enum Forbidden {
     Rmw,
     /// `dc zva`, which faults on Device memory.
     DcZva,
+    /// Any instruction with an FP/SIMD register as an operand.
+    Fp,
+}
+
+/// Whether `operands` name an FP/SIMD register: `v0`-`v31` (also `v0.16b`),
+/// the scalar views `q`, `d`, `s`, `h` and `b`, `FPCR` or `FPSR`. The
+/// symbol that objdump prints in `<...>` and a `//` comment do not count.
+fn names_fp_register(operands: &str) -> bool {
+    let code = operands.split_once('<').map_or(operands, |(code, _)| code);
+    let code = code.split_once("//").map_or(code, |(code, _)| code);
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| {
+        let word = word.to_ascii_lowercase();
+        let number = word.strip_prefix(['v', 'q', 'd', 's', 'h', 'b']);
+        matches!(word.as_str(), "fpcr" | "fpsr")
+            || number.is_some_and(|n| n.len() <= 2 && n.parse::<u8>().is_ok_and(|n| n < 32))
+    })
 }
 
 /// Which forbidden class, if any, an AArch64 instruction belongs to.
@@ -91,6 +115,8 @@ pub fn classify(mnemonic: &str, operands: &str) -> Option<Forbidden> {
         Some(Forbidden::Rmw)
     } else if mnemonic == "dc" && operands.trim_start().starts_with("zva") {
         Some(Forbidden::DcZva)
+    } else if names_fp_register(operands) {
+        Some(Forbidden::Fp)
     } else {
         None
     }
@@ -240,6 +266,43 @@ Disassembly of section .text:
         }
         for m in ["ldar", "stlr", "ldr", "str", "ldapr", "stp", "ldp", "casx"] {
             assert_eq!(classify(m, "w0, [x2]"), None, "{m}");
+        }
+    }
+
+    const FP_DISASM: &str = "\
+0000000040083000 <fpsimd_save_state>:
+40083000:      \tstp\tq0, q1, [x0]
+40083004:      \tmrs\tx8, FPSR
+
+0000000040083100 <fpsimd_load_state>:
+40083100:      \tldp\tq0, q1, [x0]
+
+0000000040083200 <kernel::bad>:
+40083200:      \tmovi\tv0.2d, #0000000000000000
+
+0000000040083300 <kernel::good>:
+40083300:      \tstp\tx29, x30, [sp, #-0x10]!
+40083304:      \tbl\t0x40083200 <kernel::d1>
+40083308:      \tadd\tx0, x0, #0xd0             // =s1
+4008330c:      \tmsr\tCPACR_EL1, x0
+40083310:      \tmrs\tx1, S3_0_C4_C0_0
+";
+
+    #[test]
+    fn fp_registers_are_found_by_function() {
+        let found = functions_using(FP_DISASM, Forbidden::Fp);
+        let bad: Vec<&str> = found.iter().map(String::as_str).filter(|f| !FP_FUNCTIONS.contains(f)).collect();
+        assert_eq!(bad, vec!["kernel::bad"]);
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn every_fp_register_name_is_caught() {
+        for o in ["q31, [x0]", "x0, d8", "s0, s1", "v7.16b, v8.16b", "{ v0.4s }, [x1]", "FPCR, x0", "x0, fpsr", "h3", "b9"] {
+            assert_eq!(classify("op", o), Some(Forbidden::Fp), "{o}");
+        }
+        for o in ["x0, x1", "w8, [sp, #0x20]", "sp, sp, #0xd1", "0x400810b0 <s1>", "x32", "v32", "SPSel, #0x1", "ish", ""] {
+            assert_eq!(classify("op", o), None, "{o}");
         }
     }
 

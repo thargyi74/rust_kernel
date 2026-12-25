@@ -152,6 +152,14 @@ pub const SCENARIOS: &[Scenario] = &[
                 "pipetest: two writers' 4096-byte records stay whole OK",
                 "init: pipetest[",
                 "] exited with code 0",
+                // FP/SIMD registers per process (M6 plan, Task 6).
+                "fptest: a new program starts with zeros OK",
+                "fptest: a system call keeps the registers OK",
+                "fptest: a fork child starts with the parent's values, and changes stay separate OK",
+                "fptest: two processes keep their own values under preemption OK",
+                "fptest: a failed exec keeps them; a new program does not see them OK",
+                "init: fptest[",
+                "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
                 // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
                 // other process to have made progress since the one before.
@@ -181,6 +189,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "fstest: FAIL",
                 "cat: FAIL",
                 "pipetest: FAIL",
+                "fptest: FAIL",
                 "user panic",
                 "init: FAIL",
                 "spin 1: FAIL",

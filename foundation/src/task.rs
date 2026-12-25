@@ -5,7 +5,10 @@
 //! task_struct` (`asm/processor.h:152-176`), `kernel_thread` and
 //! `copy_thread` (`kernel/fork.c`, `arch/arm64/kernel/process.c:440-517`),
 //! `__switch_to` (`process.c:730-778`) and `schedule_tail` →
-//! `finish_task_switch` (`kernel/sched/core.c`).
+//! `finish_task_switch` (`kernel/sched/core.c`). The FP/SIMD registers
+//! follow `fpsimd_thread_switch` (`arch/arm64/kernel/fpsimd.c:1580-1609`),
+//! but are loaded at once, not at the return to user mode (M6 plan,
+//! Decision 6).
 //!
 //! `foundation` owns the running thread's `Arc` (M4 plan, Decision 7):
 //! [`CURRENT`] holds one strong count of it, made by `Arc::into_raw`. A
@@ -20,7 +23,8 @@ use crate::mm::kstack::KernelStack;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
+use klib::arch::aarch64::fpsimd::FpState;
 
 /// Where a thread's kernel stack is.
 enum Stack {
@@ -39,17 +43,35 @@ pub struct Thread {
     /// `TPIDR_EL0` while the thread is not running. While it runs, the
     /// register holds the value.
     tls: AtomicU64,
+    /// The FP/SIMD registers while the thread is not running, if `user` is
+    /// set. Only `switch_to` reads or writes them.
+    fp: UnsafeCell<FpState>,
+    /// Whether the thread has a user half, whose FP/SIMD registers must be
+    /// kept. A kernel thread never touches them, so a switch to or from one
+    /// leaves them alone. Set by the thread itself or before it runs.
+    user: AtomicBool,
 }
 
 // SAFETY: the only shared state behind `&Thread` that is not atomic is
-// `context`. Only `switch_to` touches it, through raw pointers: it writes
-// the running thread's context and reads the next one's, with IRQs masked,
+// `context` and `fp`. Only `switch_to` touches them, through raw pointers:
+// it writes the running thread's and reads the next one's, with IRQs masked,
 // on the one CPU (until M7), so no two accesses overlap. `KernelStack` and
 // `Stack::Boot` hold only addresses and the stack's pages, which `&Thread`
 // methods only read.
 unsafe impl Sync for Thread {}
 
 impl Thread {
+    /// A thread with no user half.
+    fn new(stack: Stack, context: CpuContext) -> Thread {
+        Thread {
+            stack,
+            context: UnsafeCell::new(context),
+            tls: AtomicU64::new(0),
+            fp: UnsafeCell::new(FpState::ZERO),
+            user: AtomicBool::new(false),
+        }
+    }
+
     /// The stack as `(bottom, top)`.
     pub fn stack_range(&self) -> (u64, u64) {
         match &self.stack {
@@ -85,7 +107,7 @@ pub fn init_idle() {
     if !CURRENT.load(Relaxed).is_null() {
         panic!("init_idle called twice");
     }
-    let idle = Arc::new(Thread { stack: Stack::Boot, context: UnsafeCell::new(CpuContext::zero()), tls: AtomicU64::new(0) });
+    let idle = Arc::new(Thread::new(Stack::Boot, CpuContext::zero()));
     CURRENT.store(Arc::into_raw(idle).cast_mut(), Relaxed);
 }
 
@@ -118,14 +140,15 @@ pub fn kernel_thread(f: fn(usize), arg: usize) -> Option<Arc<Thread>> {
     // read-write, `THREAD_SIZE` long, its top page-aligned, and used by
     // nothing else.
     let context = unsafe { arch::kernel_thread_context(stack.top(), kernel_thread_start, f as usize, arg) };
-    Some(Arc::new(Thread { stack: Stack::Kernel(stack), context: UnsafeCell::new(context), tls: AtomicU64::new(0) }))
+    Some(Arc::new(Thread::new(Stack::Kernel(stack), context)))
 }
 
 /// A copy of the running thread for `fork` (Linux `copy_thread`,
 /// `process.c:413-521`): a new stack whose user frame is a copy of the
 /// running thread's, with `x0 = 0`, so the child returns 0 from the
 /// system call; it starts in `ret_from_fork` and goes straight back to
-/// user mode. Its user thread pointer is the live `TPIDR_EL0`. `None` if
+/// user mode. Its user thread pointer is the live `TPIDR_EL0`, and its
+/// FP/SIMD registers are the live ones (`arch_dup_task_struct`). `None` if
 /// no kernel stack is left.
 ///
 /// # Panics
@@ -140,8 +163,11 @@ pub fn fork_thread() -> Option<Arc<Thread>> {
     // (the EL0 stub built it), and only read here; the EL0 handlers hold
     // it only as a raw pointer while a kernel hook runs.
     let context = unsafe { arch::fork_thread_context(stack.top(), parent) };
-    let tls = AtomicU64::new(arch::read_user_tls());
-    Some(Arc::new(Thread { stack: Stack::Kernel(stack), context: UnsafeCell::new(context), tls }))
+    let mut child = Thread::new(Stack::Kernel(stack), context);
+    child.tls = AtomicU64::new(arch::read_user_tls());
+    child.fp = UnsafeCell::new(fp_state());
+    child.user = AtomicBool::new(true);
+    Some(Arc::new(child))
 }
 
 /// What `ret_from_fork` calls for a kernel thread: `f(arg)`. The thread
@@ -159,7 +185,7 @@ extern "C" fn kernel_thread_start(f: usize, arg: usize) {
 /// Stops the running thread and runs `next`, which continues where it
 /// last stopped (or starts, if new). Returns when a later switch comes
 /// back to this thread. Linux `context_switch` → `__switch_to`
-/// (`process.c:730-778`): the TLS switch, then `cpu_switch_to`.
+/// (`process.c:730-778`): the FP/SIMD and TLS switch, then `cpu_switch_to`.
 ///
 /// # Panics
 ///
@@ -193,6 +219,18 @@ pub fn switch_to(next: Arc<Thread>) {
     // SAFETY: `CURRENT`'s count keeps `prev` alive, and the count just
     // taken from `next` keeps `next` alive.
     let (prev_t, next_t) = unsafe { (&*prev, &*next) };
+    if prev_t.user.load(Relaxed) {
+        // SAFETY: IRQs are masked, on the one CPU, and `prev` is the running
+        // thread, so nothing else uses its `fp`: it is read only when a
+        // later switch loads it. An `FpState` is 16-byte aligned.
+        unsafe { arch::fpsimd_save_state(prev_t.fp.get()) };
+    }
+    if next_t.user.load(Relaxed) {
+        // SAFETY: as above, and `next` is not running: only a switch away
+        // from it writes its `fp`. The kernel keeps nothing in the
+        // registers, and `prev`'s values were just saved, if it has any.
+        unsafe { arch::fpsimd_load_state(next_t.fp.get()) };
+    }
     prev_t.tls.store(arch::tls_thread_switch(next_t.tls.load(Relaxed)), Relaxed);
     LAST.store(prev, Relaxed);
     CURRENT.store(next.cast_mut(), Relaxed);
@@ -254,9 +292,11 @@ pub(crate) fn current_frame() -> *mut PtRegs {
 
 /// Makes the running thread start a new user program at `pc`, with its
 /// user stack at `sp`, when it next returns to user mode: its user frame
-/// is rewritten (every register 0, EL0t, no system call) and `TPIDR_EL0`
-/// is cleared (Linux `start_thread`, `processor.h:339-345`). Exec calls it
-/// after the point of no return.
+/// is rewritten (every register 0, EL0t, no system call), and `TPIDR_EL0`
+/// and the FP/SIMD registers are cleared (Linux `start_thread`,
+/// `processor.h:339-345`, and `fpsimd_flush_thread`, `fpsimd.c:1649-1692`).
+/// From now on the thread has a user half. Exec calls it after the point of
+/// no return.
 ///
 /// # Panics
 ///
@@ -269,6 +309,28 @@ pub fn start_thread(pc: u64, sp: u64) {
     // kernel thread's frame is read only by `ret_to_user`, after its
     // function returns.
     unsafe { arch::start_thread(frame, pc, sp) };
+    set_fp_state(&FpState::ZERO);
+    current().user.store(true, Relaxed);
+}
+
+/// The running task's live FP/SIMD registers (Linux
+/// `fpsimd_preserve_current_state`, `fpsimd.c:1698-1706`). A kernel thread
+/// has none: it gets what the last user task left.
+pub fn fp_state() -> FpState {
+    let mut s = FpState::ZERO;
+    // SAFETY: `s` is a local `FpState`, aligned and borrowed by nobody else.
+    unsafe { arch::fpsimd_save_state(&mut s) };
+    s
+}
+
+/// Sets the running task's live FP/SIMD registers. The values matter only
+/// to user mode: the kernel is built soft-float and never computes with
+/// them, whatever `FPCR` says.
+pub fn set_fp_state(s: &FpState) {
+    // SAFETY: `s` is a live `&FpState`, so readable, aligned and not
+    // written during the call. No kernel code keeps a value in the
+    // registers it changes.
+    unsafe { arch::fpsimd_load_state(s) };
 }
 
 /// The running thread's user thread pointer, `TPIDR_EL0`.

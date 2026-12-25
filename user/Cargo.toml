@@ -50,3 +50,8 @@ bench = false
 name = "pipetest"
 test = false
 bench = false
+
+[[bin]]
+name = "fptest"
+test = false
+bench = false

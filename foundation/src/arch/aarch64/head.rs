@@ -26,6 +26,17 @@ global_asm!(
     "primary_entry:",
     // Keep the DTB pointer in a callee-saved register until Rust runs.
     "    mov     x19, x0",
+    // Let EL0 and EL1 use the FP/SIMD registers: `CPACR_EL1.FPEN = 0b11`
+    // (`cpu_enable_fpsimd`, `fpsimd.c:2097-2102`). At EL2, first stop
+    // trapping them there (`__init_el2_cptr`, `el2_setup.h:273-274`).
+    "    mrs     x0, CurrentEL",
+    "    cmp     x0, #(2 << 2)",
+    "    b.ne    5f",
+    "    mov     x0, #0x33ff",
+    "    msr     cptr_el2, x0",
+    "5:  mov     x0, #(3 << 20)",
+    "    msr     cpacr_el1, x0",
+    "    isb",
     "    adrp    x1, __stack_top",
     "    add     x1, x1, :lo12:__stack_top",
     "    mov     sp, x1",

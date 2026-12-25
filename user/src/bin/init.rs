@@ -25,7 +25,7 @@ const EXEC_FAILED: i32 = 127;
 
 /// The programs, in the order they run: the path, then `argv`. Every
 /// string ends in a NUL, as `execve` wants.
-const PROGRAMS: [(&[u8], &[&[u8]]); 7] = [
+const PROGRAMS: [(&[u8], &[&[u8]]); 8] = [
     (b"/hello\0", &[b"hello\0"]),
     (b"/fault\0", &[b"fault\0", b"kernel\0"]),
     (b"/fault\0", &[b"fault\0", b"stack\0"]),
@@ -33,6 +33,7 @@ const PROGRAMS: [(&[u8], &[&[u8]]); 7] = [
     (b"/forktest\0", &[b"forktest\0"]),
     (b"/fstest\0", &[b"fstest\0"]),
     (b"/pipetest\0", &[b"pipetest\0"]),
+    (b"/fptest\0", &[b"fptest\0"]),
 ];
 
 /// The two register-test processes, started together after `PROGRAMS`.

@@ -20,7 +20,7 @@ const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
 /// The user programs in the boot archive (`user/src/bin`): `init`, then
 /// the programs in the order `init` runs them.
-const USER_PROGRAMS: [&str; 9] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest"];
+const USER_PROGRAMS: [&str; 10] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest"];
 
 /// The environment variable that tells the kernel crate where the boot
 /// archive is (`kernel/src/usr/initramfs_data.rs`).
@@ -218,9 +218,11 @@ fn run_interactive(el2: bool) -> Result<(), String> {
     run(qemu_command(&image, machine), "qemu-system-aarch64")
 }
 
-/// The MMU-off rule (see `policy`): in the default kernel, atomic
-/// read-modify-write only in `policy::ALLOWED_RMW`, and no `dc zva`.
-fn check_mmu_off_instructions() -> Result<(), String> {
+/// The rules about instructions (see `policy`): in the default kernel, atomic
+/// read-modify-write only in `policy::ALLOWED_RMW`, no `dc zva`, exception
+/// returns that mask DAIF first, and FP/SIMD registers only in
+/// `policy::FP_FUNCTIONS`.
+fn check_instructions() -> Result<(), String> {
     build_image(&[])?;
     let vmlinux = target_dir()?.join(KERNEL_TARGET).join("debug").join("vmlinux");
     let mut objdump = Command::new(llvm_tool("llvm-objdump")?);
@@ -250,6 +252,13 @@ fn check_mmu_off_instructions() -> Result<(), String> {
         }
     }
     println!("xtask: policy: exception returns mask DAIF first");
+    // Equal, not only a subset: if the two were not found, the check would
+    // not see FP instructions at all.
+    let fp = policy::functions_using(&disasm, policy::Forbidden::Fp);
+    if !fp.iter().map(String::as_str).eq(policy::FP_FUNCTIONS.iter().copied()) {
+        return Err(format!("FP/SIMD registers must be used in {:?} only, but are used in {fp:?}", policy::FP_FUNCTIONS));
+    }
+    println!("xtask: policy: FP/SIMD registers only in the save and load code");
     Ok(())
 }
 
@@ -315,7 +324,7 @@ fn test() -> Result<(), String> {
     clippy.args(["--target", KERNEL_TARGET, "--", "-D", "warnings"]);
     run(clippy, "cargo clippy (kernel crates and user programs)")?;
 
-    check_mmu_off_instructions()?;
+    check_instructions()?;
 
     for s in scenarios::SCENARIOS {
         let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
