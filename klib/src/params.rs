@@ -2,7 +2,7 @@
 //! The boot command line: which program is `init`, and its arguments.
 //! Linux counterparts: `next_arg` (`lib/cmdline.c:237-284`), `parse_args`
 //! (`kernel/params.c`), and `rdinit=` and the words after `--` in
-//! `init/main.c:590-601`, `:1026-1033`.
+//! `init/main.c:590-601`, `:1026-1033`. `user_reserve_pages=` is our own.
 
 use alloc::vec::Vec;
 
@@ -18,6 +18,9 @@ pub struct BootParams {
     pub rdinit: Option<Vec<u8>>,
     /// Its arguments, without `argv[0]`.
     pub init_args: Vec<Vec<u8>>,
+    /// How many pages programs must leave free for the kernel (M6 plan,
+    /// Decision 4).
+    pub user_reserve_pages: Option<usize>,
     /// The options that we do not know.
     pub ignored: Vec<Vec<u8>>,
 }
@@ -30,6 +33,14 @@ pub enum ParamError {
     TooManyArgs,
     /// `rdinit=` names no program.
     EmptyRdinit,
+    /// `user_reserve_pages=` is not a decimal number, or a too large one.
+    BadReserve,
+}
+
+/// A decimal number: digits only, so no sign either.
+fn decimal(digits: &[u8]) -> Option<usize> {
+    let digits = core::str::from_utf8(digits).ok()?;
+    digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())?
 }
 
 /// Take the first word off `rest`. Double quotes keep white space inside a
@@ -57,8 +68,8 @@ fn next_word(rest: &mut &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Read the command line. In front of a word `--` are the kernel's options:
-/// the last `rdinit=` counts, and the others go to `ignored`. Everything
-/// after it goes to init.
+/// the last `rdinit=` and the last `user_reserve_pages=` count, and the
+/// unknown ones go to `ignored`. Everything after it goes to init.
 pub fn parse(cmdline: &[u8]) -> Result<BootParams, ParamError> {
     if cmdline.len() > COMMAND_LINE_SIZE {
         return Err(ParamError::TooLong);
@@ -76,6 +87,8 @@ pub fn parse(cmdline: &[u8]) -> Result<BootParams, ParamError> {
             after_dashes = true;
         } else if let Some(path) = word.strip_prefix(b"rdinit=") {
             params.rdinit = Some(path.to_vec());
+        } else if let Some(pages) = word.strip_prefix(b"user_reserve_pages=") {
+            params.user_reserve_pages = Some(decimal(pages).ok_or(ParamError::BadReserve)?);
         } else {
             params.ignored.push(word);
         }
@@ -140,6 +153,18 @@ mod tests {
         assert_eq!(parse(with(33).as_bytes()), Err(ParamError::TooManyArgs));
         assert_eq!(parse(b"rdinit="), Err(ParamError::EmptyRdinit));
         assert_eq!(parse(b"rdinit=/a rdinit=\"\""), Err(ParamError::EmptyRdinit));
+    }
+
+    #[test]
+    fn user_reserve() {
+        let pages = |cmdline: &[u8]| parse(cmdline).map(|p| p.user_reserve_pages);
+        assert_eq!(pages(b"user_reserve_pages=512"), Ok(Some(512)));
+        assert_eq!(pages(b"user_reserve_pages=512 quiet user_reserve_pages=1024"), Ok(Some(1024)));
+        assert_eq!(pages(b"user_reserve_page=1 -- user_reserve_pages=x"), Ok(None));
+        for bad in ["", "-1", "+1", "12x", "0x10", " 1", "123456789012345678901234567890"] {
+            let cmdline = ["user_reserve_pages=", bad].concat();
+            assert_eq!(pages(cmdline.as_bytes()), Err(ParamError::BadReserve), "{bad:?}");
+        }
     }
 
     #[test]

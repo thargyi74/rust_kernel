@@ -5,8 +5,8 @@
 //! prints `forktest: <what> OK`, or `forktest: FAIL step N` and returns N.
 //! With `argv[1] == "quiet"` it prints only failures; with
 //! `argv[1] == "exit"` it exits 0 at once (step 13 execs it so in quiet
-//! mode). Linux counterpart:
-//! none (the kernel's `tools/testing/selftests` has similar checks).
+//! mode), and with `argv[1] == "letters"` it only checks step 15's
+//! arguments. Linux counterpart: none (the kernel's `tools/testing/selftests` has similar checks).
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
@@ -37,6 +37,20 @@ const UNMAPPED: u64 = 0x50_0000;
 const TOO_MANY: usize = 4200;
 static MANY_ARGS: [AtomicU64; TOO_MANY + 1] = [const { AtomicU64::new(0) }; TOO_MANY + 1];
 
+/// Step 15: this many one-letter arguments, letter `i % 26` of the alphabet
+/// for number `i`. They are 18,000 bytes with their pointers, which fits.
+const LETTER_ARGS: usize = 1800;
+/// Each letter with its NUL.
+static LETTERS: [[u8; 2]; 26] = {
+    let mut letters = [[0; 2]; 26];
+    let mut i = 0;
+    while i < 26 {
+        letters[i][0] = b'a' + i as u8;
+        i += 1;
+    }
+    letters
+};
+
 /// `CLONE_VM` (`uapi/linux/sched.h:11`): refused, `clone` is only `fork`.
 const CLONE_VM: u64 = 0x100;
 
@@ -48,10 +62,10 @@ const HZ: u64 = 250;
 /// The first byte of the text: mapped, but read-only.
 const TEXT: u64 = 0x40_0000;
 
-/// The lowest page of the 64 KiB stack area (`STACK_TOP - STACK_SIZE`):
+/// The lowest page of the 8 MiB stack area (`STACK_TOP - STACK_SIZE`):
 /// inside the area, but far below anything this program's stack reaches,
 /// so it is mapped only when something first touches it.
-const STACK_AREA_BOTTOM: u64 = 0x3fff_0000;
+const STACK_AREA_BOTTOM: u64 = 0x3f80_0000;
 
 /// A `.data` static that a child changes in its own copy (step 3).
 static SHARED: AtomicU64 = AtomicU64::new(1);
@@ -108,12 +122,18 @@ fn main(args: &sys::Args) -> i32 {
     match args.arg(1) {
         Some(b"quiet") => LOUD.store(0, Relaxed),
         Some(b"exit") => return 0,
+        Some(b"letters") => return i32::from(!letters_arrived(args)),
         _ => {}
     }
     match run() {
         Ok(()) => 0,
         Err(step) => fail(step),
     }
+}
+
+/// Whether the arguments after `letters` are the ones step 15 passes.
+fn letters_arrived(args: &sys::Args) -> bool {
+    args.argc() == 2 + LETTER_ARGS && (0..LETTER_ARGS).all(|i| args.arg(2 + i) == Some(&LETTERS[i % 26][..1]))
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -261,5 +281,21 @@ fn run() -> Result<(), u8> {
     check(sys::wait4(child, &mut st, 0) == i64::from(child) && st == 0, 14)?;
     check(preempted, 14)?;
     ok(b"forktest: a spinning child preempted its parent OK\n");
+
+    // 15: many short arguments, in order and whole.
+    MANY_ARGS[0].store(addr(b"forktest\0"), Relaxed);
+    MANY_ARGS[1].store(addr(b"letters\0"), Relaxed);
+    for (i, slot) in MANY_ARGS[2..2 + LETTER_ARGS].iter().enumerate() {
+        slot.store(addr(&LETTERS[i % 26]), Relaxed);
+    }
+    MANY_ARGS[2 + LETTER_ARGS].store(0, Relaxed);
+    let child = spawn(|| {
+        let envp = [0u64];
+        sys::execve(addr(b"/forktest\0"), MANY_ARGS.as_ptr() as u64, envp.as_ptr() as u64);
+        100
+    })
+    .ok_or(15)?;
+    check(sys::wait4(child, &mut st, 0) == i64::from(child) && st == 0, 15)?;
+    ok(b"forktest: 1800 short arguments arrive whole OK\n");
     Ok(())
 }

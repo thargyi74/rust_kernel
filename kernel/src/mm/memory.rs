@@ -8,7 +8,9 @@
 
 use crate::kernel::sched::core::try_current;
 use crate::mm::mmap::current_mm;
+use crate::pr_info;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use foundation::mm::nr_free_pages;
 use foundation::user::UserFault;
 use klib::mm::addr::PAGE_SIZE;
 use klib::mm::vma::{FaultAccess, access_allowed};
@@ -21,6 +23,25 @@ const USER_RESERVE_PAGES: usize = 4096;
 
 /// The reserve in use. A plain load and store.
 static USER_RESERVE: AtomicUsize = AtomicUsize::new(USER_RESERVE_PAGES);
+
+/// The smallest reserve that `user_reserve_pages=` may ask for: 1 MiB. With
+/// less, a program could bring back the panic that the reserve prevents.
+const USER_RESERVE_MIN: usize = 256;
+
+/// Changes the reserve to `pages` (`user_reserve_pages=`). Called once,
+/// before the first user program.
+///
+/// # Panics
+///
+/// Panics if `pages` is less than `USER_RESERVE_MIN` or more than half of
+/// the pages that are free now.
+pub fn set_user_reserve(pages: usize) {
+    if pages < USER_RESERVE_MIN || pages as u64 > nr_free_pages() / 2 {
+        panic!("user_reserve_pages={pages} is out of range");
+    }
+    USER_RESERVE.store(pages, Relaxed);
+    pr_info!("rust_kernel: user memory reserve: {} pages", pages);
+}
 
 /// How many free pages an allocation of user pages must leave.
 pub fn user_reserve() -> usize {

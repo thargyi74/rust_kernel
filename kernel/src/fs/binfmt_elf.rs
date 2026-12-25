@@ -3,6 +3,7 @@
 //! `load_elf_binary` (`fs/binfmt_elf.c:829`), with `elf_load` for each
 //! segment and `create_elf_tables` for the stack (`klib::exec`).
 
+use crate::fs::exec::ARG_MAX;
 use crate::mm::mmap::AddressSpace;
 use klib::elf::{ElfError, parse};
 use klib::exec::{AuxInfo, StackError, build_initial_stack};
@@ -17,10 +18,11 @@ const STACK_PROT: Prot = Prot { read: true, write: true, exec: false };
 
 /// Builds the address space of the program in `file`: an area for each
 /// segment, with its file bytes written in; the stack area
-/// `[STACK_TOP - STACK_SIZE, STACK_TOP)`; and the initial stack with `argv`, `envp` and `filename` (`AT_EXECFN`), in at
-/// most half the stack. Only the pages those writes touch are mapped: the
-/// rest (`.bss`, the stack below the initial one) are demand-zero, mapped
-/// by the first fault on them (`kernel::mm::memory`). Returns the space, the entry point and the new
+/// `[STACK_TOP - STACK_SIZE, STACK_TOP)`; and the initial stack with `argv`,
+/// `envp` and `filename` (`AT_EXECFN`), in at most `ARG_MAX` bytes. Only the
+/// pages those writes touch are mapped: the rest (`.bss`, the stack below
+/// the initial one) are demand-zero, mapped by the first fault on them
+/// (`kernel::mm::memory`). Returns the space, the entry point and the new
 /// `sp`. Nothing of the running task changes: the caller decides whether
 /// to switch to it (the point of no return is in `exec_file`).
 pub fn load_elf_binary(
@@ -56,7 +58,7 @@ pub fn load_elf_binary(
     random[..8].copy_from_slice(&rng.next_u64().to_le_bytes());
     random[8..].copy_from_slice(&rng.next_u64().to_le_bytes());
     let aux = AuxInfo { phdr: elf.phdr_addr, phnum: u64::from(elf.phnum), entry: elf.entry };
-    let stack = build_initial_stack(STACK_TOP, STACK_SIZE / 2, filename, argv, envp, &aux, &random)
+    let stack = build_initial_stack(STACK_TOP, ARG_MAX as u64, filename, argv, envp, &aux, &random)
         .map_err(StackError::errno)?;
     mm.write(stack.sp, &stack.bytes)?;
     Ok((mm, elf.entry, stack.sp))

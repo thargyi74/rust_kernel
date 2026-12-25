@@ -25,10 +25,12 @@ use klib::uapi::fcntl::AT_FDCWD;
 /// (`uapi/linux/binfmts.h:15`).
 const MAX_ARG_STRLEN: usize = 32 * 4096;
 /// The most bytes of strings (with their NULs) and pointers that `execve`
-/// takes in all: half the 64 KiB stack area, as `load_elf_binary` gives
-/// the initial stack (M4 plan; Linux allows a quarter of the stack rlimit,
+/// takes in all, and the most that `load_elf_binary` lets the initial stack
+/// use (M4 plan; Linux allows a quarter of the stack rlimit,
 /// `bprm_stack_limits`).
-const ARG_MAX: usize = 32 * 1024;
+pub const ARG_MAX: usize = 32 * 1024;
+/// How much of a string `copy_string` reads at a time.
+const COPY_CHUNK: usize = 256;
 
 /// The last part of `path`, after its last `/` (Linux `kbasename`).
 fn kbasename(path: &[u8]) -> &[u8] {
@@ -163,18 +165,29 @@ impl Strings {
     }
 
     /// Copies the string at user address `p` in, charged with its NUL
-    /// (Linux `copy_strings`), and returns where it lies in `bytes`.
+    /// (Linux `copy_strings`), and returns where it lies in `bytes`. It goes
+    /// through a small buffer, so many short strings cost little.
     fn copy_string(&mut self, p: u64) -> Result<Range<usize>, i64> {
         // Room for the longest string allowed and its NUL: no NUL within
         // that is `-E2BIG`.
         let room = self.budget.min(MAX_ARG_STRLEN);
         let start = self.bytes.len();
-        self.bytes.resize(start + room, 0);
-        let len = strncpy_from_user(&mut self.bytes[start..], UserPtr(p)).map_err(|_| -EFAULT)?;
-        if len == room {
-            return Err(-E2BIG);
+        let mut chunk = [0u8; COPY_CHUNK];
+        let mut len = 0;
+        loop {
+            let want = (room - len).min(COPY_CHUNK);
+            if want == 0 {
+                return Err(-E2BIG);
+            }
+            let from = p.checked_add(len as u64).ok_or(-EFAULT)?;
+            let got = strncpy_from_user(&mut chunk[..want], UserPtr(from)).map_err(|_| -EFAULT)?;
+            self.bytes.extend_from_slice(&chunk[..got]);
+            len += got;
+            // Less than asked for: the NUL was there.
+            if got < want {
+                break;
+            }
         }
-        self.bytes.truncate(start + len);
         self.charge(len + 1)?;
         Ok(start..start + len)
     }

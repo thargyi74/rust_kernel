@@ -60,3 +60,8 @@ bench = false
 name = "memtest"
 test = false
 bench = false
+
+[[bin]]
+name = "pie"
+test = false
+bench = false

@@ -18,6 +18,9 @@ SECTIONS
     .text : { KEEP(*(.text._start)) *(.text .text.*) }
     . = ALIGN(4096);
     .rodata : { *(.rodata .rodata.*) }
+    /* No relocations: these programs run where they are linked. */
+    __rela_start = .;
+    __rela_end = .;
     . = ALIGN(4096);
     .data : { *(.data .data.*) }
     . = ALIGN(4096);

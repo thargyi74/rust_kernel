@@ -11,6 +11,8 @@ pub struct Scenario {
     pub features: &'static [&'static str],
     /// Value of QEMU's `-machine` option.
     pub machine: &'static str,
+    /// The kernel's boot command line (QEMU's `-append`); none if empty.
+    pub cmdline: &'static str,
     pub expect: Expect,
     /// A run longer than this is a hang, and fails.
     pub timeout: Duration,
@@ -21,6 +23,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "boot",
         features: &[],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "rust_kernel: booting on aarch64",
@@ -113,6 +116,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "forktest: fork+exec+wait OK",
                 // A task at EL0 is switched out on the tick (Decision 6).
                 "forktest: a spinning child preempted its parent OK",
+                "forktest: 1800 short arguments arrive whole OK",
                 "init: forktest[",
                 "] exited with code 0",
                 // Files (M5): openat, read, close and dup3.
@@ -173,6 +177,13 @@ pub const SCENARIOS: &[Scenario] = &[
                 "memtest: fork without enough memory gives -ENOMEM OK",
                 "init: memtest[",
                 "] exited with code 0",
+                // A static PIE relocates itself (M6 plan, Task 8).
+                "pie: loaded at the ET_DYN base OK",
+                "pie: AT_PHDR and AT_ENTRY hold real addresses OK",
+                "pie: a static pointer was relocated OK",
+                "pie: args: [from-init]",
+                "init: pie[",
+                "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
                 // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
                 // other process to have made progress since the one before.
@@ -204,6 +215,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "pipetest: FAIL",
                 "fptest: FAIL",
                 "memtest: FAIL",
+                "pie: FAIL",
                 "user panic",
                 "init: FAIL",
                 "spin 1: FAIL",
@@ -218,6 +230,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "panic",
         features: &["test-panic"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "rust_kernel: booting on aarch64",
@@ -233,6 +246,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "el2",
         features: &[],
         machine: "virt,virtualization=on",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "rust_kernel: CurrentEL = EL2",
@@ -248,6 +262,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "fault",
         features: &["test-fault"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "Internal error: Oops - BRK: 00000000f2000123 [#1]",
@@ -265,6 +280,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "nested-fault",
         features: &["test-nested-fault"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &["psci: probing for conduit method from DT."],
             must_contain_anywhere: &[],
@@ -281,6 +297,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "unmapped",
         features: &["test-unmapped"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "rust_kernel: MMU on",
@@ -303,6 +320,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "early-lock",
         features: &["test-early-lock"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: SpinLock used before the MMU is on"],
             must_contain_anywhere: &[],
@@ -316,6 +334,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "recursive-panic",
         features: &["test-recursive-panic"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: ", "rust_kernel: recursive panic, powering off"],
             must_contain_anywhere: &[],
@@ -329,6 +348,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "oom",
         features: &["test-oom"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: memory allocation of 8 bytes failed"],
             must_contain_anywhere: &[],
@@ -343,6 +363,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "stack-overflow",
         features: &["test-stack-overflow"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "rust_kernel: MMU on",
@@ -362,6 +383,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "kstack-overflow",
         features: &["test-kstack-overflow"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "Insufficient stack space to handle exception!",
@@ -379,6 +401,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "init-exit",
         features: &["test-init-exit"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000300"],
             must_contain_anywhere: &[],
@@ -395,6 +418,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "switch-in-irq",
         features: &["test-switch-in-irq"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "rust_kernel: context switch self-test OK",
@@ -412,6 +436,7 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "sea",
         features: &["test-sea"],
         machine: "virt",
+        cmdline: "",
         expect: Expect {
             must_contain: &[
                 "psci: probing for conduit method from DT.",
@@ -422,5 +447,26 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain: &["Unable to handle kernel", "reboot: Power down"],
         },
         timeout: Duration::from_secs(10),
+    },
+    Scenario {
+        // The boot command line picks PID 1, its arguments and the memory
+        // reserve. `pie` powers the machine off itself.
+        name: "rdinit",
+        features: &[],
+        machine: "virt",
+        cmdline: "rdinit=/pie user_reserve_pages=8192 nonsense -- one \"two words\"",
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/pie user_reserve_pages=8192 nonsense",
+                "rust_kernel: user memory reserve: 8192 pages",
+                "rust_kernel: ignored boot option: nonsense",
+                "pie: loaded at the ET_DYN base OK",
+                "pie: args: [one] [two words]",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            must_not_contain: &["Kernel panic", "pie: FAIL", "Hello from EL0!"],
+        },
+        timeout: Duration::from_secs(60),
     },
 ];

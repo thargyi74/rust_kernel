@@ -32,9 +32,11 @@ pub const TASK_SIZE: u64 = 0x4000_0000;
 pub const KERNEL_SLOT_START: u64 = TASK_SIZE;
 pub const KERNEL_SLOT_END: u64 = 2 * TASK_SIZE;
 
-/// The top of every user stack, and the fixed size of its VMA.
+/// The top of every user stack, and the fixed size of its VMA: 8 MiB, the
+/// size that programs expect (`_STK_LIM`, `uapi/linux/resource.h`). Its
+/// pages are mapped only when they are touched.
 pub const STACK_TOP: u64 = TASK_SIZE;
-pub const STACK_SIZE: u64 = 0x1_0000;
+pub const STACK_SIZE: u64 = 0x80_0000;
 
 /// Where a position-independent program is loaded (Linux
 /// `ELF_ET_DYN_BASE`; there a program without an interpreter goes to the
@@ -656,7 +658,8 @@ mod tests {
     fn m4_layout_constants() {
         assert_eq!(TASK_SIZE, 0x4000_0000);
         assert_eq!((KERNEL_SLOT_START, KERNEL_SLOT_END), (0x4000_0000, 0x8000_0000));
-        assert_eq!((STACK_TOP, STACK_SIZE), (TASK_SIZE, 0x1_0000));
+        assert_eq!((STACK_TOP, STACK_SIZE), (TASK_SIZE, 0x80_0000));
+        assert_eq!(MMAP_TOP + 0x10_0000, STACK_TOP - STACK_SIZE, "a gap of 1 MiB below the stack");
         assert_eq!((THREAD_SIZE, THREAD_ALIGN), (1 << THREAD_SHIFT, 2 << THREAD_SHIFT));
         // The last stack slot and the ioremap area stay apart.
         let last = kstack_base(KSTACK_SLOTS - 1).unwrap().as_u64();

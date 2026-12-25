@@ -20,7 +20,7 @@ const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
 /// The user programs in the boot archive (`user/src/bin`): `init`, then
 /// the programs in the order `init` runs them.
-const USER_PROGRAMS: [&str; 11] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest"];
+const USER_PROGRAMS: [&str; 12] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest", "pie"];
 
 /// The environment variable that tells the kernel crate where the boot
 /// archive is (`kernel/src/usr/initramfs_data.rs`).
@@ -195,8 +195,9 @@ fn json_string_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
-/// The QEMU command line from the plan's Global Constraints.
-fn qemu_command(image: &Path, machine: &str) -> Command {
+/// The QEMU command line from the plan's Global Constraints, with `cmdline`
+/// as the kernel's boot command line if it is not empty.
+fn qemu_command(image: &Path, machine: &str, cmdline: &str) -> Command {
     let mut cmd = Command::new("qemu-system-aarch64");
     cmd.current_dir(root())
         .args(["-machine", machine])
@@ -204,6 +205,9 @@ fn qemu_command(image: &Path, machine: &str) -> Command {
         .args(["-nographic", "-no-reboot", "-accel", "tcg"])
         .arg("-kernel")
         .arg(image);
+    if !cmdline.is_empty() {
+        cmd.args(["-append", cmdline]);
+    }
     cmd
 }
 
@@ -215,7 +219,7 @@ fn run_interactive(el2: bool) -> Result<(), String> {
         "virt"
     };
     println!("xtask: starting QEMU (quit with Ctrl-A then X)");
-    run(qemu_command(&image, machine), "qemu-system-aarch64")
+    run(qemu_command(&image, machine, ""), "qemu-system-aarch64")
 }
 
 /// The rules about instructions (see `policy`): in the default kernel, atomic
@@ -329,7 +333,7 @@ fn test() -> Result<(), String> {
     for s in scenarios::SCENARIOS {
         let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
         let image = build_image(&features)?;
-        let out = qemu::run_with_timeout(qemu_command(&image, s.machine), s.timeout)
+        let out = qemu::run_with_timeout(qemu_command(&image, s.machine, s.cmdline), s.timeout)
             .map_err(|e| format!("scenario {}: cannot start QEMU: {e}", s.name))?;
         if out.exit != Exit::Exited(Some(0)) {
             return Err(format!(

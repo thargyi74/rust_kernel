@@ -89,6 +89,11 @@ pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_ANONYMOUS: i32 = 0x20;
 pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 
+/// Keys of the auxiliary vector (`uapi/linux/auxvec.h:11-17`).
+pub const AT_PHDR: u64 = 3;
+pub const AT_PHNUM: u64 = 5;
+pub const AT_ENTRY: u64 = 9;
+
 /// The length of `/etc/message`.
 pub const MESSAGE_LEN: usize = 12_288;
 
@@ -113,13 +118,39 @@ pub const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
 // `sp` at `argc` (`create_elf_tables`). The linker script puts it at the
 // start of the text. It hands `sp` to `start`, as nolibc's `_start` does
 // (`arch-arm64.h:146-152`).
+//
+// Before that, it relocates a static PIE (`pie.ld`), as musl's start code
+// does: the kernel puts such a program somewhere else than at its link
+// address 0, so every pointer in its data must grow by that distance. Each
+// entry of the table is `r_offset`, `r_info`, `r_addend` (`Elf64_Rela`), and
+// only `R_AARCH64_RELATIVE` (1027) can occur in a program without symbols;
+// any other one stops the program here. No Rust code may run earlier: it
+// could use such a pointer. The table is empty for all other programs.
 global_asm!(
     ".pushsection .text._start, \"ax\"",
     ".global _start",
     ".type _start, %function",
     "_start:",
     "mov x0, sp",
-    "b {start}",
+    // `_start` is in the first page of the file, which is linked at 0.
+    "adr x9, _start",
+    "and x9, x9, #0xfffffffffffff000",
+    "adrp x10, __rela_start",
+    "add x10, x10, :lo12:__rela_start",
+    "adrp x11, __rela_end",
+    "add x11, x11, :lo12:__rela_end",
+    "2: cmp x10, x11",
+    "b.hs 4f",
+    "ldp x12, x13, [x10]",
+    "ldr x14, [x10, #16]",
+    "add x10, x10, #24",
+    "cmp x13, #1027",
+    "b.ne 3f",
+    "add x14, x14, x9",
+    "str x14, [x9, x12]",
+    "b 2b",
+    "3: udf #0",
+    "4: b {start}",
     ".popsection",
     start = sym start,
 );
@@ -140,9 +171,9 @@ impl Args {
     fn word(&self, i: usize) -> u64 {
         // SAFETY: the kernel built the table at `sp` before the first
         // instruction ran, and nothing writes it: `argc`, `argc + 1` argv
-        // words and the envp words up to their NULL all lie above `sp`, and
-        // callers read only those (`arg` checks `argc`, `env` stops at the
-        // NULL). The stack memory stays mapped for the life of the program.
+        // words, the envp words up to their NULL and the auxv pairs up to
+        // `AT_NULL` all lie above `sp`, and callers read only those (`arg`
+        // checks `argc`, `env` and `aux` stop at the end). The stack memory stays mapped for the life of the program.
         unsafe { self.sp.add(i).read() }
     }
 
@@ -168,6 +199,23 @@ impl Args {
             }
         }
         Some(c_str(self.word(first + i)))
+    }
+
+    /// The value of `key` in the auxiliary vector, the key and value pairs
+    /// after `envp`'s NULL, up to `AT_NULL`.
+    pub fn aux(&self, key: u64) -> Option<u64> {
+        let mut at = 1 + self.argc() + 1;
+        while self.word(at) != 0 {
+            at += 1;
+        }
+        at += 1;
+        while self.word(at) != 0 {
+            if self.word(at) == key {
+                return Some(self.word(at + 1));
+            }
+            at += 2;
+        }
+        None
     }
 }
 
@@ -484,6 +532,13 @@ unsafe extern "C" {
     /// The page-aligned end of the program's memory (`user.ld`); only its
     /// address is used.
     static __user_end: u8;
+    /// The first instruction; only its address is used.
+    fn _start();
+}
+
+/// The address where `_start` is now.
+pub fn start_address() -> u64 {
+    _start as *const () as u64
 }
 
 /// The page-aligned end of the program's memory: the end of the area that
@@ -710,12 +765,13 @@ pub fn fp_check_for(seed: u64, ms: u64) -> bool {
     true
 }
 
-/// Reads 8 bytes at `addr`, for the user-fault test.
+/// Reads 8 bytes at `addr`, for the user-fault test and to look at the
+/// program's own ELF header.
 pub fn read_u64(addr: u64) -> u64 {
-    // SAFETY: the program calls this only with an address it may not read
-    // (the kernel image): the load faults, the kernel kills the program, and
-    // this function never returns, so no value is ever produced from memory
-    // that Rust does not own.
+    // SAFETY: callers pass an address they may not read (the kernel image),
+    // so the load faults, the kernel kills the program, and this function
+    // never returns; or an 8-byte aligned one in the program's ELF header or
+    // program headers, which are mapped read-only and hold no Rust object.
     unsafe { core::ptr::read_volatile(addr as *const u64) }
 }
 

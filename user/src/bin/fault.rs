@@ -3,7 +3,7 @@
 //! must kill it with SIGSEGV and go on (M3 plan, Task 11; M4 plan, Task
 //! 14). Linux counterpart: none.
 //! - `kernel`: read kernel memory;
-//! - `stack`: recurse until the stack runs past its 64 KiB area.
+//! - `stack`: recurse until the stack runs past its 8 MiB area.
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]

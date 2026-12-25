@@ -15,27 +15,35 @@ use crate::kernel::signal::user_fault_kill;
 use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
-use crate::mm::memory::handle_mm_fault;
+use crate::mm::memory::{handle_mm_fault, set_user_reserve};
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
 use crate::mm::selftest::{
     heap_selftest, kstack_selftest, page_alloc_selftest, uaccess_selftest, user_page_table_selftest,
 };
 use crate::{pr_err, pr_info};
 use crate::time::tick_common::{tick_selftest, time_init};
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::ops::Range;
-use foundation::boot::BootInfo;
+use foundation::boot::{BootFdt, BootInfo};
 use foundation::mm::{boot_stack_unused, paging_init};
+use foundation::sync::SpinLock;
 use foundation::user::{KernelHooks, set_kernel_hooks};
 use klib::fs::open::OpenFlags;
 use klib::mm::layout::THREAD_SIZE;
+use klib::params::{self, BootParams};
 use klib::process::INIT_PID;
 
 /// The environment of `init` and of the programs the kernel starts
 /// (Linux `envp_init`, `init/main.c:199`).
 pub const ENVP_INIT: [&[u8]; 2] = [b"HOME=/", b"TERM=linux"];
 
-/// `init`'s `argv`. With `test-init-exit`, `init` is asked to exit at once.
-const ARGV_INIT: &[&[u8]] = if cfg!(feature = "test-init-exit") { &[b"init", b"exit"] } else { &[b"init"] };
+/// The program that PID 1 runs if there is no `rdinit=`
+/// (`ramdisk_execute_command`, `init/main.c`).
+const DEFAULT_INIT: &[u8] = b"/init";
+
+/// The boot options, from `start_kernel` to `kernel_init`.
+static BOOT_PARAMS: SpinLock<Option<BootParams>> = SpinLock::new(None);
 
 /// The first generic kernel function, called once by the architecture's boot
 /// code (Linux: `start_kernel()`, reached from `__primary_switched`).
@@ -141,6 +149,14 @@ pub fn start_kernel(info: BootInfo) -> ! {
         raise_sgi_self(14).unwrap_or_else(|e| panic!("switch-in-irq: {e:?}"));
         wait_for_interrupt();
     }
+    let params = boot_params(&fdt);
+    if let Some(pages) = params.user_reserve_pages {
+        set_user_reserve(pages);
+    }
+    for word in &params.ignored {
+        pr_info!("rust_kernel: ignored boot option: {}", String::from_utf8_lossy(word));
+    }
+    *BOOT_PARAMS.lock() = Some(params);
     sched_init();
     // How the exception code reaches the kernel (M4 plan, Decision 10).
     set_kernel_hooks(KernelHooks {
@@ -150,6 +166,20 @@ pub fn start_kernel(info: BootInfo) -> ! {
         exit_to_user: exit_to_user_mode,
     });
     rest_init()
+}
+
+/// Reads the boot command line from the device tree (`/chosen`, `bootargs`,
+/// as `early_init_dt_scan_chosen` does), and prints it. None is an empty
+/// one.
+///
+/// # Panics
+///
+/// Panics if the command line breaks a rule of `klib::params`.
+fn boot_params(fdt: &BootFdt) -> BootParams {
+    let bootargs = fdt.find_node("/chosen").and_then(|node| node.property("bootargs")).unwrap_or(&[]);
+    let text = bootargs.split(|&b| b == 0).next().unwrap_or(&[]);
+    pr_info!("Kernel command line: {}", String::from_utf8_lossy(text));
+    params::parse(text).unwrap_or_else(|e| panic!("bad kernel command line: {e:?}"))
 }
 
 /// The end of the boot (`rest_init`, `init/main.c:681-732`): start
@@ -166,9 +196,10 @@ pub fn rest_init() -> ! {
 }
 
 /// PID 1 (`kernel_init`, `init/main.c:1554-1628`): it unpacks the root file
-/// system, runs the self-tests that need tasks, then it execs `/init` (Linux tries `/sbin/init` and others)
-/// and returns, so that `ret_from_fork` drops into it at EL0. `init` runs
-/// the user programs, and powers off with `reboot`.
+/// system, runs the self-tests that need tasks, then it execs the `rdinit=`
+/// program, or `/init` (Linux tries `/sbin/init` and others), and returns,
+/// so that `ret_from_fork` drops into it at EL0. `init` runs the user
+/// programs, and powers off with `reboot`.
 fn kernel_init(_: usize) {
     // Neither starts a task: the exit/wait self-test's children take PIDs
     // 2-5.
@@ -180,7 +211,18 @@ fn kernel_init(_: usize) {
     // After the leak test, so its two threads are not counted as children
     // of the forktest runs.
     sched_selftest();
-    if kernel_execve(b"/init", ARGV_INIT, &ENVP_INIT).is_err() {
+    let params = BOOT_PARAMS.lock().take().unwrap_or_default();
+    let path = params.rdinit.as_deref().unwrap_or(DEFAULT_INIT);
+    let mut argv: Vec<&[u8]> = Vec::from([path]);
+    argv.extend(params.init_args.iter().map(Vec::as_slice));
+    // This scenario's `init` is asked to exit at once.
+    if cfg!(feature = "test-init-exit") {
+        argv.push(b"exit");
+    }
+    if let Err(e) = kernel_execve(path, &argv, &ENVP_INIT) {
+        if params.rdinit.is_some() {
+            panic!("Requested init {} failed (error {}).", String::from_utf8_lossy(path), e);
+        }
         panic!(
             "No working init found.  Try passing init= option to kernel. \
              See Linux Documentation/admin-guide/init.rst for guidance."
