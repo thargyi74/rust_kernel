@@ -11,6 +11,7 @@
 //! errno on failure. The kernel saves and restores every other register.
 
 use core::arch::{asm, global_asm};
+use core::ffi::CStr;
 use core::panic::PanicInfo;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
@@ -25,6 +26,7 @@ const NR_PIPE2: u64 = 59;
 const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
+const NR_EXIT_GROUP: u64 = 94;
 const NR_SCHED_YIELD: u64 = 124;
 const NR_REBOOT: u64 = 142;
 const NR_GETPID: u64 = 172;
@@ -105,6 +107,12 @@ pub fn message_byte(i: usize) -> u8 {
 /// The signal a child sends its parent at exit (`signal.h:28`); `fork` is
 /// `clone(SIGCHLD)`.
 pub const SIGCHLD: u64 = 17;
+/// More `clone` flags (`uapi/linux/sched.h:11-17`), and the ones that
+/// `vfork` uses.
+pub const CLONE_VM: u64 = 0x100;
+pub const CLONE_FS: u64 = 0x200;
+pub const CLONE_VFORK: u64 = 0x4000;
+pub const VFORK: u64 = CLONE_VM | CLONE_VFORK | SIGCHLD;
 /// `wait4`'s option: do not sleep (`wait.h:5`).
 pub const WNOHANG: i32 = 1;
 
@@ -281,6 +289,83 @@ pub fn fork() -> i64 {
 /// `clone(flags, 0, 0, 0, 0)`, for any flags.
 pub fn clone(flags: u64) -> i64 {
     syscall6(NR_CLONE, [flags, 0, 0, 0, 0, 0])
+}
+
+/// `vfork` with a stack for the child, as musl's `posix_spawn` makes it: the
+/// child calls `f(arg)` on `stack`, in this program's memory, while the
+/// caller sleeps. Returns the child's PID once the child has a new program
+/// or has ended, or a negative errno.
+pub fn vfork_run(f: extern "C" fn(u64) -> !, arg: u64, stack: &mut [u8]) -> i64 {
+    // The stack pointer must be a multiple of 16.
+    let top = stack.as_mut_ptr_range().end as u64 & !0xf;
+    let ret: u64;
+    // SAFETY: `svc #0` as in `syscall6`. In the parent it returns with every
+    // register but x0 as it was, and the branch leaves the block. The child
+    // has a copy of all registers, but its `sp` is in `stack`, which is
+    // borrowed for the whole call; it never leaves `f`, so it never uses the
+    // parent's frames. It may change any other memory that `f` can reach:
+    // the asm is not `nomem`, so the compiler expects that, and the parent
+    // sleeps meanwhile, so there is no data race.
+    unsafe {
+        asm!(
+            "svc #0",
+            "cbnz x0, 2f",
+            "mov x29, xzr",
+            "mov x0, x10",
+            "blr x9",
+            "udf #0",
+            "2:",
+            in("x8") NR_CLONE,
+            inout("x0") VFORK => ret,
+            in("x1") top,
+            in("x2") 0u64,
+            in("x3") 0u64,
+            in("x4") 0u64,
+            in("x9") f,
+            in("x10") arg,
+            options(nostack),
+        );
+    }
+    ret as i64
+}
+
+/// `vfork` and `execve(path, argv, NULL)` in the child, which exits with 127
+/// if that fails. `argv` ends in a NULL. Returns the child's PID, or a
+/// negative errno.
+pub fn vfork_exec(path: &CStr, argv: &[*const u8]) -> i64 {
+    let ret: u64;
+    // SAFETY: as in `vfork_run`, but the child keeps the parent's `sp`. So it
+    // must not write to the stack: it uses registers only, and it never
+    // leaves the block. The kernel only reads `path` and `argv`, and checks
+    // every address itself.
+    unsafe {
+        asm!(
+            "svc #0",
+            "cbnz x0, 2f",
+            "mov x0, x9",
+            "mov x1, x10",
+            "mov x2, xzr",
+            "mov x8, #{execve}",
+            "svc #0",
+            "mov x0, #127",
+            "mov x8, #{exit_group}",
+            "svc #0",
+            "udf #0",
+            "2:",
+            execve = const NR_EXECVE,
+            exit_group = const NR_EXIT_GROUP,
+            in("x8") NR_CLONE,
+            inout("x0") VFORK => ret,
+            in("x1") 0u64,
+            in("x2") 0u64,
+            in("x3") 0u64,
+            in("x4") 0u64,
+            in("x9") path.as_ptr(),
+            in("x10") argv.as_ptr(),
+            options(nostack),
+        );
+    }
+    ret as i64
 }
 
 /// `wait4(pid, status, options, NULL)`: the reaped child's PID, 0 (with

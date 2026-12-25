@@ -11,6 +11,7 @@ use crate::fs::file::do_close_on_exec;
 use crate::fs::inode::{FileData, Inode, InodeKind};
 use crate::fs::namei::{getname, lookup, start_dir};
 use crate::fs::ramfs::root;
+use crate::kernel::fork::mm_release;
 use crate::kernel::sched::core::current;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -80,6 +81,9 @@ fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -
     };
     // Not loaded any more, so the last user's drop only frees its pages.
     drop(old);
+    // A `vfork` parent has its memory for itself again. Not earlier: after a
+    // failed exec the child still runs in it.
+    mm_release(&me);
     // The exec cannot fail any more (`exec.c:1201`).
     do_close_on_exec(&me);
     me.set_comm(kbasename(path));

@@ -5,7 +5,7 @@
 
 use crate::fs::file_table::File;
 use crate::mm::mmap::SharedMm;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use foundation::sync::SpinLock;
@@ -70,6 +70,10 @@ pub struct Task {
     /// The file descriptors (Linux `files`). A leaf lock; a file that
     /// leaves the table is dropped after the guard.
     pub files: SpinLock<FdTable<Arc<File>>>,
+    /// For a `vfork` child that still uses its parent's memory: the parent,
+    /// which sleeps until `mm_release` takes this (Linux `vfork_done`). A
+    /// leaf lock.
+    pub vfork_parent: SpinLock<Option<Weak<Task>>>,
 }
 
 /// `name` cut to 15 bytes and NUL-padded, as `strscpy` cuts it.
@@ -92,6 +96,7 @@ impl Task {
             comm: SpinLock::new(comm_bytes(comm.as_bytes())),
             mm: SpinLock::new(None),
             files: SpinLock::new(FdTable::new()),
+            vfork_parent: SpinLock::new(None),
         }
     }
 

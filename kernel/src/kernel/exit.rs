@@ -5,6 +5,7 @@
 //! `:1857-1898`), and `getpid`/`getppid` (`kernel/sys.c:999-1022`).
 
 use crate::fs::file::exit_files;
+use crate::kernel::fork::mm_release;
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_process};
 use crate::kernel::task::{Pid, TaskState};
@@ -57,6 +58,8 @@ pub fn do_exit(status: u32) -> ! {
     // first (M4 plan, Decision 8).
     let mm = current().mm.lock().take();
     drop(mm);
+    // A `vfork` parent has its memory for itself again.
+    mm_release(&current());
     // Before the parent hears of the exit (`exit.c:981`): the fds must not
     // stay open for as long as the task is a zombie.
     exit_files(&current());

@@ -147,14 +147,14 @@ pub fn kernel_thread(f: fn(usize), arg: usize) -> Option<Arc<Thread>> {
 /// `process.c:413-521`): a new stack whose user frame is a copy of the
 /// running thread's, with `x0 = 0`, so the child returns 0 from the
 /// system call; it starts in `ret_from_fork` and goes straight back to
-/// user mode. Its user thread pointer is the live `TPIDR_EL0`, and its
+/// user mode, with its user stack at `newsp` if there is one. Its user thread pointer is the live `TPIDR_EL0`, and its
 /// FP/SIMD registers are the live ones (`arch_dup_task_struct`). `None` if
 /// no kernel stack is left.
 ///
 /// # Panics
 ///
 /// On the idle thread, which has no user frame.
-pub fn fork_thread() -> Option<Arc<Thread>> {
+pub fn fork_thread(newsp: Option<u64>) -> Option<Arc<Thread>> {
     let parent = current_frame();
     let stack = KernelStack::new()?;
     // SAFETY: the new frame goes at the top of a stack just made: mapped
@@ -162,7 +162,7 @@ pub fn fork_thread() -> Option<Arc<Thread>> {
     // nothing else. `parent` is the running thread's user frame: complete
     // (the EL0 stub built it), and only read here; the EL0 handlers hold
     // it only as a raw pointer while a kernel hook runs.
-    let context = unsafe { arch::fork_thread_context(stack.top(), parent) };
+    let context = unsafe { arch::fork_thread_context(stack.top(), parent, newsp) };
     let mut child = Thread::new(Stack::Kernel(stack), context);
     child.tls = AtomicU64::new(arch::read_user_tls());
     child.fp = UnsafeCell::new(fp_state());

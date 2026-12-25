@@ -6,7 +6,8 @@
 //! With `argv[1] == "quiet"` it prints only failures; with
 //! `argv[1] == "exit"` it exits 0 at once (step 13 execs it so in quiet
 //! mode), and with `argv[1] == "letters"` it only checks step 15's
-//! arguments. Linux counterpart: none (the kernel's `tools/testing/selftests` has similar checks).
+//! arguments. Linux counterpart: none (the kernel's
+//! `tools/testing/selftests` has similar checks).
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
@@ -51,7 +52,7 @@ static LETTERS: [[u8; 2]; 26] = {
     letters
 };
 
-/// `CLONE_VM` (`uapi/linux/sched.h:11`): refused, `clone` is only `fork`.
+/// `CLONE_VM` (`uapi/linux/sched.h:11`): refused without `CLONE_VFORK`.
 const CLONE_VM: u64 = 0x100;
 
 /// How long step 14's parent and child each spin, in counter time.
@@ -145,7 +146,7 @@ fn run() -> Result<(), u8> {
     check(sys::getppid() == 1, 1)?;
     ok(b"forktest: getppid is 1 OK\n");
 
-    // 2. Only plain `fork` is supported.
+    // 2. Only plain `fork` and `vfork` are supported.
     check(sys::clone(sys::SIGCHLD | CLONE_VM) == -EINVAL, 2)?;
     ok(b"forktest: clone with CLONE_VM gives -EINVAL OK\n");
 

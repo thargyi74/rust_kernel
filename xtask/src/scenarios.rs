@@ -184,6 +184,15 @@ pub const SCENARIOS: &[Scenario] = &[
                 "pie: args: [from-init]",
                 "init: pie[",
                 "] exited with code 0",
+                // vfork (M6 plan, Task 9).
+                "vforktest: the child's write is seen, and the parent did not run early OK",
+                "vforktest: exec releases the parent OK",
+                "vforktest: a failed exec keeps the parent asleep OK",
+                "vforktest: a child killed by a fault wakes the parent OK",
+                "vforktest: fds are separate OK",
+                "vforktest: other flag words give -EINVAL OK",
+                "init: vforktest[",
+                "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
                 // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
                 // other process to have made progress since the one before.
@@ -216,6 +225,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "fptest: FAIL",
                 "memtest: FAIL",
                 "pie: FAIL",
+                "vforktest: FAIL",
                 "user panic",
                 "init: FAIL",
                 "spin 1: FAIL",

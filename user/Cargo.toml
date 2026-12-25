@@ -65,3 +65,8 @@ bench = false
 name = "pie"
 test = false
 bench = false
+
+[[bin]]
+name = "vforktest"
+test = false
+bench = false
