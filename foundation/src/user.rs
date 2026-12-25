@@ -93,6 +93,11 @@ pub(crate) fn exit_to_user() {
 #[derive(Debug, Clone, Copy)]
 pub struct UserFault {
     pub signal: u8,
+    /// The faulting address (`FAR_EL1`) of an abort; `pc` otherwise.
+    pub addr: u64,
+    /// What a translation fault tried to do: the page fault hook could not
+    /// map a page for it. `None` for every other fault.
+    pub access: Option<FaultAccess>,
     pub pc: u64,
     /// `x30`.
     pub lr: u64,

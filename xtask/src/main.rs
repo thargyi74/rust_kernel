@@ -20,7 +20,7 @@ const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
 /// The user programs in the boot archive (`user/src/bin`): `init`, then
 /// the programs in the order `init` runs them.
-const USER_PROGRAMS: [&str; 10] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest"];
+const USER_PROGRAMS: [&str; 11] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest"];
 
 /// The environment variable that tells the kernel crate where the boot
 /// archive is (`kernel/src/usr/initramfs_data.rs`).

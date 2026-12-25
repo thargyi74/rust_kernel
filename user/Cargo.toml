@@ -55,3 +55,8 @@ bench = false
 name = "fptest"
 test = false
 bench = false
+
+[[bin]]
+name = "memtest"
+test = false
+bench = false

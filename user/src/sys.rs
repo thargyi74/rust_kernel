@@ -15,7 +15,8 @@ use core::panic::PanicInfo;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
 /// `:213-214`, `:264-265`, `:309`; `dup3`, `unlinkat`, `openat`, `close`,
-/// `pipe2` and `read` at `:36`, `:48`, `:74-75`, `:77`, `:82`).
+/// `pipe2` and `read` at `:36`, `:48`, `:74-75`, `:77`, `:82`; `brk`,
+/// `munmap` and `mmap` at `:258-259`, `:267`).
 const NR_DUP3: u64 = 24;
 const NR_UNLINKAT: u64 = 35;
 const NR_OPENAT: u64 = 56;
@@ -28,19 +29,25 @@ const NR_SCHED_YIELD: u64 = 124;
 const NR_REBOOT: u64 = 142;
 const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
+const NR_BRK: u64 = 214;
+const NR_MUNMAP: u64 = 215;
 const NR_CLONE: u64 = 220;
 const NR_EXECVE: u64 = 221;
+const NR_MMAP: u64 = 222;
 const NR_WAIT4: u64 = 260;
 
 /// Error numbers (`errno-base.h:6-36`, `errno.h:8`).
+pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
 pub const ENOEXEC: i64 = 8;
 pub const EBADF: i64 = 9;
 pub const EAGAIN: i64 = 11;
+pub const ENOMEM: i64 = 12;
 pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
 pub const EEXIST: i64 = 17;
+pub const ENODEV: i64 = 19;
 pub const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
@@ -69,6 +76,18 @@ pub const O_CLOEXEC: u32 = 0x8_0000;
 pub const AT_FDCWD: i32 = -100;
 /// `unlinkat`'s flag: remove a directory (`linux/fcntl.h:181`).
 pub const AT_REMOVEDIR: u32 = 0x200;
+
+/// `mmap`'s rights and flags (`asm-generic/mman-common.h:10-31`,
+/// `linux/mman.h:17-18`).
+pub const PROT_NONE: i32 = 0;
+pub const PROT_READ: i32 = 1;
+pub const PROT_WRITE: i32 = 2;
+pub const PROT_EXEC: i32 = 4;
+pub const MAP_SHARED: i32 = 1;
+pub const MAP_PRIVATE: i32 = 2;
+pub const MAP_FIXED: i32 = 0x10;
+pub const MAP_ANONYMOUS: i32 = 0x20;
+pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 
 /// The length of `/etc/message`.
 pub const MESSAGE_LEN: usize = 12_288;
@@ -250,6 +269,49 @@ pub fn getpid() -> i64 {
 /// `getppid()`.
 pub fn getppid() -> i64 {
     syscall6(NR_GETPPID, [0; 6])
+}
+
+/// `mmap(addr, len, prot, flags, -1, off)`: the address, or a negative
+/// errno.
+pub fn mmap(addr: u64, len: u64, prot: i32, flags: i32, off: u64) -> i64 {
+    syscall6(NR_MMAP, [addr, len, prot as u64, flags as u64, -1i64 as u64, off])
+}
+
+/// `munmap(addr, len)`: 0, or a negative errno. No Rust object may live
+/// there: callers pass only what `mmap` or `brk` gave them.
+pub fn munmap(addr: u64, len: u64) -> i64 {
+    syscall3(NR_MUNMAP, addr, len, 0)
+}
+
+/// `brk(end)`: the heap's end after the call.
+pub fn brk(end: u64) -> u64 {
+    syscall3(NR_BRK, end, 0, 0) as u64
+}
+
+/// Writes `byte` at every `step`th address of `[addr, addr + len)`.
+pub fn fill(addr: u64, len: u64, step: u64, byte: u8) {
+    let mut a = addr;
+    while a < addr + len {
+        // SAFETY: callers pass only memory from `mmap` or `brk`, where no
+        // Rust object lives, or an address no area lets them write: then the
+        // store faults and the kernel kills the program.
+        unsafe { core::ptr::write_volatile(a as *mut u8, byte) };
+        a += step;
+    }
+}
+
+/// Whether every `step`th byte of `[addr, addr + len)` is `byte`.
+pub fn filled(addr: u64, len: u64, step: u64, byte: u8) -> bool {
+    let mut a = addr;
+    while a < addr + len {
+        // SAFETY: as in `fill`, for a load. Fresh pages are zeroed by the
+        // kernel, so every byte has a value.
+        if unsafe { core::ptr::read_volatile(a as *const u8) } != byte {
+            return false;
+        }
+        a += step;
+    }
+    true
 }
 
 /// The virtual counter, `CNTVCT_EL0` (the kernel opens it to EL0).

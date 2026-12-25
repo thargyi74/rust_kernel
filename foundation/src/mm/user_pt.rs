@@ -23,6 +23,9 @@ use klib::mm::addr::{PAGE_SIZE, PhysAddr, VirtAddr};
 use klib::mm::layout::{LinearMap, TASK_SIZE};
 use klib::mm::map::{Access, Attrs, MapError, Mapping, MemType};
 
+/// What one entry of a level-2 table covers: 2 MiB.
+const L2_ENTRY_SIZE: u64 = PAGE_SIZE * ENTRIES as u64;
+
 /// The root loaded in `TTBR0`: a user table's `L0`, or `None` for the
 /// kernel's own low table. Taken with IRQs masked, so a switch and a drop
 /// never interleave on this CPU.
@@ -163,6 +166,32 @@ impl UserPageTable {
         Ok(())
     }
 
+    /// Unmaps and frees every mapped page in `[start, end)`, both
+    /// page-aligned; holes are fine (Linux `zap_pte_range`, `mm/memory.c`).
+    /// The level-3 tables stay, for the next pages.
+    pub fn unmap(&mut self, start: u64, end: u64) {
+        let end = end.min(TASK_SIZE);
+        let mut t = UserTables::new();
+        let mut va = start & !(PAGE_SIZE - 1);
+        while va < end {
+            // User space is `L1` slot 0, so `va / 2 MiB` is the `L2` index.
+            let Some(l3) = table_addr(t.table(self.l2)[(va / L2_ENTRY_SIZE) as usize]) else {
+                va = (va & !(L2_ENTRY_SIZE - 1)) + L2_ENTRY_SIZE;
+                continue;
+            };
+            let entry = &mut t.table_mut(l3)[(va / PAGE_SIZE) as usize % ENTRIES];
+            if let Some(pa) = page_addr(*entry) {
+                *entry = 0;
+                // Before the page is freed: until then the program could
+                // still reach it through the TLB, and the next owner's data
+                // with it.
+                arch::flush_tlb_user_page(va);
+                free_page_at(pa);
+            }
+            va += PAGE_SIZE;
+        }
+    }
+
     /// The level-3 descriptor that maps `va`, if any.
     fn leaf(&self, va: u64) -> Option<(PhysAddr, u64)> {
         if va >= TASK_SIZE {
@@ -186,6 +215,13 @@ impl UserPageTable {
     pub fn mapped_pages(&self) -> usize {
         let t = UserTables::new();
         self.l3_tables(&t).map(|(_, l3)| t.table(l3).iter().filter(|&&d| page_addr(d).is_some()).count()).sum()
+    }
+
+    /// How many pages the table owns: the mapped ones, and its tables. A
+    /// [`duplicate`](Self::duplicate) takes as many.
+    pub fn owned_pages(&self) -> usize {
+        let t = UserTables::new();
+        3 + self.l3_tables(&t).count() + self.mapped_pages()
     }
 
     /// Checks that `[va, va + len)` is below `TASK_SIZE` and every page of

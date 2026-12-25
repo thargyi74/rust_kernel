@@ -8,7 +8,9 @@ use crate::fs::file::dup_fd;
 use crate::kernel::pid::{TASKLIST, alloc_pid};
 use crate::kernel::sched::core::{current, wake_up_new_task};
 use crate::kernel::task::Task;
+use crate::mm::mmap::current_mm;
 use alloc::sync::Arc;
+use foundation::sync::SpinLock;
 use klib::uapi::errno::{EINVAL, ENOMEM};
 use klib::uapi::signal::SIGCHLD;
 
@@ -24,12 +26,12 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     }
     let me = current();
     let pid = alloc_pid();
-    // Under the caller's `mm` lock: the copy reads every page through the
-    // linear map and makes no user copy.
-    let mm = match me.mm.lock().as_ref().map(|mm| mm.duplicate()) {
-        Some(Ok(mm)) => Some(mm),
-        Some(Err(e)) => return e,
-        None => None,
+    // Under the space's lock: the copy reads every page through the linear
+    // map and makes no user copy.
+    let copy = current_mm().map(|mm| mm.lock().duplicate()).transpose();
+    let mm = match copy {
+        Ok(mm) => mm.map(|mm| Arc::new(SpinLock::new(mm))),
+        Err(e) => return e,
     };
     let Some(thread) = foundation::task::fork_thread() else { return -ENOMEM };
     let child = Arc::new(Task::new(pid, thread, ""));

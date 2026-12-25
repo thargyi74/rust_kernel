@@ -7,8 +7,25 @@
 //! answer 3).
 
 use crate::kernel::sched::core::try_current;
+use crate::mm::mmap::current_mm;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use foundation::user::UserFault;
 use klib::mm::addr::PAGE_SIZE;
 use klib::mm::vma::{FaultAccess, access_allowed};
+
+/// How many pages stay free for the kernel by default: 16 MiB (M6 plan,
+/// Decision 4). A kernel allocation that fails is a panic, so programs may
+/// not take the last page. Linux has watermarks for this
+/// (`min_free_kbytes`, `mm/page_alloc.c`).
+const USER_RESERVE_PAGES: usize = 4096;
+
+/// The reserve in use. A plain load and store.
+static USER_RESERVE: AtomicUsize = AtomicUsize::new(USER_RESERVE_PAGES);
+
+/// How many free pages an allocation of user pages must leave.
+pub fn user_reserve() -> usize {
+    USER_RESERVE.load(Relaxed)
+}
 
 /// A translation fault at user address `addr`, by `access`: maps a zeroed
 /// page there if the running task's address space has an area that holds
@@ -17,14 +34,23 @@ use klib::mm::vma::{FaultAccess, access_allowed};
 /// (the boot self-tests), no area, an access the area refuses, no memory.
 ///
 /// It runs from the exception code, for EL0 and for user copies, so the
-/// task's `mm` lock is never held across a user copy.
+/// lock of the task's space is never held across a user copy.
 pub fn handle_mm_fault(addr: u64, access: FaultAccess) -> bool {
     let Some(task) = try_current() else { return false };
-    let mut mm = task.mm.lock();
-    let Some(mm) = mm.as_mut() else { return false };
+    let Some(mm) = task.mm.lock().clone() else { return false };
+    let mut mm = mm.lock();
     let Some(vma) = mm.find_vma(addr) else { return false };
     if !access_allowed(vma.prot, access) {
         return false;
     }
     mm.map_page(addr & !(PAGE_SIZE - 1)).is_ok()
+}
+
+/// Whether `f`, which kills the running task, came from a lack of memory:
+/// [`handle_mm_fault`] mapped no page although the area allows the access
+/// (Linux `VM_FAULT_OOM`).
+pub fn fault_was_oom(f: &UserFault) -> bool {
+    let (Some(access), Some(mm)) = (f.access, current_mm()) else { return false };
+    let vma = mm.lock().find_vma(f.addr);
+    vma.is_some_and(|v| access_allowed(v.prot, access))
 }

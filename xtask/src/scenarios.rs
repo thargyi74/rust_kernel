@@ -160,6 +160,19 @@ pub const SCENARIOS: &[Scenario] = &[
                 "fptest: a failed exec keeps them; a new program does not see them OK",
                 "init: fptest[",
                 "] exited with code 0",
+                // mmap, munmap, brk and the memory reserve (M6 plan, Task 7).
+                "memtest: brk grows, shrinks and gives zeros again OK",
+                "memtest: mmap gives zeroed memory OK",
+                "memtest: munmap in the middle leaves both sides OK",
+                "memtest: a guard page over the heap OK",
+                "memtest: bad requests OK",
+                "memtest: a read into unmapped memory gives -EFAULT OK",
+                "memtest: the area limit gives -ENOMEM OK",
+                "Out of memory: Killed process ",
+                "memtest: a program that eats all memory dies alone OK",
+                "memtest: fork without enough memory gives -ENOMEM OK",
+                "init: memtest[",
+                "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
                 // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
                 // other process to have made progress since the one before.
@@ -190,6 +203,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "cat: FAIL",
                 "pipetest: FAIL",
                 "fptest: FAIL",
+                "memtest: FAIL",
                 "user panic",
                 "init: FAIL",
                 "spin 1: FAIL",

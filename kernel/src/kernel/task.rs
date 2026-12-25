@@ -4,7 +4,7 @@
 //! (`include/linux/sched.h:835`), cut down.
 
 use crate::fs::file_table::File;
-use crate::mm::mmap::AddressSpace;
+use crate::mm::mmap::SharedMm;
 use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -63,9 +63,10 @@ pub struct Task {
     /// The name, NUL-padded (Linux `comm`).
     comm: SpinLock<[u8; TASK_COMM_LEN]>,
     /// The user address space; `None` for a kernel thread, which runs on
-    /// the kernel's own low table (Linux `mm`). The lock is never held
-    /// across a user copy, `schedule()`, or a `TASKLIST` or `RQ` lock.
-    pub mm: SpinLock<Option<AddressSpace>>,
+    /// the kernel's own low table (Linux `mm`). Clone the `Arc` out of the
+    /// slot, then lock the space. Neither lock is held across a user copy,
+    /// `schedule()`, a `TASKLIST` or `RQ` lock, or the drop of a `SharedMm`.
+    pub mm: SpinLock<Option<SharedMm>>,
     /// The file descriptors (Linux `files`). A leaf lock; a file that
     /// leaves the table is dropped after the guard.
     pub files: SpinLock<FdTable<Arc<File>>>,

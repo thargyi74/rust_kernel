@@ -44,6 +44,8 @@ pub fn load_elf_binary(
         mm.add_vma(Vma { start, end, prot: seg.prot })?;
         mm.write(seg.vaddr, &file[seg.offset as usize..(seg.offset + seg.filesz) as usize])?;
     }
+    // The heap starts right after the program (`binfmt_elf.c:1330`).
+    mm.init_brk(elf.end);
     let stack_bottom = STACK_TOP - STACK_SIZE;
     mm.add_vma(Vma { start: stack_bottom, end: STACK_TOP, prot: STACK_PROT })?;
 

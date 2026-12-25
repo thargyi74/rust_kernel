@@ -130,6 +130,23 @@ pub(crate) fn flush_tlb_kernel_range(start: u64, size: u64) {
     unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
+/// Drops the cached translation of the user page at `va`, after its entry
+/// was cleared (Linux `flush_tlb_page`, `asm/tlbflush.h`, with `vale1`, this
+/// CPU only, for its `vale1is`). `vale1` drops the last level only, so the
+/// page's tables must stay. The ASID in bits 63:48 is 0, the only one we
+/// use. When this returns, no access goes through the old entry any more,
+/// and the page may be freed.
+pub(crate) fn flush_tlb_user_page(va: u64) {
+    let op = (va >> 12) & ((1 << 44) - 1);
+    // SAFETY: barriers and a TLB invalidate by address: they change no
+    // memory, and the next access walks the tables again. The first `dsb`
+    // makes the cleared entry visible to the walker, the second waits for
+    // the invalidate, and the `isb` drops what is already in the pipeline.
+    unsafe {
+        asm!("dsb ishst", "tlbi vale1, {}", "dsb ish", "isb", in(reg) op, options(nostack, preserves_flags))
+    };
+}
+
 /// A breakpoint with immediate 0x123, for the `fault` scenario.
 #[cfg(feature = "test-hooks")]
 pub(crate) fn breakpoint() {

@@ -173,9 +173,9 @@ extern "C" fn el0t_64_sync_handler(regs: *mut PtRegs) {
         Exception::DataAbort { far, .. } => el0_abort(regs, esr, far, false),
         Exception::InstrAbort { far, .. } => el0_abort(regs, esr, far, true),
         // `el0_undef` → `do_el0_undef` (`traps.c:455-474`).
-        Exception::Undefined => user_fault(regs, esr, SIGILL, FaultKind::Undefined),
+        Exception::Undefined => user_fault(regs, esr, SIGILL, FaultKind::Undefined, None),
         // `el0_inv` → `bad_el0_sync` (`traps.c:889-898`).
-        _ => user_fault(regs, esr, SIGILL, FaultKind::Bad { class: class_str(esr) }),
+        _ => user_fault(regs, esr, SIGILL, FaultKind::Bad { class: class_str(esr) }, None),
     }
     crate::user::exit_to_user();
 }
@@ -207,12 +207,14 @@ fn el0_abort(regs: *mut PtRegs, esr: u64, far: u64, instr: bool) {
         FaultAccess::Read
     };
     local_daif_restore_procctx();
-    if is_translation_fault(esr) && crate::user::handle_page_fault(far, access) {
+    let translation = is_translation_fault(esr);
+    if translation && crate::user::handle_page_fault(far, access) {
         local_daif_mask();
         return;
     }
     let info = fault_info(esr);
-    user_fault(regs, esr, info.signal, FaultKind::Abort { class: class_str(esr), name: info.name })
+    let kind = FaultKind::Abort { class: class_str(esr), name: info.name };
+    user_fault(regs, esr, info.signal, kind, Some((far, translation.then_some(access))))
 }
 
 /// A system call (`el0_svc` → `do_el0_svc`, `entry-common.c:752-761`,
@@ -238,13 +240,21 @@ fn el0_svc(regs: *mut PtRegs) {
 
 /// A fault that kills the process: hand it, with the registers that the
 /// report prints, to the kernel's hook, with DAIF unmasked as Linux's
-/// signal delivery has it. The process never comes back.
-fn user_fault(regs: *mut PtRegs, esr: u64, signal: u8, kind: FaultKind) -> ! {
+/// signal delivery has it. The process never comes back. For an abort,
+/// `abort` is the address, and the access if it was a translation fault.
+fn user_fault(
+    regs: *mut PtRegs,
+    esr: u64,
+    signal: u8,
+    kind: FaultKind,
+    abort: Option<(u64, Option<FaultAccess>)>,
+) -> ! {
     let fault = {
         // SAFETY: `regs` is this exception's frame, and no hook runs while
         // `r` lives.
         let r = unsafe { frame(regs) };
-        UserFault { signal, pc: r.pc, lr: r.regs[30], sp: r.sp, esr, kind }
+        let (addr, access) = abort.unwrap_or((r.pc, None));
+        UserFault { signal, addr, access, pc: r.pc, lr: r.regs[30], sp: r.sp, esr, kind }
     };
     local_daif_restore_procctx();
     crate::user::kill_for(fault)

@@ -29,9 +29,15 @@ pub const NR_REBOOT: u64 = 142;
 pub const NR_GETPID: u64 = 172;
 /// `getppid()` (`syscall.tbl:214`).
 pub const NR_GETPPID: u64 = 173;
+/// `brk(brk)` (`syscall.tbl:258`).
+pub const NR_BRK: u64 = 214;
+/// `munmap(addr, len)` (`syscall.tbl:259`).
+pub const NR_MUNMAP: u64 = 215;
 /// `clone(flags, newsp, parent_tid, tls, child_tid)` (`syscall.tbl:264`).
 pub const NR_CLONE: u64 = 220;
 /// `execve(filename, argv, envp)` (`syscall.tbl:265`).
 pub const NR_EXECVE: u64 = 221;
+/// `mmap(addr, len, prot, flags, fd, off)` (`syscall.tbl:267`).
+pub const NR_MMAP: u64 = 222;
 /// `wait4(pid, wstatus, options, rusage)` (`syscall.tbl:309`).
 pub const NR_WAIT4: u64 = 260;

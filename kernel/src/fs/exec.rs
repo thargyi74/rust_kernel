@@ -15,6 +15,7 @@ use crate::kernel::sched::core::current;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
+use foundation::sync::SpinLock;
 use foundation::task::start_thread;
 use foundation::uaccess::{UserPtr, get_user_u64, strncpy_from_user};
 use klib::uapi::errno::{E2BIG, EACCES, EFAULT};
@@ -65,15 +66,17 @@ pub fn kernel_execve(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), 
 /// (`start_thread`).
 fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), i64> {
     let (mm, entry, sp) = load_elf_binary(file, path, argv, envp)?;
+    let mm = Arc::new(SpinLock::new(mm));
     let me = current();
     let old = {
         // Under the task's `mm` lock, so `TTBR0` and `me.mm` agree for
-        // anyone who looks (the lock order is `mm`, then the loaded table).
+        // anyone who looks (the lock order is the slot, the space, then the
+        // loaded table).
         let mut slot = me.mm.lock();
-        mm.activate();
+        mm.lock().activate();
         slot.replace(mm)
     };
-    // Not loaded any more, so it only frees its pages.
+    // Not loaded any more, so the last user's drop only frees its pages.
     drop(old);
     // The exec cannot fail any more (`exec.c:1201`).
     do_close_on_exec(&me);

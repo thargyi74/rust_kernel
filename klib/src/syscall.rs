@@ -6,8 +6,8 @@
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
 use crate::uapi::unistd::{
-    NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_OPENAT, NR_PIPE2, NR_READ,
-    NR_REBOOT, NR_SCHED_YIELD, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
+    NR_BRK, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_MMAP, NR_MUNMAP,
+    NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_SCHED_YIELD, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
 };
 
 /// A system call, with each argument in its C type.
@@ -36,6 +36,15 @@ pub enum Syscall {
     Exit { code: i32 },
     /// `exit_group(int error_code)` (`kernel/exit.c:1136`).
     ExitGroup { code: i32 },
+    /// `brk(unsigned long brk)` (`mm/mmap.c:117`).
+    Brk { brk: u64 },
+    /// `munmap(unsigned long addr, size_t len)` (`mm/mmap.c:1091`).
+    Munmap { addr: u64, len: u64 },
+    /// `mmap(unsigned long addr, unsigned long len, unsigned long prot,
+    /// unsigned long flags, unsigned long fd, unsigned long off)`
+    /// (`arch/arm64/kernel/sys.c:21`). `prot`, `flags` and `fd` are `int` in
+    /// the C library, so the high halves of their registers say nothing.
+    Mmap { addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: u64 },
     /// `clone(unsigned long clone_flags, unsigned long newsp, int __user
     /// *parent_tidptr, unsigned long tls, int __user *child_tidptr)`, in
     /// the `CLONE_BACKWARDS` order that arm64 uses (`kernel/fork.c:2891`).
@@ -77,6 +86,16 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_WRITE => Syscall::Write { fd: args[0] as u32, buf: args[1], count: args[2] },
         NR_EXIT => Syscall::Exit { code: args[0] as i32 },
         NR_EXIT_GROUP => Syscall::ExitGroup { code: args[0] as i32 },
+        NR_BRK => Syscall::Brk { brk: args[0] },
+        NR_MUNMAP => Syscall::Munmap { addr: args[0], len: args[1] },
+        NR_MMAP => Syscall::Mmap {
+            addr: args[0],
+            len: args[1],
+            prot: args[2] as i32,
+            flags: args[3] as i32,
+            fd: args[4] as i32,
+            off: args[5],
+        },
         NR_CLONE => Syscall::Clone { flags: args[0], newsp: args[1], parent_tid: args[2], tls: args[3], child_tid: args[4] },
         NR_EXECVE => Syscall::Execve { filename: args[0], argv: args[1], envp: args[2] },
         NR_WAIT4 => Syscall::Wait4 { pid: args[0] as i32, wstatus: args[1], options: args[2] as i32, rusage: args[3] },
@@ -133,6 +152,20 @@ mod tests {
         assert_eq!(decode(93, [0x12a, 0, 0, 0, 0, 0]), Syscall::Exit { code: 0x12a });
         assert_eq!(decode(93, [u64::MAX, 0, 0, 0, 0, 0]), Syscall::Exit { code: -1 });
         assert_eq!(decode(94, [3, 0, 0, 0, 0, 0]), Syscall::ExitGroup { code: 3 });
+    }
+
+    #[test]
+    fn decode_memory_calls() {
+        assert_eq!(decode(214, [0x1_0000_0001, 9, 9, 9, 9, 9]), Syscall::Brk { brk: 0x1_0000_0001 });
+        assert_eq!(
+            decode(215, [0x1000_0000, 0x1_0000_1000, 9, 9, 9, 9]),
+            Syscall::Munmap { addr: 0x1000_0000, len: 0x1_0000_1000 }
+        );
+        // `-1` as an `int`: the high half may be zeros.
+        assert_eq!(
+            decode(222, [0x1000_0000, 0x1_0000_1000, 0x7_0000_0003, 0x22, 0xffff_ffff, 0x1_0000_0000]),
+            Syscall::Mmap { addr: 0x1000_0000, len: 0x1_0000_1000, prot: 3, flags: 0x22, fd: -1, off: 0x1_0000_0000 }
+        );
     }
 
     #[test]

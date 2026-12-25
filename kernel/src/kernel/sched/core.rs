@@ -181,11 +181,15 @@ pub fn schedule() {
     drop(prev);
     // The next task's address space, or the kernel's own low table for a
     // kernel thread (`context_switch` → `switch_mm_irqs_off`), after the
-    // `RQ` guard is gone: the order is `mm`, then the loaded table.
-    match next_task.mm.lock().as_ref() {
-        Some(mm) => mm.activate(),
+    // `RQ` guard is gone: the order is the `mm` slot, the space, then the
+    // loaded table.
+    let mm = next_task.mm.lock().clone();
+    match &mm {
+        Some(mm) => mm.lock().activate(),
         None => activate_kernel_table(),
     }
+    // The task's own slot keeps the space alive.
+    drop(mm);
     drop(next_task);
     foundation::task::switch_to(thread);
     local_irq_restore(flags);

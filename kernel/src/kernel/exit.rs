@@ -52,8 +52,9 @@ pub fn do_exit(status: u32) -> ! {
     if pid == INIT_PID {
         panic!("Attempted to kill init! exitcode=0x{status:08x}");
     }
-    // `exit_mm` (`exit.c:974`): the address space goes first. If its table
-    // is loaded, it loads the kernel's own first (M4 plan, Decision 8).
+    // `exit_mm` (`exit.c:974`): the address space goes first. If this is its
+    // last user and its table is loaded, the drop loads the kernel's own
+    // first (M4 plan, Decision 8).
     let mm = current().mm.lock().take();
     drop(mm);
     // Before the parent hears of the exit (`exit.c:981`): the fds must not

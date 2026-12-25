@@ -14,6 +14,7 @@ use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
 use crate::kernel::fork::sys_clone;
 use crate::kernel::reboot::sys_reboot;
 use crate::kernel::sched::core::sys_sched_yield;
+use crate::mm::mmap::{sys_brk, sys_mmap, sys_munmap};
 use crate::pr_info;
 use klib::syscall::{Syscall, decode};
 use klib::uapi::errno::ENOSYS;
@@ -30,6 +31,9 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Pipe2 { fildes, flags } => sys_pipe2(fildes, flags),
         Syscall::Write { fd, buf, count } => sys_write(fd, buf, count),
         Syscall::Exit { code } | Syscall::ExitGroup { code } => sys_exit(code),
+        Syscall::Brk { brk } => sys_brk(brk),
+        Syscall::Munmap { addr, len } => sys_munmap(addr, len),
+        Syscall::Mmap { addr, len, prot, flags, fd, off } => sys_mmap(addr, len, prot, flags, fd, off),
         Syscall::Clone { flags, newsp, .. } => sys_clone(flags, newsp),
         Syscall::Wait4 { pid, wstatus, options, rusage } => sys_wait4(pid, wstatus, options, rusage),
         Syscall::Execve { filename, argv, envp } => sys_execve(filename, argv, envp),
