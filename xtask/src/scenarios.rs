@@ -175,6 +175,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Out of memory: Killed process ",
                 "memtest: a program that eats all memory dies alone OK",
                 "memtest: fork without enough memory gives -ENOMEM OK",
+                "memtest: vfork and exec cannot take the kernel's reserve OK",
                 "init: memtest[",
                 "] exited with code 0",
                 // A static PIE relocates itself (M6 plan, Task 8).

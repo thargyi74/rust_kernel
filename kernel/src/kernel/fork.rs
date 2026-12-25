@@ -9,9 +9,11 @@ use crate::fs::file::dup_fd;
 use crate::kernel::pid::{TASKLIST, alloc_pid};
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_new_task, wake_up_process};
 use crate::kernel::task::{Task, TaskState};
-use crate::mm::mmap::current_mm;
+use crate::mm::mmap::{current_mm, user_pages_available};
 use alloc::sync::Arc;
 use foundation::sync::SpinLock;
+use klib::mm::addr::PAGE_SIZE;
+use klib::mm::layout::THREAD_SIZE;
 use klib::uapi::errno::{EINVAL, ENOMEM};
 use klib::uapi::sched::{CLONE_VFORK, CLONE_VM};
 use klib::uapi::signal::SIGCHLD;
@@ -20,13 +22,17 @@ use klib::uapi::signal::SIGCHLD;
 const FORK: u64 = SIGCHLD as u64;
 /// The flags of `vfork`, and of musl's `posix_spawn`.
 const VFORK: u64 = CLONE_VM | CLONE_VFORK | FORK;
+/// The pages that every child takes from the kernel: its stack, and one for
+/// the small objects in the heap. A zombie keeps them until it is reaped.
+const CHILD_PAGES: usize = (THREAD_SIZE / PAGE_SIZE) as usize + 1;
 
 /// `clone(flags, newsp, ...)`, which is only `fork` (`flags` is `SIGCHLD`,
 /// and `newsp` 0) or `vfork` (`flags` is [`VFORK`]); anything else is
 /// `-EINVAL`. The child gets a new PID, a copy of the caller's user
 /// registers and fd table, and the caller's name; it returns 0 from the
-/// call, and the caller gets the child's PID. `-ENOMEM` if memory or kernel
-/// stacks run out; then nothing of the child is left but its unused PID.
+/// call, and the caller gets the child's PID. `-ENOMEM` if kernel stacks
+/// run out, or if only the kernel's memory reserve is left; then nothing of
+/// the child is left but its unused PID.
 ///
 /// `fork` copies the address space. `vfork` shares it, puts the child's
 /// stack at `newsp` (if it is not 0), and returns in the parent only once
@@ -35,6 +41,11 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     let vfork = flags == VFORK;
     if !vfork && (flags != FORK || newsp != 0) {
         return -EINVAL;
+    }
+    // For `vfork` too, which copies no page: otherwise a program could use up
+    // the reserve with children that it never reaps.
+    if !user_pages_available(CHILD_PAGES) {
+        return -ENOMEM;
     }
     let me = current();
     let pid = alloc_pid();

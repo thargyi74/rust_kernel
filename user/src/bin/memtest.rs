@@ -2,7 +2,7 @@
 //! The memory calls (M6 plan, Task 7): `brk`, `mmap`, `munmap`, their
 //! errors, and what happens when memory runs out. Each step prints
 //! `memtest: <what> OK`, or `memtest: FAIL step N` and returns N. With
-//! `argv[1] == "quiet"` it prints only failures and skips steps 8 and 9,
+//! `argv[1] == "quiet"` it prints only failures and skips steps 8 to 10,
 //! which use nearly all memory. Linux counterpart: none
 //! (`tools/testing/selftests/mm` has similar checks).
 #![no_std]
@@ -15,8 +15,9 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use sys::{
-    EACCES, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EPERM, Line, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
-    MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, brk, fill, filled, mmap, munmap,
+    AT_FDCWD, EACCES, EEXIST, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EPERM, Line, MAP_ANONYMOUS, MAP_FIXED,
+    MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, O_RDONLY, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, brk, fill,
+    filled, mmap, munmap,
 };
 
 const PAGE: u64 = 4096;
@@ -202,7 +203,63 @@ fn run() -> Result<(), u8> {
     });
     check(forker == 0, 9)?;
     ok(b"fork without enough memory gives -ENOMEM");
+
+    let last = status_of(use_all_but_the_reserve);
+    check(last == 0, 10)?;
+    let after = map(MIB, RW, 10)?;
+    fill(after, MIB, 1, 0x78);
+    check(filled(after, MIB, 1, 0x78) && munmap(after, MIB) == 0, 10)?;
+    ok(b"vfork and exec cannot take the kernel's reserve");
     Ok(())
+}
+
+extern "C" fn leave(_: u64) -> ! {
+    sys::exit(0)
+}
+
+/// Step 10's child: takes every page it may have and stays alive, then tries
+/// `vfork` and `execve`, which must both give `-ENOMEM`. Without a check, each
+/// `vfork` child that nobody reaps would take a kernel stack from the reserve.
+fn use_all_but_the_reserve() -> i32 {
+    let mut stack = [0u8; 8 * 1024];
+    let envp = [0u64];
+    // If this exec works after all, the new program exits with 5.
+    let argv = [b"vforktest\0".as_ptr() as u64, b"spin\0".as_ptr() as u64, 0];
+    let exec = |path: &[u8]| sys::execve(path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64);
+    // Both once while there is memory: they must work, and they touch the
+    // stack pages that they need. No new one can come later.
+    let mut status = -1;
+    let pid = sys::vfork_run(leave, 0, &mut stack);
+    if pid <= 0 || sys::wait4(pid as i32, &mut status, 0) != pid || status != 0 || exec(b"/nope\0") != -ENOENT {
+        return 1;
+    }
+    let at = mmap(0, 900 * MIB, RW, ANON, 0);
+    if at < 0 {
+        return 2;
+    }
+    let (start, end) = (at as u64, at as u64 + 900 * MIB);
+    fill(start, 300 * MIB, PAGE, 1);
+    // A write by this program without a free page would kill it. The kernel
+    // reading a path there gives an error instead: `-ENOENT` for the empty
+    // path in a new page, `-EFAULT` if there was none.
+    let mut page = start + 300 * MIB;
+    loop {
+        match sys::openat_raw(AT_FDCWD, page, O_RDONLY, 0) {
+            e if e == -ENOENT => page += PAGE,
+            e if e == -EFAULT => break,
+            _ => return 3,
+        }
+        if page == end {
+            return 4;
+        }
+    }
+    if sys::vfork_run(leave, 0, &mut stack) != -ENOMEM {
+        return 6;
+    }
+    if exec(b"/vforktest\0") != -ENOMEM {
+        return 7;
+    }
+    0
 }
 
 /// Step 7: single pages, read-only and read-write in turn so that no two
