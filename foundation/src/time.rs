@@ -19,18 +19,29 @@ pub struct ArchTimer {
 }
 
 /// Finds the virtual timer's INTID in the boot device tree, reads the
-/// counter rate from `CNTFRQ_EL0`, masks the timer so an old deadline
-/// cannot fire (Linux `arch_timer_of_init`), and closes the timers to EL0
-/// (`arch_counter_set_user_access`, from `arch_timer_starting_cpu`).
+/// counter rate from `CNTFRQ_EL0` (Linux `arch_timer_of_init`), and prepares
+/// this CPU's timer as [`init_secondary`] does.
 pub fn init(fdt: &BootFdt) -> Result<ArchTimer, TimerError> {
     let intid = virt_timer_intid(fdt)?;
     let rate = arch::read_cntfrq();
     if rate == 0 {
         return Err(TimerError::ZeroRate);
     }
-    arch::write_cntv_ctl(ARCH_TIMER_CTRL_IT_MASK);
-    arch::write_cntkctl(cntkctl_user_access(arch::read_cntkctl()));
+    init_secondary();
     Ok(ArchTimer { rate, intid })
+}
+
+/// Prepares the timer of this CPU: masks it, so an old deadline cannot
+/// fire, and closes the timers to EL0 (`arch_timer_starting_cpu`,
+/// `arm_arch_timer.c:823`, with `arch_counter_set_user_access`).
+pub fn init_secondary() {
+    mask();
+    arch::write_cntkctl(cntkctl_user_access(arch::read_cntkctl()));
+}
+
+/// Masks this CPU's timer until the next [`set_next_event`].
+pub(crate) fn mask() {
+    arch::write_cntv_ctl(ARCH_TIMER_CTRL_IT_MASK);
 }
 
 /// The virtual counter (`__arch_counter_get_cntvct`).

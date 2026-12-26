@@ -9,14 +9,14 @@
 //! may be any CPU).
 //!
 //! `JIFFIES`, `NEXT` and `PERIOD` have one writer each and use plain loads
-//! and stores: `time_init` writes `PERIOD` and `RATE` before the timer is
-//! enabled, and afterwards only the tick handler, which runs with
+//! and stores: `time_init` writes `PERIOD`, `RATE` and `INTID` before any
+//! timer is enabled, and afterwards only the tick handler, which runs with
 //! interrupts masked, writes `JIFFIES` (on CPU 0) and its CPU's `NEXT`.
 
 use crate::kernel::sched::core::sched_tick;
 use crate::pr_info;
 use crate::time::timer::run_local_timers;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use foundation::boot::BootFdt;
 use foundation::irq::{enable_irq, request_irq, wait_for_interrupt};
 use foundation::per_cpu;
@@ -35,6 +35,9 @@ static NEXT: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 static PERIOD: AtomicU64 = AtomicU64::new(0);
 /// The counter's rate in Hz.
 static RATE: AtomicU64 = AtomicU64::new(0);
+/// The timer's interrupt. It is a PPI: the same number on every CPU, but each
+/// CPU has its own.
+static INTID: AtomicU32 = AtomicU32::new(0);
 
 /// How many jiffies the self-test waits for.
 const SELFTEST_JIFFIES: u64 = 25;
@@ -54,11 +57,28 @@ pub fn time_init(fdt: &BootFdt) {
     };
     PERIOD.store(period, Relaxed);
     RATE.store(timer.rate, Relaxed);
+    INTID.store(timer.intid, Relaxed);
     request_irq(timer.intid, tick_handle_periodic).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
-    let next = read_counter() + period;
+    start_tick();
+}
+
+/// Starts the tick of another CPU than the boot CPU, on that CPU, with
+/// interrupts masked (Linux `arch_timer_starting_cpu` → `tick_setup_device`).
+///
+/// # Panics
+///
+/// Before [`time_init`].
+pub fn tick_init_secondary() {
+    foundation::time::init_secondary();
+    start_tick();
+}
+
+/// This CPU's first deadline, one period from now, and its interrupt.
+fn start_tick() {
+    let next = read_counter() + PERIOD.load(Relaxed);
     NEXT.this().store(next, Relaxed);
     set_next_event(next);
-    enable_irq(timer.intid).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
+    enable_irq(INTID.load(Relaxed)).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
 }
 
 /// The counter in nanoseconds (Linux `sched_clock`,

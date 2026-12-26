@@ -45,12 +45,14 @@ pub const ALLOWED_RMW: &[&str] = &[
     // `SpinLock::acquire`, the only caller: it takes a ticket, and asserts
     // that the MMU is on first.
     "<core::sync::atomic::Atomic<u32>>::fetch_add",
-    // Three callers, and none gets here with the MMU off:
+    // Four callers, and none gets here with the MMU off:
     // - `SpinLock`: `try_lock` asserts that the MMU is on, and `unlock` comes
     //   after a lock that did;
     // - `foundation::smp::claim_panic` (which CPU reports a fatal error) and
     //   `foundation::console` (whose turn it is to write) look first, and
-    //   with the MMU off take another path, without this.
+    //   with the MMU off take another path, without this;
+    // - `foundation::smp::try_set_online` and `cancel_start` (whether a CPU
+    //   came in time): both CPUs have their MMU on by then.
     "core::sync::atomic::atomic_compare_exchange::<u32>",
     // `Weak::upgrade`, the only code that compares and exchanges a `usize`:
     // a `Weak` that points at something exists only once the heap does,

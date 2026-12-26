@@ -24,6 +24,34 @@ pub(crate) fn mmu_enabled() -> bool {
     sctlr & SCTLR_M != 0
 }
 
+/// This CPU's memory settings, for another CPU to start with.
+pub(super) struct MmuRegisters {
+    pub(super) sctlr: u64,
+    pub(super) tcr: u64,
+    pub(super) mair: u64,
+    pub(super) ttbr1: u64,
+}
+
+pub(super) fn registers() -> MmuRegisters {
+    let (sctlr, tcr, mair, ttbr1): (u64, u64, u64, u64);
+    // SAFETY: reading these registers has no side effects and touches no
+    // memory.
+    unsafe {
+        asm!(
+            "mrs {}, sctlr_el1",
+            "mrs {}, tcr_el1",
+            "mrs {}, mair_el1",
+            "mrs {}, ttbr1_el1",
+            out(reg) sctlr,
+            out(reg) tcr,
+            out(reg) mair,
+            out(reg) ttbr1,
+            options(nomem, nostack, preserves_flags),
+        )
+    };
+    MmuRegisters { sctlr, tcr, mair, ttbr1 }
+}
+
 /// Loads MAIR, TCR and both table roots, then turns the MMU and caches on.
 ///
 /// # Safety
@@ -83,7 +111,7 @@ pub(crate) unsafe fn enable(ttbr0: u64, ttbr1: u64) {
 /// `root` must be the physical address of a complete level-0 table that
 /// maps the kernel slot (`L1` slot 1) exactly as the kernel's own low
 /// table does, so that the running code and its data stay mapped. The
-/// table must stay alive while it is loaded. Only one CPU may run.
+/// table must stay alive while it is loaded on this CPU.
 pub(crate) unsafe fn switch_ttbr0(root: u64) {
     // SAFETY: the caller guarantees the new table maps all the kernel uses
     // in the low half; everything else the kernel touches is in `TTBR1`.

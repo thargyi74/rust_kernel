@@ -14,6 +14,7 @@ use crate::fs::selftest::path_walk_selftest;
 use crate::init::initramfs::populate_rootfs;
 use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, leak_selftest, sched_selftest};
 use crate::kernel::signal::force_sig_fault;
+use crate::kernel::smp::{smp_init, smp_selftest};
 use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
@@ -29,8 +30,10 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use foundation::boot::{BootFdt, BootInfo};
 use foundation::mm::{boot_stack_unused, paging_init};
+use foundation::smp::{boot_cpu_init, boot_mpidr, online};
 use foundation::sync::SpinLock;
 use foundation::user::{KernelHooks, set_kernel_hooks};
+use klib::arch::aarch64::smp::{CpuList, possible_cpus};
 use klib::fs::open::OpenFlags;
 use klib::mm::layout::THREAD_SIZE;
 use klib::params::{self, BootParams};
@@ -46,10 +49,13 @@ const DEFAULT_INIT: &[u8] = b"/init";
 
 /// The boot options, from `start_kernel` to `kernel_init`.
 static BOOT_PARAMS: SpinLock<Option<BootParams>> = SpinLock::new(None);
+/// The machine's CPUs, from `start_kernel` to `kernel_init`.
+static POSSIBLE_CPUS: SpinLock<Option<CpuList>> = SpinLock::new(None);
 
 /// The first generic kernel function, called once by the architecture's boot
 /// code (Linux: `start_kernel()`, reached from `__primary_switched`).
 pub fn start_kernel(info: BootInfo) -> ! {
+    boot_cpu_init();
     // Like Linux's `setup_machine_fdt`, a bad device tree stops the boot.
     // There is no console yet, so these two panics are silent halts.
     let fdt = info
@@ -144,7 +150,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
         foundation::task::switch_to(t);
     }
     // An interrupt handler is safe code: it must not be able to switch
-    // threads, since all handlers share the one IRQ stack.
+    // threads, since all handlers of a CPU share its IRQ stack.
     #[cfg(feature = "test-switch-in-irq")]
     {
         use foundation::irq::{enable_irq, raise_sgi_self, request_irq, wait_for_interrupt};
@@ -162,6 +168,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
         pr_info!("rust_kernel: ignored boot option: {}", String::from_utf8_lossy(word));
     }
     *BOOT_PARAMS.lock() = Some(params);
+    *POSSIBLE_CPUS.lock() = Some(possible_cpus(&fdt, boot_mpidr()));
     sched_init();
     // How the exception code reaches the kernel (M4 plan, Decision 10).
     set_kernel_hooks(KernelHooks {
@@ -190,7 +197,8 @@ fn boot_params(fdt: &BootFdt) -> BootParams {
 /// The end of the boot (`rest_init`, `init/main.c:681-732`): start
 /// `kernel_init` as PID 1, the first task ever made, then become the idle
 /// task. PID 1 inherits idle's CPU mask, so it stays on CPU 0 (Linux pins it
-/// there too, `:698-707`), and so does all that it starts. The boot stack's use is final here: idle needs little more.
+/// there too, `:698-707`), and so does all that it starts. The boot stack's
+/// use is final here: idle needs little more.
 pub fn rest_init() -> ! {
     let pid = kernel_thread(kernel_init, 0, "init", 0).unwrap_or_else(|e| panic!("rest_init: kernel_init: {e}"));
     if pid != INIT_PID {
@@ -201,8 +209,8 @@ pub fn rest_init() -> ! {
     cpu_startup_entry()
 }
 
-/// PID 1 (`kernel_init`, `init/main.c:1554-1628`): it unpacks the root file
-/// system, runs the self-tests that need tasks, then it execs the `rdinit=`
+/// PID 1 (`kernel_init`, `init/main.c:1554-1628`): it starts the other CPUs,
+/// unpacks the root file system, runs the self-tests that need tasks, then it execs the `rdinit=`
 /// program, or `/init` (Linux tries `/sbin/init` and others), and returns,
 /// so that `ret_from_fork` drops into it at EL0. `init` runs the user
 /// programs, and powers off with `reboot`.
@@ -212,6 +220,19 @@ fn kernel_init(_: usize) {
         let lock = SpinLock::new(());
         let _held = lock.lock();
         crate::kernel::sched::core::schedule();
+    }
+    // Linux: `kernel_init_freeable` → `smp_init`.
+    let cpus = POSSIBLE_CPUS.lock().take();
+    if let Some(cpus) = cpus {
+        smp_init(&cpus);
+    }
+    if online().count() > 1 {
+        smp_selftest();
+    }
+    #[cfg(feature = "test-smp-late")]
+    crate::kernel::smp::late::check();
+    if cfg!(any(feature = "test-smp", feature = "test-smp-late")) {
+        crate::kernel::reboot::kernel_power_off();
     }
     // Neither starts a task: the exit/wait self-test's children take PIDs
     // 2-5.

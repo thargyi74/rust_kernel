@@ -18,7 +18,7 @@ use crate::drivers::irqchip::gic::Gic;
 use crate::mm::MmuOn;
 use crate::mm::kstack::KernelStack;
 use crate::per_cpu;
-use crate::smp::PerCpu;
+use crate::smp::{PerCpu, this_cpu};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::drivers::irqchip::gic::{GicError, find_gicv2, intid, sgi_to_self};
@@ -87,7 +87,8 @@ const MAPPED: u8 = 2;
 const UP: u8 = 3;
 
 /// Where the GIC is in its four states. Plain loads and stores: `probe`
-/// runs with the MMU off, and there is one CPU until M7.
+/// runs with the MMU off, and only the boot CPU changes it, before it starts
+/// the others.
 static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
 /// The distributor and CPU-interface ranges from `probe` (physical).
 static GICD_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -107,10 +108,15 @@ static HANDLERS: [AtomicUsize; NR_IRQS as usize] = [const { AtomicUsize::new(0) 
 static IRQS_FROM_USER: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 
 /// Each CPU's IRQ stack, bottom and top (Linux: the per-CPU
-/// `irq_stack_ptr`), both 0 until [`init`]. Written once, before that CPU
-/// can take interrupts, and read without a lock.
+/// `irq_stack_ptr`), both 0 until [`make_irq_stack`]. Written once, before
+/// that CPU can take interrupts, and read without a lock.
 static IRQ_STACK_BOTTOM: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 static IRQ_STACK_TOP: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
+
+/// The bit that stands for each CPU in the GIC's masks (Linux
+/// `gic_cpu_map`). The GIC's numbers need not be ours. 0 until the CPU has
+/// set up its interface; it writes its own.
+static GIC_MASK: PerCpu<AtomicU8> = per_cpu!(AtomicU8::new(0));
 
 /// Finds the GICv2 in the boot device tree and remembers its ranges, for
 /// `paging_init` to map. It takes a [`BootFdt`] because the ranges become
@@ -166,25 +172,52 @@ fn gic(state: u8) -> Option<Gic> {
         .then(|| Gic { dist: GICD_VIRT.load(Relaxed), cpu: GICC_VIRT.load(Relaxed) })
 }
 
-/// Allocates the IRQ stack (Linux `init_irq_stacks`), then sets up the
-/// GIC's distributor and this CPU's interface (Linux `init_IRQ` →
-/// `gic_of_init`). Every interrupt starts disabled.
+/// Allocates the IRQ stack of `cpu` (Linux `init_irq_stacks`). It is never
+/// freed, as in Linux.
+pub(crate) fn make_irq_stack(cpu: usize) -> Result<(), IrqError> {
+    let stack = KernelStack::new().ok_or(IrqError::NoIrqStack)?;
+    IRQ_STACK_BOTTOM.of(cpu).store(stack.bottom(), Relaxed);
+    IRQ_STACK_TOP.of(cpu).store(stack.top(), Relaxed);
+    core::mem::forget(stack);
+    Ok(())
+}
+
+/// Allocates the boot CPU's IRQ stack, then sets up the GIC's distributor
+/// and this CPU's interface (Linux `init_IRQ` → `gic_of_init`). The devices
+/// interrupt this CPU. Every interrupt starts disabled.
 pub fn init(_mmu: &MmuOn) -> Result<(), IrqError> {
     let gic = gic(MAPPED).ok_or(IrqError::NotProbed)?;
-    let stack = KernelStack::new().ok_or(IrqError::NoIrqStack)?;
-    IRQ_STACK_BOTTOM.this().store(stack.bottom(), Relaxed);
-    IRQ_STACK_TOP.this().store(stack.top(), Relaxed);
-    // The IRQ stack is never freed, as in Linux.
-    core::mem::forget(stack);
-    gic.dist_init();
+    make_irq_stack(this_cpu())?;
+    gic.dist_init(record_gic_mask(gic));
     gic.cpu_init();
     STATE.store(UP, Relaxed);
     Ok(())
 }
 
-/// Installs `handler` for `intid` (Linux `request_irq`). Call it before
-/// [`enable_irq`]: with one CPU and the interrupt still off, a load and a
-/// store are enough.
+/// Sets up the CPU interface of another CPU than the boot CPU, on that CPU
+/// (Linux `gic_starting_cpu`, `irq-gic.c:850-854`). Its own interrupts, the
+/// SGIs and PPIs, start disabled.
+///
+/// # Panics
+///
+/// Before [`init`].
+pub(crate) fn init_secondary() {
+    let Some(gic) = gic(UP) else { panic!("irq::init_secondary before irq::init") };
+    record_gic_mask(gic);
+    gic.cpu_init();
+}
+
+/// Finds this CPU's bit and keeps it in [`GIC_MASK`]. A GIC with one CPU has
+/// no such bits; then it is our own number.
+fn record_gic_mask(gic: Gic) -> u8 {
+    let mask = gic.own_mask().unwrap_or(1 << this_cpu());
+    GIC_MASK.this().store(mask, Relaxed);
+    mask
+}
+
+/// Installs `handler` for `intid`, on every CPU (Linux `request_irq`). Call
+/// it before [`enable_irq`], and only on the boot CPU: with the interrupt
+/// still off, a load and a store are enough.
 ///
 /// The handler runs in interrupt context, with interrupts masked, on the
 /// CPU's IRQ stack. It must not take a `SpinLock` (the code it interrupted
@@ -199,7 +232,8 @@ pub fn request_irq(intid: u32, handler: fn()) -> Result<(), IrqError> {
     Ok(())
 }
 
-/// Lets `intid` through the distributor (Linux `enable_irq`).
+/// Lets `intid` through the distributor (Linux `enable_irq`). An SGI or a
+/// PPI, below 32, only on this CPU: each CPU has its own.
 pub fn enable_irq(intid: u32) -> Result<(), IrqError> {
     if intid >= NR_IRQS {
         return Err(IrqError::BadIrq(intid));
@@ -220,7 +254,7 @@ pub fn irqs_from_user() -> u64 {
     IRQS_FROM_USER.iter().map(|n| n.load(Relaxed)).sum()
 }
 
-/// This CPU's IRQ stack as `(bottom, top)`; `(0, 0)` before [`init`].
+/// This CPU's IRQ stack as `(bottom, top)`; `(0, 0)` before it has one.
 pub fn irq_stack() -> (u64, u64) {
     (IRQ_STACK_BOTTOM.this().load(Relaxed), IRQ_STACK_TOP.this().load(Relaxed))
 }
@@ -241,7 +275,7 @@ pub(crate) fn do_interrupt_handler(from_user: bool) {
         return;
     }
     // SAFETY: `top` is the top of this CPU's IRQ stack, a `KernelStack` that
-    // `init` made and never frees: mapped, `THREAD_SIZE` long,
+    // `make_irq_stack` made and never frees: mapped, `THREAD_SIZE` long,
     // `THREAD_ALIGN` aligned, and used by nothing else: no other CPU uses
     // it, and this CPU does only here, from the IRQ vectors, with all of
     // DAIF masked (no nesting) and `sp` not on it.

@@ -7,8 +7,8 @@
 //!
 //! One run queue for each CPU, under its [`RQ`], always taken with
 //! `lock_irqsave`, and never two of them at once. It holds the queued fair
-//! tasks, the running task and the idle task. The idle task (on CPU 0 the
-//! boot thread, PID 0) is never queued: it runs only when the queue is
+//! tasks, the running task and the idle task. The idle task (PID 0, on CPU 0
+//! the boot thread) is never queued: it runs only when the queue is
 //! empty.
 //!
 //! The tick takes no lock (M4 plan, Decision 4): it only sets
@@ -21,6 +21,7 @@
 use crate::kernel::softirq;
 use crate::kernel::task::{Task, TaskState};
 use crate::time::sched_clock;
+use alloc::format;
 use alloc::sync::Arc;
 use core::sync::atomic::{
     AtomicBool, AtomicU32,
@@ -32,6 +33,7 @@ use foundation::mm::user_pt::activate_kernel_table;
 use foundation::per_cpu;
 use foundation::smp::{PerCpu, this_cpu};
 use foundation::sync::{SpinLock, locks_held};
+use foundation::task::Thread;
 use klib::cpumask::CpuMask;
 use klib::sched::fair::FairQueue;
 
@@ -120,21 +122,39 @@ fn with_rq_of<R>(cpu: usize, f: impl FnOnce(&mut RunQueue) -> R) -> R {
     f(rq)
 }
 
-/// Makes the boot thread the idle task (PID 0, `swapper`) and installs
-/// this CPU's run queue (Linux `sched_init`, which calls `init_idle(current)`).
+/// Makes the boot thread this CPU's idle task and installs its run queue
+/// (Linux `sched_init`, which calls `init_idle(current)`).
 /// `foundation::task::init_idle` must have run.
 ///
 /// # Panics
 ///
 /// On a second call.
 pub fn sched_init() {
-    let cpu = this_cpu();
+    init_rq(this_cpu(), foundation::task::current());
+}
+
+/// Makes the idle task and the run queue of `cpu`, which has not started yet
+/// (Linux `fork_idle`, `kernel/fork.c:2680`, and `init_idle`). Returns the
+/// thread to start the CPU with, or `None` if no kernel stack is left.
+///
+/// # Panics
+///
+/// If the CPU has a run queue already.
+pub fn init_idle_cpu(cpu: usize) -> Option<Arc<Thread>> {
+    let thread = foundation::task::idle_thread()?;
+    init_rq(cpu, thread.clone());
+    Some(thread)
+}
+
+/// Installs the run queue of `cpu`, with `thread` as its idle task (PID 0,
+/// `swapper/N`, `core.c:8374`).
+fn init_rq(cpu: usize, thread: Arc<Thread>) {
     // Idle belongs to its CPU for good (`init_idle` → `cpumask_of(cpu)`).
-    let idle = Arc::new(Task::new(0, foundation::task::current(), "swapper", CpuMask::of(cpu)));
+    let idle = Arc::new(Task::new(0, thread, &format!("swapper/{cpu}"), CpuMask::of(cpu)));
     idle.set_cpu(cpu);
     let mut rq = RQ.of(cpu).lock_irqsave();
     if rq.is_some() {
-        panic!("sched_init called twice");
+        panic!("CPU {cpu} has a run queue already");
     }
     *rq = Some(RunQueue { cpu, fair: FairQueue::new(), curr: idle.clone(), idle, exec_start: sched_clock() });
 }

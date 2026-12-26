@@ -15,6 +15,8 @@ pub struct Scenario {
     pub archive: Archive,
     /// Value of QEMU's `-machine` option.
     pub machine: &'static str,
+    /// How many CPUs the machine has (QEMU's `-smp`).
+    pub cpus: u32,
     /// The kernel's boot command line (QEMU's `-append`); none if empty.
     pub cmdline: &'static str,
     /// What to type, and when. With an empty script stdin is closed.
@@ -125,6 +127,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -155,7 +158,9 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: context switch self-test OK (4 switches, TLS kept)",
                 // `rest_init` prints it before idle first runs.
                 "rust_kernel: boot stack: ",
-                // `kernel_init` unpacks the built-in archive first of all.
+                // `kernel_init` starts the other CPUs, and there are none.
+                "smp: Brought up 1 node, 1 CPU",
+                // Then it unpacks the built-in archive.
                 "rust_kernel: rootfs: 24 entries unpacked from the built-in initramfs",
                 "rust_kernel: path walk self-test OK",
                 // PID 1 is `kernel_init`; its children take PIDs 2-5.
@@ -397,6 +402,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-panic"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -418,6 +424,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         archive: Archive::Default,
         machine: "virt,virtualization=on",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -439,6 +446,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-fault"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -462,6 +470,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-nested-fault"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -484,6 +493,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-unmapped"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -512,6 +522,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-early-lock"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -531,6 +542,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-recursive-panic"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -550,6 +562,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-oom"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -570,6 +583,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-stack-overflow"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -595,6 +609,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-kstack-overflow"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -618,6 +633,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-init-exit"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -640,6 +656,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-switch-in-irq"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -663,6 +680,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-sched-locked"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -676,6 +694,93 @@ pub const SCENARIOS: &[Scenario] = &[
         timeout: Duration::from_secs(10),
     },
     Scenario {
+        // PID 1 starts the other CPUs, tests them, and powers off before any
+        // user program runs.
+        name: "smp",
+        features: &["test-smp"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "smp: Bringing up secondary CPUs ...",
+                "CPU1: Booted secondary processor 0x0000000001 [0x410fd083]",
+                "CPU2: Booted secondary processor 0x0000000002 [0x410fd083]",
+                "CPU3: Booted secondary processor 0x0000000003 [0x410fd083]",
+                "smp: Brought up 1 node, 4 CPUs",
+                "rust_kernel: smp self-test OK (4 CPUs answered)",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["failed to come online", "Kernel panic"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(20),
+    },
+    Scenario {
+        // As many CPUs as a GICv2 can name.
+        name: "smp-8",
+        features: &["test-smp"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 8,
+        cmdline: "",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "smp: Bringing up secondary CPUs ...",
+                "CPU1: Booted secondary processor 0x0000000001 [0x410fd083]",
+                "CPU2: Booted secondary processor 0x0000000002 [0x410fd083]",
+                "CPU3: Booted secondary processor 0x0000000003 [0x410fd083]",
+                "CPU4: Booted secondary processor 0x0000000004 [0x410fd083]",
+                "CPU5: Booted secondary processor 0x0000000005 [0x410fd083]",
+                "CPU6: Booted secondary processor 0x0000000006 [0x410fd083]",
+                "CPU7: Booted secondary processor 0x0000000007 [0x410fd083]",
+                "smp: Brought up 1 node, 8 CPUs",
+                "rust_kernel: smp self-test OK (8 CPUs answered)",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["failed to come online", "Kernel panic"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(20),
+    },
+    Scenario {
+        // CPU 2 comes five seconds late. CPU 0 gives it up and does not try
+        // CPU 3. When CPU 2 does come, it must see that, and stay out.
+        name: "smp-late",
+        features: &["test-smp-late"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "smp: Bringing up secondary CPUs ...",
+                "CPU1: Booted secondary processor 0x0000000001 [0x410fd083]",
+                "CPU2: failed to come online",
+                "smp: Brought up 1 node, 2 CPUs",
+                "rust_kernel: smp self-test OK (2 CPUs answered)",
+                "rust_kernel: smp late test OK (CPU 2 parked, online: 0-1)",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["CPU2: Booted", "CPU3", "Kernel panic"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(30),
+    },
+    Scenario {
         // A read where nothing answers (4 GiB, with the MMU off) takes a
         // synchronous external abort. Linux's `do_sea` dies with the fault
         // name and prints no "Unable to handle kernel" line.
@@ -683,6 +788,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-sea"],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "",
         script: &[],
         expect: Expect {
@@ -706,6 +812,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "rdinit=/pie user_reserve_pages=8192 nonsense -- one \"two words\"",
         script: &[],
         expect: Expect {
@@ -731,6 +838,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         archive: Archive::Default,
         machine: "virt",
+        cpus: 1,
         cmdline: "rdinit=/ttytest",
         script: &[
             Step { wait: "ttytest: ready 1", send: b"abc\r" },
@@ -779,6 +887,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         archive: Archive::Busybox,
         machine: "virt",
+        cpus: 1,
         cmdline: "rdinit=/bin/sh",
         script: BUSYBOX_SCRIPT,
         expect: Expect {
@@ -803,6 +912,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         archive: Archive::Busybox,
         machine: "virt",
+        cpus: 1,
         cmdline: "rdinit=/bin/setsid -- -c /bin/sh",
         script: CTRL_C_SCRIPT,
         expect: Expect {

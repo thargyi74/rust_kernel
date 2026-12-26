@@ -11,6 +11,7 @@ mod mmu;
 mod paging;
 mod process;
 mod psci;
+mod smp;
 mod traps;
 mod uaccess;
 
@@ -30,6 +31,7 @@ pub(crate) use entry::{NO_SYSCALL, PtRegs};
 pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
 pub(crate) use process::{fork_thread_context, start_thread, task_pt_regs};
 pub(crate) use psci::system_off;
+pub(crate) use smp::start_secondary;
 pub(crate) use uaccess::{copy_from_user, copy_to_user};
 
 pub const NAME: &str = "aarch64";
@@ -51,8 +53,26 @@ pub fn read_id_aa64mmfr1() -> u64 {
     v
 }
 
-/// This CPU's number, from `TPIDR_EL1`: `primary_entry` put 0 there. User
-/// mode can neither read nor write the register.
+/// This CPU's name in the hardware, with other bits around it (Linux
+/// `read_cpuid_mpidr`, `asm/cputype.h`).
+pub(crate) fn read_mpidr() -> u64 {
+    let v: u64;
+    // SAFETY: reading an ID register has no side effects and touches no memory.
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// What kind of CPU this is (Linux `read_cpuid_id`).
+pub(crate) fn read_midr() -> u32 {
+    let v: u64;
+    // SAFETY: reading an ID register has no side effects and touches no memory.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v as u32
+}
+
+/// This CPU's number, from `TPIDR_EL1`: `primary_entry` put 0 there, and
+/// `secondary_entry` the number that the firmware passed on. User mode can
+/// neither read nor write the register.
 pub(crate) fn this_cpu() -> usize {
     let cpu: usize;
     // SAFETY: reading TPIDR_EL1 has no side effects and touches no memory.
@@ -70,6 +90,35 @@ pub(crate) fn halt() -> ! {
     }
 }
 
+/// The size of the smallest data-cache line, in bytes: `CTR_EL0.DminLine`
+/// (bits 19:16) is the log2 of its words.
+fn dcache_line_size() -> u64 {
+    let ctr: u64;
+    // SAFETY: reading CTR_EL0 has no side effects and touches no memory.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    4 << ((ctr >> 16) & 0xf)
+}
+
+/// Writes `[start, start + len)` back from the data cache to memory, and
+/// drops it from the cache, for a CPU that reads it with its caches off
+/// (Linux `dcache_clean_inval_poc`, `arch/arm64/mm/cache.S`). When this
+/// returns, that and all earlier writes are done. The range must be mapped.
+///
+/// QEMU models no caches, so no scenario can catch a missing step here.
+fn clean_to_memory(start: u64, len: u64) {
+    let line = dcache_line_size();
+    let end = start.saturating_add(len);
+    let mut addr = start & !(line - 1);
+    while addr < end {
+        // SAFETY: `dc civac` changes no memory contents: it writes a dirty
+        // line back before it drops it.
+        unsafe { asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags)) };
+        addr += line;
+    }
+    // SAFETY: a barrier only; it changes no memory and no register.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
 /// Makes code just written to `[start, start + len)` (through any alias)
 /// visible to instruction fetch: clean each data-cache line to the point
 /// of unification, then invalidate the instruction cache. Linux
@@ -81,11 +130,7 @@ pub(crate) fn halt() -> ! {
 ///
 /// QEMU models no caches, so no scenario can catch a missing step here.
 pub(crate) fn sync_icache(start: u64, len: u64) {
-    let ctr: u64;
-    // SAFETY: reading CTR_EL0 has no side effects and touches no memory.
-    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
-    // DminLine (bits 19:16): log2 of the smallest data-cache line, in words.
-    let line = 4u64 << ((ctr >> 16) & 0xf);
+    let line = dcache_line_size();
     let end = start.saturating_add(len);
     let mut addr = start & !(line - 1);
     while addr < end {

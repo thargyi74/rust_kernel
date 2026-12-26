@@ -16,7 +16,8 @@
 //! the thread that runs next drops `LAST`, once the switch has saved the
 //! old thread's registers. Each CPU has its own two, and only its own
 //! `switch_to` and `schedule_tail` write them, with IRQs masked, so plain
-//! loads and stores are enough.
+//! loads and stores are enough. Before a CPU starts, the boot CPU puts its
+//! idle thread into its `CURRENT` ([`set_idle`]).
 
 use crate::arch::{self, CpuContext, PtRegs};
 use crate::mm::kstack::KernelStack;
@@ -35,6 +36,9 @@ enum Stack {
     Boot,
     /// A vmapped stack, freed with the thread.
     Kernel(KernelStack),
+    /// The same for an idle thread ([`idle_thread`]). Its CPU starts on it,
+    /// and there is never a user frame at its top.
+    Idle(KernelStack),
 }
 
 /// A kernel thread: what the CPU needs to stop it and run it again.
@@ -82,7 +86,7 @@ impl Thread {
                 let s = arch::image_layout().stack;
                 (s.start().as_u64(), s.end().as_u64())
             }
-            Stack::Kernel(k) => (k.bottom(), k.top()),
+            Stack::Kernel(k) | Stack::Idle(k) => (k.bottom(), k.top()),
         }
     }
 
@@ -90,7 +94,7 @@ impl Thread {
     pub fn stack_unused(&self) -> u64 {
         match &self.stack {
             Stack::Boot => crate::mm::boot_stack_unused(),
-            Stack::Kernel(k) => k.unused_bytes(),
+            Stack::Kernel(k) | Stack::Idle(k) => k.unused_bytes(),
         }
     }
 }
@@ -113,6 +117,36 @@ pub fn init_idle() {
     }
     let idle = Arc::new(Thread::new(Stack::Boot, CpuContext::zero()));
     CURRENT.this().store(Arc::into_raw(idle).cast_mut(), Relaxed);
+}
+
+/// The idle thread of a CPU that is about to start (Linux `fork_idle`): a
+/// kernel stack, and no saved registers, because `foundation::smp::cpu_up`
+/// starts the CPU on it. `None` if no kernel stack is left.
+pub fn idle_thread() -> Option<Arc<Thread>> {
+    Some(Arc::new(Thread::new(Stack::Idle(KernelStack::new()?), CpuContext::zero())))
+}
+
+/// Makes `idle` the running thread of `cpu`, which has not started yet, and
+/// returns the top of its stack. `CURRENT` keeps it alive from now on, also
+/// if the CPU never comes.
+///
+/// # Panics
+///
+/// If `idle` is not from [`idle_thread`] or belongs to a CPU already, or if
+/// `cpu` has a running thread.
+pub(crate) fn set_idle(cpu: usize, idle: Arc<Thread>) -> u64 {
+    let Stack::Idle(stack) = &idle.stack else {
+        panic!("set_idle: not an idle thread");
+    };
+    if CURRENT.iter().any(|p| ptr::eq(p.load(Relaxed), Arc::as_ptr(&idle))) {
+        panic!("set_idle: the idle thread of another CPU");
+    }
+    if !CURRENT.of(cpu).load(Relaxed).is_null() {
+        panic!("set_idle: CPU {cpu} runs a thread already");
+    }
+    let top = stack.top();
+    CURRENT.of(cpu).store(Arc::into_raw(idle).cast_mut(), Relaxed);
+    top
 }
 
 /// The running thread.
@@ -281,7 +315,7 @@ extern "C" fn schedule_tail() {
 ///
 /// # Panics
 ///
-/// On the idle thread, whose boot stack has no user frame, and before
+/// On an idle thread, whose stack has no user frame, and before
 /// [`init_idle`].
 pub(crate) fn current_frame() -> *mut PtRegs {
     let p = CURRENT.this().load(Relaxed);
@@ -291,7 +325,7 @@ pub(crate) fn current_frame() -> *mut PtRegs {
     // SAFETY: `CURRENT`'s count keeps the running thread alive; this only
     // reads where its stack is.
     match &unsafe { &*p }.stack {
-        Stack::Boot => panic!("task::current_frame on the idle thread"),
+        Stack::Boot | Stack::Idle(_) => panic!("task::current_frame on the idle thread"),
         Stack::Kernel(k) => arch::task_pt_regs(k.top()),
     }
 }

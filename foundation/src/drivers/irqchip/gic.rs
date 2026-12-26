@@ -11,7 +11,7 @@
 use klib::drivers::irqchip::gic::{
     GIC_CPU_CTRL, GIC_CPU_EOI, GIC_CPU_INTACK, GIC_CPU_PRIMASK, GIC_DIST_ACTIVE_CLEAR, GIC_DIST_CONFIG, GIC_DIST_CTR,
     GIC_DIST_CTRL, GIC_DIST_ENABLE_CLEAR, GIC_DIST_ENABLE_SET, GIC_DIST_PRI, GIC_DIST_SOFTINT, GIC_DIST_TARGET,
-    GICC_INT_PRI_THRESHOLD, GICD_INT_DEF_PRI, nr_irqs,
+    GICC_INT_PRI_THRESHOLD, GICD_INT_DEF_PRI, nr_irqs, own_mask,
 };
 
 /// Register bytes this driver may touch in each block. `find_gicv2`
@@ -26,8 +26,6 @@ const ENABLE: u32 = 1;
 const ALL_32: u32 = !0;
 /// Level-triggered, for every SPI (`GICD_INT_ACTLOW_LVLTRIG`).
 const LEVEL_TRIGGERED: u32 = 0;
-/// SPIs go to CPU 0, the only CPU until M7.
-const CPU0_TARGET: u8 = 0x01;
 /// The first SPI; 0–15 are SGIs and 16–31 PPIs, banked per CPU.
 const FIRST_SPI: usize = 32;
 
@@ -59,7 +57,8 @@ impl Gic {
         // SAFETY: `dist` is a GICv2 distributor from the boot device tree,
         // mapped Device by `paging_init` (`irq::init` checked both), and
         // `reg` checked `off`. A 32-bit aligned volatile load is how the
-        // GIC's registers are read; reading GICD_TYPER has no side effects.
+        // GIC's registers are read; reading GICD_TYPER or GICD_ITARGETSR has
+        // no side effects.
         unsafe { Self::reg(self.dist, DIST_SIZE, off).read_volatile() }
     }
 
@@ -80,14 +79,21 @@ impl Gic {
         unsafe { Self::reg(self.cpu, CPU_SIZE, off).write_volatile(value) }
     }
 
+    /// The bit that stands for this CPU in the GIC's masks
+    /// (`gic_get_cpumask`, `irq-gic.c:415-432`). `None` from a GIC that has
+    /// only one CPU.
+    pub(crate) fn own_mask(self) -> Option<u8> {
+        own_mask(self.dist_read(GIC_DIST_TARGET))
+    }
+
     /// `gic_dist_init` with `gic_dist_config` (`irq-gic.c:464-485`,
-    /// `irq-gic-common.c:91-119`): every SPI to CPU 0, level-triggered, at
-    /// the default priority, inactive and disabled.
-    pub(crate) fn dist_init(self) {
+    /// `irq-gic-common.c:91-119`): every SPI to the CPUs of `target`,
+    /// level-triggered, at the default priority, inactive and disabled.
+    pub(crate) fn dist_init(self, target: u8) {
         self.dist_write(GIC_DIST_CTRL, 0);
         let nr = nr_irqs(self.dist_read(GIC_DIST_CTR)) as usize;
         for i in (FIRST_SPI..nr).step_by(4) {
-            self.dist_write(GIC_DIST_TARGET + i, repeat_byte(CPU0_TARGET));
+            self.dist_write(GIC_DIST_TARGET + i, repeat_byte(target));
         }
         for i in (FIRST_SPI..nr).step_by(16) {
             self.dist_write(GIC_DIST_CONFIG + i / 4, LEVEL_TRIGGERED);

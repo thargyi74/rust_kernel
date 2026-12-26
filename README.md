@@ -269,6 +269,7 @@ Run these commands in Ubuntu on the Windows PC.
 | `cargo xtask test` | Runs every check: host unit tests, then each QEMU boot scenario (a hang counts as a failure) |
 | `cargo xtask run` | Builds the kernel and boots it in QEMU in your terminal (quit with Ctrl-A, then X) |
 | `cargo xtask run --busybox` | Boots into the shell of a real Linux program, Alpine's busybox (end it with `poweroff -f`) |
+| `cargo xtask run --smp 4` | Boots a machine with 4 CPUs (1 to 8). It goes with the other options |
 | `cargo xtask fetch-busybox` | Downloads that program once and checks its hash. `--file <path>` takes a copy you have already |
 | `cargo xtask build` | Builds the user programs and the cpio archive, then `target/aarch64-unknown-none-softfloat/debug/Image` (the file QEMU boots) |
 | `cargo test` | Runs only the host unit tests (`xtask`, `klib`) |
@@ -317,7 +318,7 @@ Use `-sha256` in place of `-sha1` if the name starts with `.SIGN.RSA256.`. The r
 
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
-`cargo xtask test` boots 19 scenarios. All but `boot`, `el2`, `rdinit`, `tty`, `busybox` and `busybox-ctrl-c` are built with the cargo feature `test-<name>`:
+`cargo xtask test` boots 22 scenarios. All have one CPU, but for the three `smp` ones. All but `boot`, `el2`, `rdinit`, `tty`, `busybox` and `busybox-ctrl-c` are built with the cargo feature `test-<name>` (`smp-8` with `test-smp`):
 - `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `memtest` and `sigtest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
 - `panic`: it must print Linux's panic banner and power off.
 - `el2`: QEMU started at EL2; the kernel must refuse with a clear panic message.
@@ -332,6 +333,8 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 - `init-exit`: `/init` exits at once; the kernel must panic with Linux's `Attempted to kill init! exitcode=0x00000300`.
 - `switch-in-irq`: an interrupt handler tries to switch threads; `switch_to` must panic with `BUG: scheduling while atomic`.
 - `sched-locked`: a kernel thread calls `schedule()` with a spinlock held; it must panic with `BUG: scheduling while atomic: 1 spinlock held`.
+- `smp` and `smp-8`: a machine with 4 and with 8 CPUs. The kernel starts them all, and each one must take its own timer ticks. No user program runs.
+- `smp-late`: CPU 2 comes after the kernel has given it up. It must stay out, and the kernel must not try CPU 3.
 - `sea`: a bus error before the MMU is on; it must die with `synchronous external abort`, as Linux's `do_sea` does.
 - `rdinit`: the boot command line `rdinit=` chooses the first program and its arguments.
 - `tty`: `ttytest` runs as PID 1, and the test types its answers: lines and their editing, raw mode, `ppoll`, and Ctrl-C with job control.

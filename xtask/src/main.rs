@@ -41,7 +41,7 @@ fn main() -> ExitCode {
             .map(|image| {
                 println!("{}", image.display());
             }),
-        Some("run") => run_interactive(rest.contains(&"--el2"), rest.contains(&"--busybox")),
+        Some("run") => run_args(&rest).and_then(run_interactive),
         Some("fetch-busybox") => match rest[..] {
             [] => busybox::fetch(None),
             ["--file", path] => busybox::fetch(Some(Path::new(path))),
@@ -60,7 +60,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] | fetch-busybox [--file <path>] | test"
+    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test"
         .to_string()
 }
 
@@ -71,6 +71,33 @@ fn features_arg(rest: &[&str]) -> Result<Vec<String>, String> {
         ["--features", list] => Ok(list.split(',').map(str::to_string).collect()),
         _ => Err(usage()),
     }
+}
+
+/// What `cargo xtask run` boots.
+#[derive(Debug, PartialEq, Eq)]
+struct RunArgs {
+    el2: bool,
+    busybox: bool,
+    cpus: u32,
+}
+
+/// Parses the options of `run`, in any order. The kernel uses 8 CPUs at
+/// most, and QEMU's GICv2 has no more.
+fn run_args(rest: &[&str]) -> Result<RunArgs, String> {
+    let mut run = RunArgs { el2: false, busybox: false, cpus: 1 };
+    let mut rest = rest.iter();
+    while let Some(&arg) = rest.next() {
+        match arg {
+            "--el2" => run.el2 = true,
+            "--busybox" => run.busybox = true,
+            "--smp" => {
+                let cpus = rest.next().and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=8).contains(n));
+                run.cpus = cpus.ok_or_else(usage)?;
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok(run)
 }
 
 /// The workspace root, so nested commands see `rust-toolchain.toml` and
@@ -211,13 +238,14 @@ fn json_string_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
-/// The QEMU command line from the plan's Global Constraints, with `cmdline`
-/// as the kernel's boot command line if it is not empty.
-fn qemu_command(image: &Path, machine: &str, cmdline: &str) -> Command {
+/// The QEMU command line from the plan's Global Constraints, for a machine
+/// with `cpus` CPUs, with `cmdline` as the kernel's boot command line if it
+/// is not empty.
+fn qemu_command(image: &Path, machine: &str, cpus: u32, cmdline: &str) -> Command {
     let mut cmd = Command::new("qemu-system-aarch64");
     cmd.current_dir(root())
         .args(["-machine", machine])
-        .args(["-cpu", "cortex-a72", "-m", "512M", "-smp", "1"])
+        .args(["-cpu", "cortex-a72", "-m", "512M", "-smp", &cpus.to_string()])
         .args(["-nographic", "-no-reboot", "-accel", "tcg"])
         .arg("-kernel")
         .arg(image);
@@ -229,17 +257,17 @@ fn qemu_command(image: &Path, machine: &str, cmdline: &str) -> Command {
 
 /// Boots the kernel in this terminal. With `busybox` its shell is PID 1, so
 /// end it with `poweroff -f`: if PID 1 exits, the kernel panics.
-fn run_interactive(el2: bool, busybox: bool) -> Result<(), String> {
+fn run_interactive(args: RunArgs) -> Result<(), String> {
     let (archive, cmdline) =
-        if busybox { (Archive::Busybox, "rdinit=/bin/sh") } else { (Archive::Default, "") };
+        if args.busybox { (Archive::Busybox, "rdinit=/bin/sh") } else { (Archive::Default, "") };
     let image = build_image(&[], archive)?;
-    let machine = if el2 {
+    let machine = if args.el2 {
         "virt,virtualization=on"
     } else {
         "virt"
     };
     println!("xtask: starting QEMU (quit with Ctrl-A then X)");
-    run(qemu_command(&image, machine, cmdline), "qemu-system-aarch64")
+    run(qemu_command(&image, machine, args.cpus, cmdline), "qemu-system-aarch64")
 }
 
 /// The rules about instructions (see `policy`): in the default kernel, atomic
@@ -258,14 +286,14 @@ fn check_instructions() -> Result<(), String> {
         .collect();
     if !rmw.is_empty() {
         return Err(format!(
-            "atomic read-modify-write outside SpinLock (breaks with the MMU off): {rmw:?}"
+            "atomic read-modify-write outside policy::ALLOWED_RMW (breaks with the MMU off): {rmw:?}"
         ));
     }
     let zva = policy::functions_using(&disasm, policy::Forbidden::DcZva);
     if !zva.is_empty() {
         return Err(format!("`dc zva` (faults with the MMU off) in: {zva:?}"));
     }
-    println!("xtask: policy: no read-modify-write outside SpinLock, no dc zva");
+    println!("xtask: policy: read-modify-write only where it is allowed, no dc zva");
     for symbol in policy::EXCEPTION_RETURNS {
         match policy::first_instruction(&disasm, symbol) {
             Some((m, o)) if policy::masks_daif(m, o) => {}
@@ -356,7 +384,7 @@ fn test() -> Result<(), String> {
     for s in scenarios::SCENARIOS {
         let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
         let image = build_image(&features, s.archive)?;
-        let qemu = qemu_command(&image, s.machine, s.cmdline);
+        let qemu = qemu_command(&image, s.machine, s.cpus, s.cmdline);
         let out = if s.script.is_empty() {
             qemu::run_with_timeout(qemu, s.timeout)
         } else {
@@ -408,6 +436,17 @@ mod tests {
     fn unescapes_quotes_and_backslashes() {
         let json = r#"{"target_directory":"/a\\b\"c"}"#;
         assert_eq!(json_string_field(json, "target_directory").as_deref(), Some("/a\\b\"c"));
+    }
+
+    #[test]
+    fn run_options() {
+        let default = RunArgs { el2: false, busybox: false, cpus: 1 };
+        assert_eq!(run_args(&[]), Ok(default));
+        let all = RunArgs { el2: true, busybox: true, cpus: 4 };
+        assert_eq!(run_args(&["--smp", "4", "--busybox", "--el2"]), Ok(all));
+        for wrong in [&["--smp"][..], &["--smp", "0"], &["--smp", "9"], &["--smp", "x"], &["--fast"]] {
+            assert!(run_args(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

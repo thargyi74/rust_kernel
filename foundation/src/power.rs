@@ -46,12 +46,20 @@ pub fn init(fdt: &Fdt<'_>) -> Result<Conduit, PsciError> {
     Ok(conduit)
 }
 
+/// The conduit that [`init`] found.
+pub(crate) fn conduit() -> Option<Conduit> {
+    match CONDUIT.load(Relaxed) {
+        HVC => Some(Conduit::Hvc),
+        SMC => Some(Conduit::Smc),
+        _ => None,
+    }
+}
+
 /// Powers the machine off. Never returns. With no conduit set, it halts the
 /// CPU instead.
 pub fn power_off() -> ! {
-    match CONDUIT.load(Relaxed) {
-        HVC => crate::arch::system_off(Conduit::Hvc),
-        SMC => crate::arch::system_off(Conduit::Smc),
-        _ => crate::arch::halt(),
+    match conduit() {
+        Some(conduit) => crate::arch::system_off(conduit),
+        None => crate::arch::halt(),
     }
 }

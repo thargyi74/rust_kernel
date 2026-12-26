@@ -28,6 +28,10 @@ test-kstack-overflow = []
 test-switch-in-irq = []
 # PID 1 calls schedule() with a SpinLock held, which must panic.
 test-sched-locked = []
+# PID 1 starts the other CPUs, tests them, and powers off.
+test-smp = []
+# The same, but CPU 2 comes too late.
+test-smp-late = []
 test-sea = ["foundation/test-hooks"]
 # PID 1 execs /init with argv[1] = "exit": init exits, and the kernel panics.
 test-init-exit = []
