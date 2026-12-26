@@ -26,6 +26,8 @@ test-stack-overflow = []
 test-kstack-overflow = []
 # An interrupt handler calls switch_to, which must refuse it.
 test-switch-in-irq = []
+# PID 1 calls schedule() with a SpinLock held, which must panic.
+test-sched-locked = []
 test-sea = ["foundation/test-hooks"]
 # PID 1 execs /init with argv[1] = "exit": init exits, and the kernel panics.
 test-init-exit = []

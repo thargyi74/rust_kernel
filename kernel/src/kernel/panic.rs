@@ -21,7 +21,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     // First, as `vpanic` does (`kernel/panic.c:600`): once the tick runs, an
     // interrupt must not run in the middle of the report.
     foundation::irq::local_irq_disable();
-    // One CPU reports (`panic.c:606-610`). Another one that panics too stops
+    // One CPU reports (`panic.c:617-631`). Another one that panics too stops
     // in here.
     foundation::smp::claim_panic();
     if PANICKING.load(Relaxed) {

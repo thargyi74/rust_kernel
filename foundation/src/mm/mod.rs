@@ -24,7 +24,7 @@ pub use kernel_pt::{kernel_translate, nr_kernel_tables};
 
 /// Set once the boot memblock exists. Only a plain load and store, because
 /// it runs with the MMU off; that is enough with one CPU and no interrupts.
-/// M7 (SMP) must make this a `swap`.
+/// The other CPUs start much later, and only ever find it set.
 static BOOT_MEMBLOCK_MADE: AtomicBool = AtomicBool::new(false);
 
 /// The boot memblock: RAM from the boot device tree, with the kernel image,

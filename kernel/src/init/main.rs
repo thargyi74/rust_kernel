@@ -207,6 +207,12 @@ pub fn rest_init() -> ! {
 /// so that `ret_from_fork` drops into it at EL0. `init` runs the user
 /// programs, and powers off with `reboot`.
 fn kernel_init(_: usize) {
+    #[cfg(feature = "test-sched-locked")]
+    {
+        let lock = SpinLock::new(());
+        let _held = lock.lock();
+        crate::kernel::sched::core::schedule();
+    }
     // Neither starts a task: the exit/wait self-test's children take PIDs
     // 2-5.
     populate_rootfs();

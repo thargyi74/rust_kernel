@@ -12,8 +12,12 @@ const SCTLR_M: u64 = 1 << 0;
 const SCTLR_C: u64 = 1 << 2;
 const SCTLR_I: u64 = 1 << 12;
 
-/// Whether the MMU is on (`SCTLR_EL1.M`).
+/// Whether the MMU is on (`SCTLR_EL1.M`). At EL2 it is not: the kernel only
+/// panics there, and the register, which is for EL1, may hold anything.
 pub(crate) fn mmu_enabled() -> bool {
+    if super::current_el() != 1 {
+        return false;
+    }
     let sctlr: u64;
     // SAFETY: reading SCTLR_EL1 has no side effects and touches no memory.
     unsafe { asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack, preserves_flags)) };

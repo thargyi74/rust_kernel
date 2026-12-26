@@ -22,12 +22,16 @@ use crate::kernel::softirq;
 use crate::kernel::task::{Task, TaskState};
 use crate::time::sched_clock;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{Relaxed, SeqCst},
+    fence,
+};
 use foundation::irq::{local_irq_restore, local_irq_save};
 use foundation::mm::user_pt::activate_kernel_table;
 use foundation::per_cpu;
 use foundation::smp::{PerCpu, this_cpu};
-use foundation::sync::SpinLock;
+use foundation::sync::{SpinLock, locks_held};
 use klib::cpumask::CpuMask;
 use klib::sched::fair::FairQueue;
 
@@ -176,7 +180,18 @@ pub fn cond_resched() {
 /// the one it picks.
 ///
 /// No `SpinLock` may be held by the caller: the switch may run any task.
+///
+/// # Panics
+///
+/// If one is held, with Linux's message (`__schedule_bug`, from
+/// `schedule_debug`): on several CPUs this would end in a deadlock without a
+/// word.
 pub fn schedule() {
+    let held = locks_held();
+    if held != 0 {
+        let s = if held == 1 { "" } else { "s" };
+        panic!("BUG: scheduling while atomic: {held} spinlock{s} held");
+    }
     let flags = local_irq_save();
     softirq::run_pending();
     let mut guard = RQ.this().lock_irqsave();
@@ -251,6 +266,9 @@ pub fn wake_up_new_task(t: Arc<Task>) {
 /// becomes `Running` and, unless it never left the queue, is queued again
 /// with its lag. Returns whether it was asleep.
 pub fn wake_up_process(t: &Arc<Task>) -> bool {
+    // The caller has made a condition true. Before this looks at the state:
+    // see `Task::set_state_mb` (`smp_mb__after_spinlock` in Linux).
+    fence(SeqCst);
     // It moves, so it is awake already.
     let Some(cpu) = t.cpu() else { return false };
     with_rq_of(cpu, |rq| {
@@ -266,11 +284,12 @@ pub fn wake_up_process(t: &Arc<Task>) -> bool {
     })
 }
 
-/// Sets the running task's state (Linux `set_current_state`). Set
-/// `Interruptible` before checking the condition to sleep on, so that a
-/// wake-up in between is not lost.
+/// Sets the running task's state (Linux `set_current_state`), with the full
+/// barrier of [`Task::set_state_mb`]. Set `Interruptible` before checking
+/// the condition to sleep on, so that a wake-up in between is not lost. It
+/// takes the run-queue lock for a moment.
 pub fn set_current_state(s: TaskState) {
-    current().set_state(s);
+    current().set_state_mb(s);
 }
 
 /// The running task.

@@ -65,6 +65,11 @@ pub fn claim_panic() {
     }
 }
 
+/// Whether this CPU reports a fatal error ([`claim_panic`]).
+pub(crate) fn has_panic_claim() -> bool {
+    PANIC_CPU.load(Relaxed) == this_cpu() as u32 + 1
+}
+
 /// Stops this CPU for good, with interrupts masked (`local_cpu_stop`,
 /// `arch/arm64/kernel/smp.c`). It takes no lock and prints nothing.
 fn stop_this_cpu() -> ! {

@@ -84,6 +84,7 @@ impl Pipe {
     ) -> Result<(), i64> {
         queue(&mut inner).add(me)?;
         // A plain store: `set_current_state` would take the run-queue lock.
+        // The pipe's lock orders it: every waker changes the pipe under it.
         me.set_state(TaskState::Interruptible);
         drop(inner);
         let slept = sleep_interruptible();

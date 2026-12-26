@@ -9,9 +9,9 @@ use foundation::console::Console;
 /// Implementation of the `pr_*!` macros: prints `args` and a newline.
 #[doc(hidden)]
 pub fn _printk(args: fmt::Arguments<'_>) {
+    // One `write!`, so no other CPU's line gets between the text and its end.
     // The console cannot fail, so the fmt::Result carries no information.
-    let _ = Console.write_fmt(args);
-    let _ = Console.write_str("\n");
+    let _ = writeln!(Console, "{args}");
 }
 
 /// Prints an informational kernel message (with a trailing newline).

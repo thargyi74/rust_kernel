@@ -42,11 +42,15 @@ pub fn outside_packages(cargo_lock: &str) -> Vec<String> {
 /// besides those [`ALLOWED_RMW_PREFIXES`] covers. A new entry needs a
 /// reason why nothing reaches it with the MMU off.
 pub const ALLOWED_RMW: &[&str] = &[
-    // `SpinLock`, which asserts the MMU is on first.
-    "<core::sync::atomic::Atomic<u16>>::fetch_add",
-    "core::sync::atomic::atomic_compare_exchange::<u16>",
-    // `foundation::smp::claim_panic`: which CPU reports a fatal error. With
-    // the MMU off it takes another path, of plain loads and stores.
+    // `SpinLock::acquire`, the only caller: it takes a ticket, and asserts
+    // that the MMU is on first.
+    "<core::sync::atomic::Atomic<u32>>::fetch_add",
+    // Three callers, and none gets here with the MMU off:
+    // - `SpinLock`: `try_lock` asserts that the MMU is on, and `unlock` comes
+    //   after a lock that did;
+    // - `foundation::smp::claim_panic` (which CPU reports a fatal error) and
+    //   `foundation::console` (whose turn it is to write) look first, and
+    //   with the MMU off take another path, without this.
     "core::sync::atomic::atomic_compare_exchange::<u32>",
     // `Weak::upgrade`, the only code that compares and exchanges a `usize`:
     // a `Weak` that points at something exists only once the heap does,
@@ -210,10 +214,10 @@ vmlinux:\tfile format elf64-littleaarch64
 
 Disassembly of section .text:
 
-0000000040081738 <<core::sync::atomic::Atomic<u16>>::fetch_add>:
-40081738:      \tldaxrh\tw8, [x0]
+0000000040081738 <<core::sync::atomic::Atomic<u32>>::fetch_add>:
+40081738:      \tldxr\tw8, [x0]
 4008173c:      \tadd\tw9, w8, w1
-40081740:      \tstlxrh\tw10, w9, [x0]
+40081740:      \tstxr\tw10, w9, [x0]
 
 0000000040081800 <kernel::kernel::panic::panic>:
 40081800:      \tldarb\tw8, [x0]
@@ -232,7 +236,7 @@ Disassembly of section .text:
     #[test]
     fn finds_exclusives_and_lse_atomics_by_function() {
         let found = functions_using(DISASM, Forbidden::Rmw);
-        let want: Vec<&str> = vec!["<core::sync::atomic::Atomic<u16>>::fetch_add", "lse::user"];
+        let want: Vec<&str> = vec!["<core::sync::atomic::Atomic<u32>>::fetch_add", "lse::user"];
         assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), want);
     }
 
@@ -251,7 +255,16 @@ Disassembly of section .text:
         ] {
             assert!(rmw_allowed(name), "{name}");
         }
-        assert!(rmw_allowed("<core::sync::atomic::Atomic<u16>>::fetch_add"));
+    }
+
+    #[test]
+    fn the_words_of_the_locks_are_allowed_by_name() {
+        assert!(rmw_allowed("<core::sync::atomic::Atomic<u32>>::fetch_add"));
+        assert!(rmw_allowed("core::sync::atomic::atomic_compare_exchange::<u32>"));
+        // The ticket lock had two 16-bit halves of its own until M7.
+        assert!(!rmw_allowed("<core::sync::atomic::Atomic<u16>>::fetch_add"));
+        assert!(!rmw_allowed("core::sync::atomic::atomic_compare_exchange::<u16>"));
+        assert!(!rmw_allowed("<core::sync::atomic::Atomic<u32>>::fetch_sub"));
     }
 
     #[test]

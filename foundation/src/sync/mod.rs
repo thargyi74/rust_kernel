@@ -3,4 +3,4 @@
 
 mod spinlock;
 
-pub use spinlock::{SpinLock, SpinLockGuard, SpinLockIrqGuard};
+pub use spinlock::{SpinLock, SpinLockGuard, SpinLockIrqGuard, locks_held};

@@ -10,7 +10,8 @@ use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::sync::atomic::{
     AtomicU8, AtomicU32, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
+    fence,
 };
 use foundation::smp::NR_CPUS;
 use foundation::sync::SpinLock;
@@ -136,8 +137,26 @@ impl Task {
         TaskState::from_u8(self.state.load(Relaxed))
     }
 
+    /// Sets the state, without any order to other memory (Linux
+    /// `__set_current_state`). To go to sleep with it, the condition must lie
+    /// under a lock that the waker takes too; else use
+    /// [`set_state_mb`](Self::set_state_mb).
     pub fn set_state(&self, s: TaskState) {
         self.state.store(s.to_u8(), Relaxed);
+    }
+
+    /// Sets the state, then a full barrier (`smp_store_mb`, the body of
+    /// Linux's `set_current_state`): what the task reads next, it reads after
+    /// others can see the state. Unlike `sched::core::set_current_state` it
+    /// takes no run-queue lock.
+    ///
+    /// The waker does the same the other way round: it makes the condition
+    /// true, then `wake_up_process` has a full barrier, then it reads the
+    /// state. So either the sleeper sees the condition, or the waker sees the
+    /// sleeper. Without the two barriers both could miss.
+    pub fn set_state_mb(&self, s: TaskState) {
+        self.set_state(s);
+        fence(SeqCst);
     }
 
     /// The CPU whose run queue the task belongs to, or `None` while it moves

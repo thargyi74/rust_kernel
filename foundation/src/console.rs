@@ -10,16 +10,23 @@
 //! the MMU on, it writes through the UART's `ioremap` address in `TTBR1`
 //! ([`remap`]).
 //!
+//! One message at a time: with several CPUs, each message waits for its
+//! [`Turn`], so that no two of them mix. The turn is taken inside every other
+//! lock, and what a message prints may take no lock itself.
+//!
 //! Input starts with [`init_rx`]. The UART's interrupt moves the bytes into
 //! a ring ([`rx_interrupt`]), and one thread takes them out ([`read_bytes`]),
 //! as Linux's `tty_buffer` stands between `pl011_int` and the line
 //! discipline.
 
+use crate::arch;
 use crate::boot::BootFdt;
 use crate::drivers::pl011;
 use crate::irq::{local_irq_restore, local_irq_save};
-use crate::mm::MmuOn;
+use crate::mm::{MmuOn, mmu_enabled};
+use crate::smp::{has_panic_claim, this_cpu};
 use core::fmt;
+use core::hint::spin_loop;
 use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
@@ -50,6 +57,65 @@ static RX_TAIL: AtomicU32 = AtomicU32::new(0);
 /// The ring was full, so the receive interrupts are held back and the bytes
 /// wait in the UART. Written with interrupts masked.
 static RX_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// The CPU whose message is being written, plus one; 0 while there is none.
+static OWNER: AtomicU32 = AtomicU32::new(0);
+/// The CPU that reports a fatal error has waited once in vain. It does not
+/// wait again. Only that CPU uses this.
+static EMERGENCY: AtomicBool = AtomicBool::new(false);
+
+/// The right to write one message (Linux `console_lock`, and
+/// `console_trylock_spinning` for the panic). It ends when this is dropped.
+struct Turn {
+    /// Whether this has set [`OWNER`], and so must clear it.
+    owned: bool,
+}
+
+impl Turn {
+    /// Waits until no other CPU writes.
+    ///
+    /// It takes nothing, and gives nothing back, in three cases:
+    /// - The MMU is off. Then only the boot CPU runs, and a
+    ///   compare-and-exchange is unreliable on the Device memory it sees.
+    /// - This CPU is in the middle of a message already: an interrupt, a
+    ///   fault or a panic has come in between, or this is a part of it.
+    /// - This CPU reports a fatal error, and the turn has not come in 100 ms:
+    ///   the other CPU may have stopped inside its message. The report goes
+    ///   out all the same. The other one keeps its turn; nobody takes it away.
+    fn wait() -> Turn {
+        if !mmu_enabled() {
+            return Turn { owned: false };
+        }
+        let me = this_cpu() as u32 + 1;
+        let mut since = None;
+        loop {
+            // Acquire and Release: one message's writes to the UART come after
+            // the last one's.
+            match OWNER.compare_exchange(0, me, Acquire, Relaxed) {
+                Ok(_) => return Turn { owned: true },
+                Err(owner) if owner == me => return Turn { owned: false },
+                Err(_) => {}
+            }
+            if has_panic_claim() {
+                let now = arch::read_cntvct();
+                let start = *since.get_or_insert(now);
+                if EMERGENCY.load(Relaxed) || now.wrapping_sub(start) >= arch::read_cntfrq() / 10 {
+                    EMERGENCY.store(true, Relaxed);
+                    return Turn { owned: false };
+                }
+            }
+            spin_loop();
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.owned {
+            OWNER.store(0, Release);
+        }
+    }
+}
 
 /// Why [`init`] found no console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,12 +257,13 @@ pub fn write_str(s: &str) {
 
 /// Writes `bytes` to the console as they are, with the same `\n` → `\r\n`
 /// rule as [`write_str`] (for `write` from user programs, which need not be
-/// UTF-8). Drops them if there is no console yet.
+/// UTF-8), as one message. Drops them if there is no console yet.
 pub fn write_bytes(bytes: &[u8]) {
     let base = UART_BASE.load(Relaxed);
     if base == 0 {
         return;
     }
+    let _turn = Turn::wait();
     for &byte in bytes {
         if byte == b'\n' {
             pl011::putc(base, b'\r');
@@ -205,12 +272,19 @@ pub fn write_bytes(bytes: &[u8]) {
     }
 }
 
-/// The console as a `core::fmt::Write` sink, for `write!`-style output.
+/// The console as a `core::fmt::Write` sink, for `write!`-style output. Each
+/// `write!` is one message, whatever is in it.
 pub struct Console;
 
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         write_str(s);
         Ok(())
+    }
+
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        // The pieces go through `write_str`, inside this turn.
+        let _turn = Turn::wait();
+        fmt::write(self, args)
     }
 }

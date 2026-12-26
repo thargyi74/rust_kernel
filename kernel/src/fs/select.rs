@@ -143,8 +143,9 @@ fn do_poll(me: &Arc<Task>, fds: &mut [PollFd], limit: Option<&Deadline>) -> Resu
             for file in fds.iter().filter_map(|fd| fd.file.as_ref()) {
                 file.ops().poll_wait(me)?;
             }
-            // Before the look, so that a waker after it still wakes us.
-            me.set_state(TaskState::Interruptible);
+            // Before the look, so that a waker after it still wakes us. With
+            // the barrier: the files have different locks, or none.
+            me.set_state_mb(TaskState::Interruptible);
         }
         let ready: usize = fds.iter_mut().map(|fd| usize::from(fd.look())).sum();
         if ready > 0 {

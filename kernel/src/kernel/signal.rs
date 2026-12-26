@@ -116,10 +116,11 @@ pub fn force_sig_fault(f: UserFault) {
     match forced {
         Forced::Queued => {}
         Forced::Fatal => {
-            pr_info!("{}[{}]: unhandled exception: {}", comm, pid, f);
-            pr_info!("pc : {:016x}", f.pc);
-            pr_info!("lr : {:016x}", f.lr);
-            pr_info!("sp : {:016x}", f.sp);
+            // One print, so that no other CPU's line gets into the report.
+            pr_info!(
+                "{}[{}]: unhandled exception: {}\npc : {:016x}\nlr : {:016x}\nsp : {:016x}",
+                comm, pid, f, f.pc, f.lr, f.sp
+            );
             do_exit(signal_status(f.signal))
         }
     }

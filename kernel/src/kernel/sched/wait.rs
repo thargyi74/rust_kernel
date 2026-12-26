@@ -8,7 +8,11 @@
 //! pipe → task → fd table → pipe (M5 plan, Decision 9).
 //!
 //! A queue has no lock of its own. It lies under the lock of what it waits
-//! for, together with the condition, so no wake-up is lost:
+//! for, together with the condition, so no wake-up is lost, on any CPU. The
+//! sleeper sets its state under that lock, and the waker takes the lock
+//! before it wakes. If the sleeper is first, the waker sees its state; if the
+//! waker is first, the sleeper sees the condition. A signal is a second
+//! condition, with the task's `signal` lock in the same part:
 //!
 //! ```text
 //! let me = current();                      // takes RQ, so before the lock

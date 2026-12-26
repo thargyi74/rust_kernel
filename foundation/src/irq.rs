@@ -287,7 +287,8 @@ fn handle_irq(from_user: bool) {
         let Some(id) = intid(iar) else { break };
         match handler(id) {
             Some(h) => h(),
-            // The console takes no lock, so this cannot deadlock.
+            // This cannot deadlock: if the interrupted code was writing to the
+            // console, this goes in between; if another CPU is, it ends soon.
             None => {
                 let _ = writeln!(Console, "rust_kernel: unexpected IRQ {id}");
             }

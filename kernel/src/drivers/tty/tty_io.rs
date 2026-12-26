@@ -179,7 +179,8 @@ impl FileOps for ConsoleFile {
                 }
                 tty.read_wait.add(&me)?;
                 // A plain store: `set_current_state` would take the run-queue
-                // lock.
+                // lock. `TTY` orders it: every waker changes the terminal
+                // under it.
                 me.set_state(TaskState::Interruptible);
                 Ok(None)
             })??;

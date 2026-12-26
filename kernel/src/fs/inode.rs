@@ -4,7 +4,6 @@
 //! `fs/inode.c`, cut down: a number, a mode, a link count and the contents.
 
 use crate::fs::ramfs::{Directory, ScratchData};
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use foundation::sync::SpinLock;
 use klib::uapi::stat::{S_IFDIR, S_IFMT, Stat, encode_dev};
 
@@ -23,9 +22,9 @@ pub struct Inode {
     pub ino: u64,
     /// The type bits (`S_IFMT`) and the permission bits.
     pub mode: u32,
-    /// How many names a file has; not used for a directory. A plain load and
-    /// store: nothing runs in between on the one CPU.
-    links: AtomicU32,
+    /// How many names a file has; not used for a directory. A leaf lock: two
+    /// CPUs may remove two names of one file at once.
+    links: SpinLock<u32>,
     pub kind: InodeKind,
 }
 
@@ -54,7 +53,7 @@ impl Inode {
             *next += 1;
             ino
         };
-        Inode { ino, mode, links: AtomicU32::new(1), kind }
+        Inode { ino, mode, links: SpinLock::new(1), kind }
     }
 
     /// The link count: the number of names of a file, 0 once it is unlinked.
@@ -63,18 +62,18 @@ impl Inode {
     pub fn nlink(&self) -> u32 {
         match &self.kind {
             InodeKind::Dir(d) => 2 + d.subdirectories(),
-            _ => self.links.load(Relaxed),
+            _ => *self.links.lock(),
         }
     }
 
     /// This file has one more name (`inc_nlink`).
     pub(crate) fn inc_nlink(&self) {
-        self.links.store(self.links.load(Relaxed) + 1, Relaxed);
+        *self.links.lock() += 1;
     }
 
     /// One name of this file is gone (`drop_nlink`).
     pub(crate) fn drop_nlink(&self) {
-        self.links.store(self.links.load(Relaxed) - 1, Relaxed);
+        *self.links.lock() -= 1;
     }
 
     /// What `stat` tells about the file (`generic_fillattr`,

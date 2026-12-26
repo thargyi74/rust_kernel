@@ -9,6 +9,9 @@ pub struct Expect {
     /// Substrings that must all appear, anywhere: lines whose place among
     /// the others depends on which task the scheduler runs first.
     pub must_contain_anywhere: &'static [&'static str],
+    /// Substrings that must each appear exactly once, anywhere. A `\n` at
+    /// the start of one means the start of a line.
+    pub once: &'static [&'static str],
     /// Substrings that must not appear anywhere.
     pub must_not_contain: &'static [&'static str],
     /// A marker, which must appear, and substrings that must not appear after
@@ -35,6 +38,12 @@ pub fn check(log: &str, expect: &Expect) -> Result<(), String> {
             return fail(format!("missing: {wanted:?}"));
         }
     }
+    for wanted in expect.once {
+        let times = log.matches(wanted).count();
+        if times != 1 {
+            return fail(format!("{times} times, not once: {wanted:?}"));
+        }
+    }
     for forbidden in expect.must_not_contain {
         if log.contains(forbidden) {
             return fail(format!("forbidden: {forbidden:?}"));
@@ -58,6 +67,7 @@ mod tests {
     const E: Expect = Expect {
         must_contain: &["A", "B"],
         must_contain_anywhere: &[],
+        once: &[],
         must_not_contain: &["Kernel panic"],
         must_not_contain_after: None,
     };
@@ -65,6 +75,7 @@ mod tests {
     const ANY: Expect = Expect {
         must_contain: &["A", "B"],
         must_contain_anywhere: &["C"],
+        once: &[],
         must_not_contain: &[],
         must_not_contain_after: None,
     };
@@ -72,6 +83,7 @@ mod tests {
     const AFTER: Expect = Expect {
         must_contain: &[],
         must_contain_anywhere: &[],
+        once: &[],
         must_not_contain: &["Kernel panic"],
         must_not_contain_after: Some(("tests OK", &["fault"])),
     };
@@ -109,6 +121,16 @@ mod tests {
     #[test]
     fn anywhere_lines_must_appear() {
         assert!(check("A\nB\n", &ANY).unwrap_err().contains("missing: \"C\""));
+    }
+
+    #[test]
+    fn once_is_exactly_once() {
+        let once = Expect { must_contain: &[], once: &["\nKernel panic: x"], must_not_contain: &[], ..E };
+        // The last line of a panic repeats the message inside the line.
+        assert!(check("boot\r\nKernel panic: x\r\n---[ end Kernel panic: x ]---\r\n", &once).is_ok());
+        assert!(check("boot\n", &once).unwrap_err().contains("0 times, not once: "));
+        let err = check("boot\nKernel panic: x\nKernel panic: x\n", &once).unwrap_err();
+        assert!(err.contains("2 times, not once: "));
     }
 
     #[test]

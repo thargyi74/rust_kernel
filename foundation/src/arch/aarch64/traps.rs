@@ -6,8 +6,10 @@
 //! (`die`, `__die`) and `die_kernel_fault` in `arch/arm64/mm/fault.c`.
 //!
 //! Every fatal path may run with the MMU off (the `fault` and `nested-fault`
-//! scenarios), so it uses no read-modify-write atomics (`claim_panic` does,
-//! but only once the MMU is on), no locks and no heap. It prints through [`Console`], which takes no lock.
+//! scenarios), so it uses no read-modify-write atomics, no locks and no
+//! heap. `claim_panic` and the [`Console`] do use such atomics, but only
+//! once the MMU is on; and the CPU that reports waits for the console only
+//! for a short time.
 
 use super::entry::{PtRegs, overflow_stack_range};
 use crate::console::Console;

@@ -75,9 +75,9 @@ pub(crate) fn halt() -> ! {
 /// of unification, then invalidate the instruction cache. Linux
 /// `caches_clean_inval_pou` (`arch/arm64/mm/cache.S:28-43`, `:55-58`) does
 /// the same but invalidates the instruction cache line by line (`ic ivau`);
-/// we invalidate all of it once, as `icache_inval_all_pou` does
-/// (`asm/cacheflush.h:134-141`), with `ic iallu` (this CPU only) instead of
-/// its `ic ialluis`, because there is one CPU until M7.
+/// we invalidate all of it once, on every CPU (`ic ialluis`), as
+/// `icache_inval_all_pou` does (`asm/cacheflush.h:134-141`): the program may
+/// run on another CPU next.
 ///
 /// QEMU models no caches, so no scenario can catch a missing step here.
 pub(crate) fn sync_icache(start: u64, len: u64) {
@@ -98,7 +98,7 @@ pub(crate) fn sync_icache(start: u64, len: u64) {
     // SAFETY: barriers and an instruction-cache invalidate change no memory;
     // the `dsb` orders the cleans before the invalidate, the second `dsb`
     // waits for it, and the `isb` drops instructions already fetched.
-    unsafe { asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack, preserves_flags)) };
+    unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
 /// Makes a new valid table entry visible to the table walker before the
