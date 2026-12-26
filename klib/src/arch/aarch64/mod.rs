@@ -5,5 +5,6 @@ pub mod extable;
 pub mod fpsimd;
 pub mod pgtable;
 pub mod signal;
+pub mod smp;
 
 pub mod esr;

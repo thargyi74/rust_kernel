@@ -4,6 +4,7 @@
 //! `kernel/sched/fair.c` (`sysctl_sched_base_slice`) and
 //! `include/vdso/jiffies.h` (`TICK_NSEC`).
 
+pub mod balance;
 pub mod fair;
 
 use crate::time::HZ;

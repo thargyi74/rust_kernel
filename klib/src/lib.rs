@@ -8,10 +8,12 @@ extern crate alloc;
 
 pub mod arch;
 pub mod bitmap;
+pub mod cpumask;
 pub mod drivers;
 pub mod elf;
 pub mod exec;
 pub mod fdt;
+pub mod firmware;
 pub mod fs;
 pub mod initramfs;
 pub mod mm;

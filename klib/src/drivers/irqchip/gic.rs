@@ -113,6 +113,22 @@ pub fn sgi_to_self(sgi: u8) -> Option<u32> {
     (sgi < 16).then_some((0b10 << 24) | u32::from(sgi))
 }
 
+/// The `GICD_SGIR` value that sends SGI `sgi` to the CPUs of `mask`, in
+/// the GIC's own numbering (`gic_ipi_send_mask`, `irq-gic.c:824-848`).
+/// `None` if there is no such SGI or nobody to send it to.
+pub fn sgi_to_mask(mask: u8, sgi: u8) -> Option<u32> {
+    (sgi < 16 && mask != 0).then_some((u32::from(mask) << 16) | u32::from(sgi))
+}
+
+/// The bit that the GIC gave to the CPU that reads `GICD_ITARGETSR0`. The
+/// four bytes belong to SGIs 0 to 3, and each one shows the reader itself
+/// (`gic_get_cpumask`, `irq-gic.c:415-432`). 0, which a GIC for one CPU
+/// may give, is `None`.
+pub fn own_mask(itargetsr0: u32) -> Option<u8> {
+    let mask = itargetsr0.to_le_bytes().into_iter().fold(0, |all, byte| all | byte);
+    (mask != 0).then_some(mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +190,21 @@ mod tests {
     fn sgi_to_self_value() {
         assert_eq!(sgi_to_self(15), Some(0x0200_000f));
         assert_eq!(sgi_to_self(16), None);
+    }
+
+    #[test]
+    fn sgi_words() {
+        assert_eq!(sgi_to_mask(0b1100, 0), Some(0x000c_0000));
+        assert_eq!(sgi_to_mask(0x80, 15), Some(0x0080_000f));
+        assert_eq!(sgi_to_mask(0, 0), None);
+        assert_eq!(sgi_to_mask(1, 16), None);
+    }
+
+    #[test]
+    fn own_mask_folds_the_four_bytes() {
+        assert_eq!(own_mask(0x0404_0404), Some(4));
+        assert_eq!(own_mask(0x0400_0000), Some(4), "one byte is enough");
+        assert_eq!(own_mask(0), None);
     }
 
     #[test]

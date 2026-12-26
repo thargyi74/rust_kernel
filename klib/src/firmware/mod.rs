@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! What the firmware's answers mean. The calls themselves are in
+//! `foundation`. Linux counterpart: `drivers/firmware/`.
+
+pub mod psci;
