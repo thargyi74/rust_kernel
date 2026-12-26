@@ -23,3 +23,11 @@ With patch 02 the report writes over whatever lies below the overflow stacks in 
 - Patch 01: `sched-locked` ended with a timeout, and the log has no "scheduling while atomic".
 - Patch 02: `stack-overflow` failed with `BUG: the stack report runs on the wrong stack`.
 - `cargo xtask test` stops at the first scenario that fails. So "only that one" is seen only for the scenarios before it: 13 for patch 01 and 9 for patch 02.
+
+**Result for Part 2 (2026-12-26, on the test PC): all six did what the table says.** Patches 03 to 05 ran on commit `b913d67`, 06 to 08 on `4664d37`, each one once.
+- Patch 03: `SMP: failed to stop secondary CPUs 0-1,3`.
+- Patch 04: `recursive panic, powering off`, and no report at all. Another run may end in another way.
+- Patch 05: `smp self-test: CPU 1 took 0 of 100 interrupts`.
+- Patch 06: a timeout. The last line of the log is the message that never ends.
+- Patch 07: failed in run 1 of 20; `Kernel panic - not syncing` comes right after a dot.
+- Patch 08: failed in run 1 of 20; seven lines of other CPUs are inside the report, the last one cut off.
