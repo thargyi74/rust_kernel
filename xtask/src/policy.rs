@@ -56,7 +56,16 @@ pub const ALLOWED_RMW: &[&str] = &[
 /// only once the heap does, after the MMU is on; before `init_heap` every
 /// allocation fails. Each new `Arc<T>` brings its own names, so a list
 /// would grow with every type.
-pub const ALLOWED_RMW_PREFIXES: &[&str] = &["<alloc::sync::Arc<", "<alloc::sync::Weak<", "alloc::sync::Arc<"];
+pub const ALLOWED_RMW_PREFIXES: &[&str] = &[
+    // Up to rustc 1.100.
+    "<alloc::sync::Arc<",
+    "<alloc::sync::Weak<",
+    "alloc::sync::Arc<",
+    // The same two types in rustc 1.101, which keeps them in another module.
+    "<alloc::rcs::arc::Arc<",
+    "<alloc::rcs::arc::Weak<",
+    "alloc::rcs::arc::Arc<",
+];
 
 /// Whether the function `name` (demangled) may hold atomic
 /// read-modify-write instructions.
@@ -232,6 +241,10 @@ Disassembly of section .text:
             "<alloc::sync::Weak<foundation::task::Thread, &alloc::alloc::Global> as core::ops::drop::Drop>::drop",
             "alloc::sync::Arc<foundation::task::Thread>::drop_slow",
             "alloc::sync::Arc<foundation::task::Thread>::increment_strong_count",
+            // As rustc 1.101 names them.
+            "<alloc::rcs::arc::Arc<foundation::task::Thread> as core::clone::Clone>::clone",
+            "<alloc::rcs::arc::Arc<foundation::task::Thread>>::increment_strong_count_in",
+            "<alloc::rcs::arc::Weak<foundation::task::Thread, &alloc::alloc::Global> as core::ops::drop::Drop>::drop",
         ] {
             assert!(rmw_allowed(name), "{name}");
         }
@@ -244,6 +257,9 @@ Disassembly of section .text:
         assert!(!rmw_allowed("kernel::kernel::sched::core::schedule"));
         // A prefix must start the name, not appear inside it.
         assert!(!rmw_allowed("kernel::f::<alloc::sync::Arc<u8>>"));
+        assert!(!rmw_allowed("kernel::f::<alloc::rcs::arc::Arc<u8>>"));
+        // Only the two types, not everything in their module.
+        assert!(!rmw_allowed("<alloc::rcs::arc::Other<u8>>::f"));
     }
 
     #[test]
