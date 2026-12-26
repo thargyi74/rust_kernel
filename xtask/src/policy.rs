@@ -274,8 +274,16 @@ Disassembly of section .text:
     }
 
     #[test]
+    fn the_claim_of_a_thread_is_allowed_by_name() {
+        assert!(rmw_allowed("<core::sync::atomic::Atomic<bool>>::swap"));
+        // The flag of another type, and other changes of a `bool`, are not.
+        assert!(!rmw_allowed("<core::sync::atomic::Atomic<u32>>::swap"));
+        assert!(!rmw_allowed("<core::sync::atomic::Atomic<bool>>::fetch_or"));
+        assert!(!rmw_allowed("<core::sync::atomic::Atomic<bool>>::compare_exchange"));
+    }
+
+    #[test]
     fn other_rmw_is_still_reported() {
-        assert!(!rmw_allowed("<core::sync::atomic::Atomic<bool>>::swap"));
         assert!(!rmw_allowed("kernel::kernel::sched::core::schedule"));
         // A prefix must start the name, not appear inside it.
         assert!(!rmw_allowed("kernel::f::<alloc::sync::Arc<u8>>"));
