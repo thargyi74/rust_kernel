@@ -3,6 +3,7 @@
 //! kernel, captures the serial console and checks it.
 
 use crate::bootlog::Expect;
+use crate::initramfs::Archive;
 use crate::script::Step;
 use std::time::Duration;
 
@@ -10,6 +11,8 @@ pub struct Scenario {
     pub name: &'static str,
     /// Cargo features of the `vmlinux` package to build with.
     pub features: &'static [&'static str],
+    /// The boot archive in the kernel.
+    pub archive: Archive,
     /// Value of QEMU's `-machine` option.
     pub machine: &'static str,
     /// The kernel's boot command line (QEMU's `-append`); none if empty.
@@ -37,6 +40,7 @@ pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "boot",
         features: &[],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -300,6 +304,7 @@ pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "panic",
         features: &["test-panic"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -317,6 +322,7 @@ pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "el2",
         features: &[],
+        archive: Archive::Default,
         machine: "virt,virtualization=on",
         cmdline: "",
         script: &[],
@@ -334,6 +340,7 @@ pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "fault",
         features: &["test-fault"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -353,6 +360,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // A clean power-off, not a timeout, shows the re-entry is bounded.
         name: "nested-fault",
         features: &["test-nested-fault"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -371,6 +379,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // 0x180 (the ioremap area) are filled.
         name: "unmapped",
         features: &["test-unmapped"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -395,6 +404,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // atomics are unreliable on Device memory (QEMU runs them anyway).
         name: "early-lock",
         features: &["test-early-lock"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -410,6 +420,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // panic, not recurse until the stack overflows.
         name: "recursive-panic",
         features: &["test-recursive-panic"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -425,6 +436,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // out-of-memory handler panics with its own message.
         name: "oom",
         features: &["test-oom"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -441,6 +453,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // slot moves to the overflow stack, which reports it.
         name: "stack-overflow",
         features: &["test-stack-overflow"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -462,6 +475,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // is the unmapped THREAD_SIZE below it, in the kernel-stack area.
         name: "kstack-overflow",
         features: &["test-kstack-overflow"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -481,6 +495,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // the kernel panics with Linux's message (`exit.c:939-940`).
         name: "init-exit",
         features: &["test-init-exit"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -499,6 +514,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // `switch_to` panics, as Linux's `__schedule_bug` reports it.
         name: "switch-in-irq",
         features: &["test-switch-in-irq"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -518,6 +534,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // name and prints no "Unable to handle kernel" line.
         name: "sea",
         features: &["test-sea"],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "",
         script: &[],
@@ -537,6 +554,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // reserve. `pie` powers the machine off itself.
         name: "rdinit",
         features: &[],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "rdinit=/pie user_reserve_pages=8192 nonsense -- one \"two words\"",
         script: &[],
@@ -558,6 +576,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // Somebody types: `ttytest`, as PID 1, asks for each answer.
         name: "tty",
         features: &[],
+        archive: Archive::Default,
         machine: "virt",
         cmdline: "rdinit=/ttytest",
         script: &[

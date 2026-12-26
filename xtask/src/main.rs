@@ -4,13 +4,17 @@
 #![forbid(unsafe_code)]
 
 mod bootlog;
+mod busybox;
 mod cpio;
 mod initramfs;
 mod policy;
 mod qemu;
 mod scenarios;
 mod script;
+#[cfg(test)]
+mod temp_dir;
 
+use initramfs::Archive;
 use qemu::Exit;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -33,11 +37,16 @@ fn main() -> ExitCode {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let result = match args.first().map(String::as_str) {
         Some("build") => features_arg(&rest)
-            .and_then(|f| build_image(&f))
+            .and_then(|f| build_image(&f, Archive::Default))
             .map(|image| {
                 println!("{}", image.display());
             }),
-        Some("run") => run_interactive(rest.contains(&"--el2")),
+        Some("run") => run_interactive(rest.contains(&"--el2"), rest.contains(&"--busybox")),
+        Some("fetch-busybox") => match rest[..] {
+            [] => busybox::fetch(None),
+            ["--file", path] => busybox::fetch(Some(Path::new(path))),
+            _ => Err(usage()),
+        },
         Some("test") => test(),
         _ => Err(usage()),
     };
@@ -51,7 +60,8 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask build [--features <list>] | run [--el2] | test".to_string()
+    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] | fetch-busybox [--file <path>] | test"
+        .to_string()
 }
 
 /// Parses `--features a,b` into a list (empty when absent).
@@ -133,22 +143,26 @@ fn llvm_tool(name: &str) -> Result<PathBuf, String> {
 /// Builds the user programs and writes the boot archive with them in it.
 /// Returns the archive's path (Linux builds `usr/initramfs_data.cpio` the
 /// same way, before the kernel that embeds it).
-fn build_initramfs() -> Result<PathBuf, String> {
+fn build_initramfs(archive: Archive) -> Result<PathBuf, String> {
+    let (name, busybox) = match archive {
+        Archive::Default => ("initramfs.cpio", None),
+        Archive::Busybox => ("initramfs-busybox.cpio", Some(busybox::load()?)),
+    };
     let mut build = cargo();
     build.args(["build", "-p", "user", "--bins", "--target", KERNEL_TARGET]);
     run(build, "cargo build -p user")?;
 
     let out_dir = target_dir()?.join(KERNEL_TARGET).join("debug");
-    let path = out_dir.join("initramfs.cpio");
-    initramfs::write_if_changed(&path, &initramfs::archive(&out_dir)?)?;
+    let path = out_dir.join(name);
+    initramfs::write_if_changed(&path, &initramfs::archive(&out_dir, busybox.as_deref())?)?;
     Ok(path)
 }
 
 /// Builds the boot archive, then the `vmlinux` ELF for the kernel target
 /// with the archive embedded, and converts it into the raw `Image` that QEMU
 /// boots. Returns the path of `Image`.
-fn build_image(features: &[String]) -> Result<PathBuf, String> {
-    let initramfs = build_initramfs()?;
+fn build_image(features: &[String], archive: Archive) -> Result<PathBuf, String> {
+    let initramfs = build_initramfs(archive)?;
     let mut build = cargo();
     build.env(INITRAMFS_VAR, &initramfs);
     build.args(["build", "-p", "vmlinux", "--target", KERNEL_TARGET]);
@@ -213,15 +227,19 @@ fn qemu_command(image: &Path, machine: &str, cmdline: &str) -> Command {
     cmd
 }
 
-fn run_interactive(el2: bool) -> Result<(), String> {
-    let image = build_image(&[])?;
+/// Boots the kernel in this terminal. With `busybox` its shell is PID 1, so
+/// end it with `poweroff -f`: if PID 1 exits, the kernel panics.
+fn run_interactive(el2: bool, busybox: bool) -> Result<(), String> {
+    let (archive, cmdline) =
+        if busybox { (Archive::Busybox, "rdinit=/bin/sh") } else { (Archive::Default, "") };
+    let image = build_image(&[], archive)?;
     let machine = if el2 {
         "virt,virtualization=on"
     } else {
         "virt"
     };
     println!("xtask: starting QEMU (quit with Ctrl-A then X)");
-    run(qemu_command(&image, machine, ""), "qemu-system-aarch64")
+    run(qemu_command(&image, machine, cmdline), "qemu-system-aarch64")
 }
 
 /// The rules about instructions (see `policy`): in the default kernel, atomic
@@ -229,7 +247,7 @@ fn run_interactive(el2: bool) -> Result<(), String> {
 /// returns that mask DAIF first, and FP/SIMD registers only in
 /// `policy::FP_FUNCTIONS`.
 fn check_instructions() -> Result<(), String> {
-    build_image(&[])?;
+    build_image(&[], Archive::Default)?;
     let vmlinux = target_dir()?.join(KERNEL_TARGET).join("debug").join("vmlinux");
     let mut objdump = Command::new(llvm_tool("llvm-objdump")?);
     objdump.args(["-d", "--no-show-raw-insn", "-C"]).arg(&vmlinux);
@@ -295,6 +313,9 @@ fn rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
 }
 
 fn test() -> Result<(), String> {
+    // Without busybox a scenario cannot run. Say so now, not after minutes.
+    busybox::load()?;
+
     // Plain `cargo test` at the root covers exactly the host crates listed in
     // default-members; it must keep working (Review Focus 5).
     let mut host = cargo();
@@ -323,7 +344,7 @@ fn test() -> Result<(), String> {
     // Lints for every kernel crate and the user programs, including
     // clippy::undocumented_unsafe_blocks. The kernel embeds the boot
     // archive, so it is built first.
-    let initramfs = build_initramfs()?;
+    let initramfs = build_initramfs(Archive::Default)?;
     let mut clippy = cargo();
     clippy.env(INITRAMFS_VAR, &initramfs);
     clippy.args(["clippy", "-p", "vmlinux", "-p", "foundation", "-p", "kernel", "-p", "klib", "-p", "user"]);
@@ -334,7 +355,7 @@ fn test() -> Result<(), String> {
 
     for s in scenarios::SCENARIOS {
         let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
-        let image = build_image(&features)?;
+        let image = build_image(&features, s.archive)?;
         let qemu = qemu_command(&image, s.machine, s.cmdline);
         let out = if s.script.is_empty() {
             qemu::run_with_timeout(qemu, s.timeout)

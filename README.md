@@ -249,8 +249,52 @@ Run these commands in Ubuntu on the Windows PC.
 |---|---|
 | `cargo xtask test` | Runs every check: host unit tests, then each QEMU boot scenario (a hang counts as a failure) |
 | `cargo xtask run` | Builds the kernel and boots it in QEMU in your terminal (quit with Ctrl-A, then X) |
+| `cargo xtask run --busybox` | Boots into the shell of a real Linux program, Alpine's busybox (end it with `poweroff -f`) |
+| `cargo xtask fetch-busybox` | Downloads that program once and checks its hash. `--file <path>` takes a copy you have already |
 | `cargo xtask build` | Builds the user programs and the cpio archive, then `target/aarch64-unknown-none-softfloat/debug/Image` (the file QEMU boots) |
 | `cargo test` | Runs only the host unit tests (`xtask`, `klib`) |
+
+### Busybox
+
+The tests need `cargo xtask fetch-busybox` once. The program is Alpine Linux's static busybox, under GPL-2.0. It is not part of this repository: Git ignores `third_party/busybox/`. It only ever runs inside QEMU, never on the PC itself.
+
+**Check the signature** before the first fetch, and again before the hash in `xtask/src/busybox.rs` ever changes. The hash proves that the file is the one we chose. Alpine's signature proves that it came from Alpine. In Ubuntu:
+
+```bash
+mkdir -p ~/oakar-busybox && cd ~/oakar-busybox
+curl -fLO --proto '=https' https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/busybox-static-1.38.0-r13.apk
+python3 - <<'EOF'
+import hashlib, io, tarfile, zlib
+
+# The package is three gzip streams: the signature, the control data, the files.
+data, parts = open("busybox-static-1.38.0-r13.apk", "rb").read(), []
+while data:
+    stream = zlib.decompressobj(31)
+    stream.decompress(data)
+    parts.append(data[:len(data) - len(stream.unused_data)])
+    data = stream.unused_data
+assert len(parts) == 3, len(parts)
+tars = [tarfile.open(fileobj=io.BytesIO(part), mode="r:gz") for part in parts]
+name = tars[0].getnames()[0]
+open("signature", "wb").write(tars[0].extractfile(name).read())
+open("control", "wb").write(parts[1])
+info = tars[1].extractfile(".PKGINFO").read().decode()
+datahash = [line.split(" = ")[1] for line in info.splitlines() if line.startswith("datahash")]
+print("signed with:", name)
+print("datahash:", "OK" if datahash == [hashlib.sha256(parts[2]).hexdigest()] else "WRONG")
+print("program:", hashlib.sha256(tars[2].extractfile("bin/busybox.static").read()).hexdigest())
+EOF
+```
+
+The first line names the key: `.SIGN.RSA.<key>`. Take that key from [Alpine's own source](https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/alpine-keys), not from the package. If it is not there, stop.
+
+```bash
+key='<the name after .SIGN.RSA.>'
+curl -fL --proto '=https' -o "$key" "https://gitlab.alpinelinux.org/alpine/aports/-/raw/master/main/alpine-keys/$key"
+openssl dgst -sha1 -verify "$key" -signature signature control
+```
+
+Use `-sha256` in place of `-sha1` if the name starts with `.SIGN.RSA256.`. The results must be `datahash: OK`, `Verified OK`, and the same hash as in `xtask/src/busybox.rs`. Then keep this copy: `cargo xtask fetch-busybox --file ~/oakar-busybox/busybox-static-1.38.0-r13.apk`.
 
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 

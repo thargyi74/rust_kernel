@@ -2,6 +2,7 @@
 //! What the boot archive holds. Linux counterpart:
 //! `usr/default_cpio_list`, plus our programs and test files.
 
+use crate::busybox::APPLETS;
 use crate::cpio::Writer;
 use std::path::Path;
 
@@ -16,8 +17,18 @@ pub fn message() -> Vec<u8> {
     (0..MESSAGE_LEN).map(|i| if i % 64 == 63 { b'\n' } else { b'a' + (i % 26) as u8 }).collect()
 }
 
-/// The boot archive. The programs' ELF files are `user_dir/<name>`.
-pub fn archive(user_dir: &Path) -> Result<Vec<u8>, String> {
+/// Which boot archive a kernel is built with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Archive {
+    /// Our programs and test files.
+    Default,
+    /// The same, and busybox with its names in `/bin`.
+    Busybox,
+}
+
+/// The boot archive. The programs' ELF files are `user_dir/<name>`. With the
+/// program `busybox` it gets the directory `/bin`, too.
+pub fn archive(user_dir: &Path, busybox: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut w = Writer::new();
     w.dir("dev", 0o755);
     w.char_dev("dev/console", 0o600, 5, 1);
@@ -33,6 +44,12 @@ pub fn archive(user_dir: &Path) -> Result<Vec<u8>, String> {
     }
     // Executable, but not ELF: `execve` must give `-ENOEXEC`.
     w.file("junk", 0o755, b"#!/bin/not-elf\n");
+    if let Some(program) = busybox {
+        w.dir("bin", 0o755);
+        let names: Vec<String> = ["busybox"].iter().chain(APPLETS).map(|name| format!("bin/{name}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        w.linked_file(&names, 0o755, program);
+    }
     Ok(w.finish())
 }
 
@@ -50,24 +67,16 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use klib::initramfs::entries;
-    use std::path::PathBuf;
+    use crate::temp_dir::TempDir;
+    use klib::initramfs::{NodeKind, entries, validate};
 
-    /// A new directory for one test, removed at its end.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(test: &str) -> TempDir {
-            let dir = std::env::temp_dir().join(format!("rust_kernel-{test}-{}", std::process::id()));
-            std::fs::create_dir(&dir).unwrap();
-            TempDir(dir)
+    /// A directory with a file for each user program.
+    fn programs(test: &str) -> TempDir {
+        let dir = TempDir::new(test);
+        for name in crate::USER_PROGRAMS {
+            std::fs::write(dir.0.join(name), format!("elf of {name}")).unwrap();
         }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+        dir
     }
 
     #[test]
@@ -80,11 +89,8 @@ mod tests {
 
     #[test]
     fn archive_order() {
-        let dir = TempDir::new("archive_order");
-        for name in crate::USER_PROGRAMS {
-            std::fs::write(dir.0.join(name), format!("elf of {name}")).unwrap();
-        }
-        let archive = archive(&dir.0).unwrap();
+        let dir = programs("archive_order");
+        let archive = archive(&dir.0, None).unwrap();
         let found: Vec<_> = entries(&archive).collect::<Result<_, _>>().unwrap();
         let seen: Vec<(String, u32)> =
             found.iter().map(|e| (String::from_utf8_lossy(e.name).into_owned(), e.mode)).collect();
@@ -113,9 +119,28 @@ mod tests {
     }
 
     #[test]
+    fn busybox_archive_passes_klib_validate() {
+        let dir = programs("busybox_archive");
+        let default = archive(&dir.0, None).unwrap();
+        let with = archive(&dir.0, Some(b"program")).unwrap();
+        let (default, with) = (validate(&default).unwrap(), validate(&with).unwrap());
+        // The default files, `bin`, `bin/busybox` and one name per applet.
+        let n = default.len();
+        assert_eq!(with[..n], default[..]);
+        assert_eq!(with.len(), n + 2 + APPLETS.len());
+        assert_eq!((with[n].path, with[n].kind), (&b"bin"[..], NodeKind::Dir));
+        assert_eq!((with[n + 1].path, with[n + 1].kind), (&b"bin/busybox"[..], NodeKind::File(b"program")));
+        for (node, name) in with[n + 2..].iter().zip(APPLETS) {
+            assert_eq!(node.path, format!("bin/{name}").as_bytes());
+            assert_eq!((node.perm, node.nlink), (0o755, 1 + APPLETS.len() as u32));
+            assert_eq!(node.kind, NodeKind::Link(n + 1));
+        }
+    }
+
+    #[test]
     fn a_missing_program_is_an_error() {
         let dir = TempDir::new("a_missing_program");
-        assert!(archive(&dir.0).unwrap_err().contains("init"));
+        assert!(archive(&dir.0, None).unwrap_err().contains("init"));
     }
 
     #[test]
