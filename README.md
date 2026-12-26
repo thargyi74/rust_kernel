@@ -25,14 +25,14 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 | **M3** Exceptions | Fault reports, interrupts, timer tick, first system calls | Done | [study](docs/study/03-exceptions.md), [plan](docs/superpowers/plans/2026-11-27-m3-exceptions.md) |
 | **M4** Processes | Scheduler, `fork`/`exec`/`exit`/`wait`, address spaces, page faults | Done | [study](docs/study/04-processes.md), [plan](docs/superpowers/plans/2026-11-30-m4-processes.md) |
 | **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | Done | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
-| **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | In progress | [study](docs/study/06-busybox.md), [plan](docs/superpowers/plans/2026-12-24-m6-busybox.md) |
+| **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | Done | [study](docs/study/06-busybox.md), [plan](docs/superpowers/plans/2026-12-24-m6-busybox.md) |
 | **M7** Multi-core | Secondary CPUs, per-CPU data, IPIs, per-CPU run queues | Future | |
 | **M8** x86-64 | Port to x86-64 | Future | |
 | **M9** RISC-V | Port to RISC-V (riscv64) | Future | |
 
 Every milestone has the same steps: study the Linux code, write a plan, build it with tests, then review and close it. The full roadmap, with the Linux files for each milestone, is in [`docs/superpowers/plans/2026-11-25-rust-kernel.md`](docs/superpowers/plans/2026-11-25-rust-kernel.md).
 
-## What works today (M0–M5)
+## What works today (M0–M6)
 
 Everything here runs on ARM64, on one CPU, in QEMU.
 
@@ -65,30 +65,49 @@ Everything here runs on ARM64, on one CPU, in QEMU.
 - Programs can create, write and remove scratch files in `/tmp`: at most 16 files, 64 KiB each and 256 KiB in all. An unlinked file lives until its last fd is closed.
 - Pipes hold 8 KiB. They block, or return `-EAGAIN` with `O_NONBLOCK`, and a write of up to 4096 bytes is atomic.
 
+**Busybox (M6)**
+- The shell of Alpine Linux's static busybox runs as PID 1, unchanged. `echo`, `ls`, `cat`, `grep`, `wc`, pipes, background jobs and files in `/tmp` work. Try it with `cargo xtask run --busybox`.
+- Signals: handlers, masks, `SIGCHLD`, `SIGPIPE`, and calls that a signal interrupts and restarts. There is no "stop" yet, so no Ctrl-Z.
+- A terminal with line and raw mode, echo and erasing. Sessions and process groups: Ctrl-C and Ctrl-\ reach only the group in front.
+- `mmap`, `munmap` and `brk` for private memory, `vfork`, position-independent programs, and FP/SIMD registers for programs. The kernel keeps a small memory reserve: a program that uses up all the rest is killed alone.
+
 **System calls**
 
 | Number | Name | Notes |
 |---|---|---|
+| 17, 49 | `getcwd`, `chdir` | |
 | 24 | `dup3` | |
+| 25 | `fcntl` | |
+| 29 | `ioctl` | The terminal's settings, session and front group |
 | 35 | `unlinkat` | Files in `/tmp`; no `AT_REMOVEDIR` yet |
 | 56 | `openat` | `O_CREAT` only in `/tmp`; unknown flags give `-EINVAL` |
 | 57 | `close` | |
 | 59 | `pipe2` | `O_CLOEXEC` and `O_NONBLOCK` |
-| 63 | `read` | Files and pipes; the console has no input yet (`-EIO`) |
-| 64 | `write` | The console, pipes and files in `/tmp` |
+| 61 | `getdents64` | |
+| 63 | `read` | Files, pipes and the console |
+| 64, 66 | `write`, `writev` | The console, pipes and files in `/tmp` |
+| 73 | `ppoll` | |
+| 79, 80 | `newfstatat`, `fstat` | |
+| 81 | `sync` | Nothing to do |
 | 93, 94 | `exit`, `exit_group` | |
+| 96 | `set_tid_address` | |
+| 101 | `nanosleep` | |
 | 124 | `sched_yield` | |
+| 129, 130 | `kill`, `tkill` | |
+| 133–135, 139 | `rt_sigsuspend`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn` | |
 | 142 | `reboot` | |
+| 154–157 | `setpgid`, `getpgid`, `getsid`, `setsid` | |
+| 160 | `uname` | |
 | 172, 173 | `getpid`, `getppid` | |
-| 220 | `clone` | As `fork` only; no threads |
+| 174–177 | `getuid`, `geteuid`, `getgid`, `getegid` | Always 0 |
+| 214, 215, 222 | `brk`, `munmap`, `mmap` | Private memory only; no file mappings |
+| 220 | `clone` | As `fork` and `vfork` only; no threads |
 | 221 | `execve` | Programs from the boot archive |
 | 260 | `wait4` | |
 
-Any other number gives `-ENOSYS`.
+Any other number gives `-ENOSYS`, and the kernel prints its name once. Busybox asks for four of them and works without: `sendfile`, `clock_gettime`, `gettimeofday` and `socket`.
 
 ## What comes next
-
-**M6: run busybox.** Signals, a basic TTY, and the remaining system calls. M6 is done when a static busybox `sh` runs as `/init`, and `echo`, `ls /` and `cat` work. Before this, we must decide on `brk`/`mmap`/`munmap`, FP/SIMD state for each task, copy-on-write `fork`, and credentials.
 
 **M7: multi-core.** Start the other CPUs, and give each one its own data and run queue. M7 is done when `-smp 4` boots all CPUs and the M4–M6 tests pass under load.
 
@@ -337,7 +356,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 
 It also checks that the kernel depends on no outside crates, that `unsafe` appears in the user programs only in `user/src/sys.rs`, and it runs clippy on every kernel crate and the user crate. It disassembles the default kernel, too: no atomic read-modify-write outside an allowlist (`SpinLock`, `Arc`), and no `dc zva`, because neither is reliable with the MMU off; and both exception-return paths must mask all of DAIF first. It prints one `xtask: policy:` line for each of these rules.
 
-Output of a real `cargo xtask run`, from the end of M5:
+The busybox shell at work is in the [M6 study note](docs/study/06-busybox.md#what-really-happened-m6-built-and-tested-2026-12-24-to-2026-12-26). This is the output of a real `cargo xtask run`, from the end of M5:
 
 ```
 rust_kernel: booting on aarch64

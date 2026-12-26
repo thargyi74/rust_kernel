@@ -330,3 +330,106 @@ The user answered on 2026-12-24: option A for all five questions.
    - **B.** A, plus random load addresses now. The random seed can come from the device tree, as in Linux (`drivers/of/fdt.c:1111-1121`). Failures would be harder to repeat.
    - **C.** A, plus users and permissions now. This touches files, signals and `reboot`, and makes M6 much bigger.
    - **Answer (user, 2026-12-24): A.**
+
+## What really happened (M6 built and tested 2026-12-24 to 2026-12-26)
+
+**The exit test passes.** Alpine's busybox 1.38.0, unchanged, runs its shell as PID 1. This is from the scenario `busybox` on the test PC (QEMU 10.2.1 `virt`, `cortex-a72`, 512 MiB, debug build, rustc 1.101.0), without the terminal's colour codes and with some lines left out:
+
+```
+Memory: 509188K/524288K available (776K kernel code, 84K rwdata, 11576K rodata, 15100K reserved)
+rust_kernel: rootfs: 24 entries unpacked from the built-in initramfs
+/bin/sh: can't access tty; job control turned off
+~ # ls /; echo "ls=$?"
+rust_kernel: unknown system call 113 (clock_gettime)
+rust_kernel: unknown system call 169 (gettimeofday)
+bin        etc        fptest     init       pie        spin       undef
+cat        fault      fstest     junk       pipetest   tmp        vforktest
+dev        forktest   hello      memtest    sigtest    ttytest
+ls=0
+~ # echo "n=$(ls / | grep et''c | wc -l)"
+n=1
+~ # echo da''ta > /tmp/f; echo mo''re >> /tmp/f; cat /tmp/f
+data
+more
+/etc # (sleep 1; echo sl''ept) & wait; echo "w=$?"
+slept
+w=0
+/etc # poweroff -f
+rust_kernel: unknown system call 198 (socket)
+reboot: Power down
+```
+
+(The `Memory:` and `rootfs:` lines are from the normal boot; the busybox image is bigger.) In `busybox-ctrl-c` the shell leads a session with a controlling terminal: Ctrl-C and Ctrl-\ end the program in front (status 130 and 131), and the shell goes on.
+
+**The numbers:**
+- **18 scenarios**, 404 tests in `klib` and 51 in `xtask`. A full run takes about two minutes.
+- **`boot` takes 36 s.** `memtest` takes 19 s of it, because it fills the memory three times. The leak self-test takes 14 s.
+- **Kernel stack:** at least 35,608 of 65,536 bytes are left, although a `Task` is about 5 KiB now and is built on the stack.
+- **Unknown calls:** busybox asks for `sendfile`, `clock_gettime`, `gettimeofday` and `socket`, and works without them.
+
+**How it was built.** Six parts, 23 tasks. The user chose to write Parts 2 to 6 on the Mac first and to test them on the PC afterwards. So 18 tasks were written and reviewed without one compile. A fresh Opus reviewer read each part:
+- Part 1 (the pure parts in `klib`): two test gaps in the line discipline.
+- Part 2 (FP registers, `mmap`, static PIE, `vfork`): `vfork` did not check the memory reserve.
+- Part 3 (signals): a handler could run before a deadly signal and block it. One host test would not compile.
+- Part 4 (files, terminal, `ppoll`): two lines that clippy would probably refuse.
+- Part 5 (busybox): three problems that would each have stopped the exit test. `fstest` did not know `/bin`, the script waited for the wrong prompt, and three more unknown calls.
+- Part 6 (sessions, Ctrl-C, leak test): no test showed that Ctrl-C reaches only the front group.
+
+**What the first runs on the PC found.** Six rounds, and no bug in the kernel's behaviour:
+1. Two places passed `&call()?` where a `&File` is expected, which does not compile. One host test expected the old order of `SignalState::take`, from before the Part 3 fix. Clippy wanted C string literals.
+2. Clippy: two branches of an `if` with the same body in `mmap`.
+3. A policy check did not know `Arc`: rustc 1.101 calls it `alloc::rcs::arc::Arc`, and 1.100 called it `alloc::sync::Arc`.
+4. The leak self-test ended one free page short. It was no leak: at a busier moment the 96-byte slab class took a second page and kept it. The test now adds back the pages that the slabs and the kernel's tables keep, and compares the number of heap objects of each size class. So a lost object of 8 bytes fails it now; before, it took a whole page of them.
+5. The busybox scenarios forbade "unhandled exception" in the whole log, but the self-tests before the shell fault on purpose. The rule now starts after the last self-test.
+6. All 18 scenarios pass.
+
+**What we learned from writing without a compiler:** the compiler and clippy found five small things in 18 tasks, and the reviews had found the real bugs before. But two of the three test-tool mistakes (4 and 5) could only be seen by running the kernel.
+
+**Experiments that break the kernel on purpose.** Eleven [patches](../superpowers/experiments/2026-12-24-m6/README.md), each in a throwaway copy on the PC, at `36af444`. Nine break one thing, and each time the right test failed: the TLB flush in `munmap`, the wake-up of a `vfork` parent, the memory reserve, the `pstate` check in `rt_sigreturn`, Ctrl-C to the whole session, and four kinds of leak (an address space, a reader, a sleeper, 8 bytes). With a receive ring of 16 bytes instead of 1,024, all 18 scenarios still pass.
+
+**The echo delay**, from a key's interrupt to its echo, 20 keys each, one run in QEMU:
+
+| | Smallest | Middle | Largest |
+|---|---|---|---|
+| Nothing else runs | 197 µs | 315 µs | 1,843 µs (the first key; then 497 µs) |
+| Beside a program that never sleeps | 307 µs | 370 µs | 560 µs |
+
+A person does not feel half a millisecond, so wake-up preemption can wait.
+
+**Changes made while building** (the full list, with what each costs if wrong, is in the plan's ledger, `.superpowers/sdd/2026-12-24-m6-busybox/progress.md`, which git ignores):
+- **Unknown calls.** The plan expected only `sendfile`. `ls` also asks for the time, and `poweroff` for a socket. The user decided that clocks wait for M7.
+- **A full receive ring loses nothing in QEMU:** the interrupts are held back, and the bytes wait in the UART.
+- **No memory for a timer entry:** `sleep_until` lets others run and tries again, because `schedule()` must not fail.
+- **`writev` checks every entry first**, as Linux does. The plan checked them on the way.
+- **`TIOCSPGRP` accepts the PID of a process that leads no group**, as Linux does. The plan refused it.
+- **`exec` marks the process before it closes files.** Linux does it after. A parent that sees a close-on-exec pipe close can then rely on the mark.
+- **`sigtest` step 21** is new: `SIGKILL` ends a process that sleeps in `read`, `nanosleep` or `wait4`.
+
+**Where we differ from Linux on purpose:**
+- There is no "stop": no Ctrl-Z, and `SIGSTOP` does nothing.
+- A background read of `/dev/console` gives `-EIO`. Linux allows it for this one device.
+- Real-time signals are not queued. Each signal is pending at most once.
+- `mmap` refuses flags that it does not know; Linux ignores some of them.
+
+**Before later milestones:**
+- **M7, several CPUs:** the FP registers of a program that moves to another CPU, the TLB flush on every CPU, `NEED_RESCHED` and the softirq flags per CPU, the receive ring's memory order, and the [`vfork` gate](07-smp.md).
+- **M7, its last parts (the user's choice):** clocks, Ctrl-Z, `readv`, `sendfile`, `lseek`, `mkdir`, `/dev/tty` and `/proc`.
+- **Before real hardware:** a demand-zero page that a program executes needs an I-cache flush. QEMU has no caches, so no test sees this.
+- **A security milestone:** users and permissions, random load addresses, and a real random source for `AT_RANDOM`.
+
+**Small issues that we did not fix (minors):**
+- Signals:
+  - A `SIGCHLD` that is both ignored and blocked stays pending; Linux sends nothing.
+  - `sigtest` step 1 probably kills its child before the child's first instruction.
+  - The sleeper experiment was the narrowest catch: `sigtest` step 21 sleeps for 5 s, and an entry that is left behind goes away by itself after that. On a much slower machine the leak test could miss it. A longer sleep fixes this; do it before M7's load tests.
+- Terminal:
+  - `TCSETSF` empties the line discipline, but not the receive ring.
+  - A 0 byte that is the last unread one is lost when raw mode changes to line mode. Linux does the same.
+  - No test moves a group of another session to the front (`-EPERM`).
+  - `disassociate_ctty` also sends `SIGCONT` to the front group. Linux sends it only to the session's leader.
+  - `ttytest` step 10 allows 100 ms for a sleep of 30 ms, which a very busy PC could exceed.
+- Tools:
+  - `fetch-busybox` fails if `CARGO_TARGET_DIR` is on another file system.
+  - `run_script` can report a last step as stuck if its text came just before QEMU ended.
+  - No host test compares `fstest`'s list of `/` with the busybox archive.
+- **Not done:** the plan's try by hand (`cargo xtask run --busybox`, Task 22 step 5). The scenario types the same kind of commands.

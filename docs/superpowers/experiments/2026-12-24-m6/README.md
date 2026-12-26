@@ -18,4 +18,6 @@ Rules: apply a patch only in a throwaway copy on the test PC, never in the repos
 | `10-lost-8-bytes` | Each `getpid` loses 8 bytes | The leak self-test panics; the first number of `objects` differs |
 | `11-measure-echo-delay` | Nothing: it prints the time from a key's interrupt to its echo | Numbers for the ledger (Task 23, step 6) |
 
+**Result (2026-12-26, commit `36af444`, on the test PC): all eleven did what the table says.**
+
 Patches 05 and 06 need `cargo xtask test`. The others show in a normal boot, `cargo xtask run`. Patch 04 also makes a host test fail, which is right.
