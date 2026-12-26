@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The flags of `openat` and its relatives, with arm64's values. Linux
+//! The flags of `openat` and its relatives, with arm64's values, and the
+//! commands of `fcntl`. Linux
 //! counterparts: `include/uapi/asm-generic/fcntl.h:18-66` and
 //! `arch/arm64/include/uapi/asm/fcntl.h:23-26`, which replaces four of
 //! them, and `include/uapi/linux/fcntl.h`.
@@ -17,6 +18,7 @@ pub const O_EXCL: i32 = 0x80;
 pub const O_NOCTTY: i32 = 0x100;
 /// Empty the file.
 pub const O_TRUNC: i32 = 0x200;
+/// Every write goes to the end of the file.
 pub const O_APPEND: i32 = 0x400;
 /// Return `-EAGAIN` instead of waiting.
 pub const O_NONBLOCK: i32 = 0x800;
@@ -30,6 +32,20 @@ pub const O_DIRECT: i32 = 0x1_0000;
 pub const O_LARGEFILE: i32 = 0x2_0000;
 /// Close the fd on `execve`.
 pub const O_CLOEXEC: i32 = 0x8_0000;
+
+/// `fcntl`: a second fd for the file, the lowest one from the argument on
+/// (`asm-generic/fcntl.h:110-114`).
+pub const F_DUPFD: u32 = 0;
+/// Read the fd's own flags: only [`FD_CLOEXEC`].
+pub const F_GETFD: u32 = 1;
+pub const F_SETFD: u32 = 2;
+/// Read the open file's flags.
+pub const F_GETFL: u32 = 3;
+pub const F_SETFL: u32 = 4;
+/// `F_DUPFD` with the close-on-exec bit set (`linux/fcntl.h:30`).
+pub const F_DUPFD_CLOEXEC: u32 = 1030;
+/// The fd is closed on `execve` (`asm-generic/fcntl.h:172`).
+pub const FD_CLOEXEC: u32 = 1;
 
 /// As a directory fd: the working directory (`linux/fcntl.h:106`).
 pub const AT_FDCWD: i32 = -100;

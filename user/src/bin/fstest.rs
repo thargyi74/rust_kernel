@@ -2,7 +2,8 @@
 //! Files from user space: `openat`, `read`, `close` and `dup3`, the errors
 //! Linux gives for them, what `fork` and `execve` do with fds, and scratch
 //! files in `/tmp` with `unlinkat` (M5 plan, Tasks 8-10); `newfstatat`,
-//! `getdents64`, `chdir` and `getcwd` (M6 plan, Task 13). Each step prints
+//! `getdents64`, `chdir` and `getcwd` (M6 plan, Task 13); `fcntl`, `O_APPEND`,
+//! `writev` and the small calls (Task 14). Each step prints
 //! `fstest: <what> OK`, or `fstest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures. It must start with only
 //! fds 0-2 open. Linux counterpart: none (`tools/testing/selftests` has
@@ -17,9 +18,11 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
-    AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EBADF, EEXIST, EFAULT, EFBIG,
-    EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOSPC, ENOTDIR, ERANGE, Line, MESSAGE_LEN, O_CLOEXEC,
-    O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Stat, message_byte,
+    AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EBADF, EEXIST, EFAULT,
+    EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOSPC, ENOSYS, ENOTDIR, ERANGE, F_DUPFD,
+    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Stat, fcntl,
+    message_byte, piece, writev,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -89,7 +92,10 @@ fn run() -> Result<(), u8> {
     scratch_limits()?;
     file_information()?;
     directory_lists()?;
-    working_directory()
+    working_directory()?;
+    fcntl_commands()?;
+    appending()?;
+    small_calls()
 }
 
 /// Steps 1-4. They leave fd 3 inside the message and fd 4 at its end.
@@ -554,5 +560,89 @@ fn working_directory() -> Result<(), u8> {
     check(sys::chdir(b"..\0") == 0 && cwd_is(b"/\0"), 22)?;
     check(sys::chdir(b"..\0") == 0 && cwd_is(b"/\0"), 22)?;
     ok(b"chdir and getcwd");
+    Ok(())
+}
+
+/// Step 23. It ends with only fds 0-2 open and nothing in `/tmp`.
+fn fcntl_commands() -> Result<(), u8> {
+    check(open(MESSAGE, O_RDONLY) == 3 && fcntl(3, F_DUPFD_CLOEXEC, 10) == 10, 23)?;
+    check(fcntl(3, F_DUPFD_CLOEXEC, 10) == 11 && fcntl(3, F_DUPFD, 10) == 12, 23)?;
+    check(fcntl(10, F_GETFD, 0) == 1 && fcntl(12, F_GETFD, 0) == 0 && fcntl(3, F_GETFD, 0) == 0, 23)?;
+    // One open file: one position.
+    check(reads(3, 0, 5) && reads(11, 5, 5) && reads(12, 10, 5), 23)?;
+    check(fcntl(3, F_DUPFD, 64) == -EINVAL && fcntl(3, F_DUPFD, u32::MAX) == -EINVAL, 23)?;
+    check(fcntl(3, F_DUPFD, 63) == 63 && fcntl(3, F_DUPFD, 63) == -EMFILE, 23)?;
+    for fd in [3, 10, 11, 12, 63] {
+        check(sys::close(fd) == 0, 23)?;
+    }
+    // `cat` exits with 2 if `exec` left an fd open.
+    let child = exit_code_of(|| {
+        if open(MESSAGE, O_CLOEXEC) == 3 && fcntl(3, F_SETFD, 0) == 0 { exec_cat() } else { 1 }
+    });
+    check(child == Some(2), 23)?;
+    let child = exit_code_of(|| {
+        if open(MESSAGE, O_RDONLY) == 3 && fcntl(3, F_SETFD, FD_CLOEXEC) == 0 { exec_cat() } else { 1 }
+    });
+    check(child == Some(0), 23)?;
+
+    check(create(TMP_A, O_EXCL | O_WRONLY | O_APPEND) == 3 && fcntl(3, F_GETFL, 0) == 0x2_0401, 23)?;
+    // Only `O_APPEND` and `O_NONBLOCK` change; the access mode stays.
+    check(fcntl(3, F_SETFL, O_RDWR | O_NONBLOCK | O_TRUNC) == 0 && fcntl(3, F_GETFL, 0) == 0x2_0801, 23)?;
+    check(sys::close(3) == 0 && unlink(TMP_A) == 0, 23)?;
+    let mut fds = [0i32; 2];
+    let mut buf = [0u8; 1];
+    check(sys::pipe2(&mut fds, 0) == 0 && fds == [3, 4], 23)?;
+    check(fcntl(3, F_SETFL, O_NONBLOCK) == 0 && sys::read(3, &mut buf) == -EAGAIN, 23)?;
+    check(fcntl(3, F_GETFL, 0) == i64::from(O_NONBLOCK) && fcntl(4, F_GETFL, 0) == i64::from(O_WRONLY), 23)?;
+    check(fcntl(3, 99, 0) == -EINVAL && fcntl(5, F_GETFD, 0) == -EBADF && fcntl(5, 99, 0) == -EBADF, 23)?;
+    check(sys::close(3) == 0 && sys::close(4) == 0, 23)?;
+    ok(b"fcntl");
+    Ok(())
+}
+
+/// Step 24. It ends with only fds 0-2 open and nothing in `/tmp`.
+fn appending() -> Result<(), u8> {
+    check(create(TMP_A, O_EXCL | O_WRONLY | O_APPEND) == 3 && open(TMP_A, O_WRONLY | O_APPEND) == 4, 24)?;
+    check(sys::write(3, b"one ") == 4 && sys::write(4, b"two ") == 4 && sys::write(3, b"three ") == 6, 24)?;
+    // Without the flag fd 5 writes at its own position, 0; with it, at the end.
+    check(open(TMP_A, O_WRONLY) == 5 && sys::write(5, b"O") == 1, 24)?;
+    check(fcntl(5, F_SETFL, O_APPEND) == 0 && sys::write(5, b"!") == 1, 24)?;
+    check(open(TMP_A, O_RDONLY) == 6 && gives(6, b"One two three !"), 24)?;
+    for fd in 3..7 {
+        check(sys::close(fd) == 0, 24)?;
+    }
+    check(unlink(TMP_A) == 0, 24)?;
+    ok(b"O_APPEND");
+    Ok(())
+}
+
+/// Step 25. It ends with only fds 0-2 open and nothing in `/tmp`.
+fn small_calls() -> Result<(), u8> {
+    check(create(TMP_A, O_EXCL | O_RDWR) == 3 && open(TMP_A, O_RDONLY) == 4, 25)?;
+    check(writev(3, &[piece(b"ab"), [0, 0], piece(b"cde")]) == 5 && gives(4, b"abcde"), 25)?;
+    // The pieces before a bad one are written.
+    check(writev(3, &[piece(b"fg"), [UNMAPPED, 4], piece(b"h")]) == 2 && gives(4, b"fg"), 25)?;
+    check(writev(3, &[[UNMAPPED, 4], piece(b"h")]) == -EFAULT, 25)?;
+    check(writev(3, &[piece(b"h"), [0, 1 << 63]]) == -EINVAL && gives(4, b""), 25)?;
+    check(writev(3, &[]) == 0 && writev(3, &[[0, 0]; 1024]) == 0 && writev(3, &[[0, 0]; 1025]) == -EINVAL, 25)?;
+    check(writev(4, &[piece(b"x")]) == -EBADF, 25)?;
+    check(sys::close(3) == 0 && sys::close(4) == 0 && unlink(TMP_A) == 0, 25)?;
+
+    let mut name = [0xffu8; 390];
+    check(sys::uname(&mut name) == 0, 25)?;
+    for (i, want) in [&b"Linux"[..], b"(none)", b"7.3.0", b"#1 rust_kernel", b"aarch64", b"(none)"].iter().enumerate() {
+        let field = &name[i * 65..][..65];
+        check(field.starts_with(want) && field[want.len()..].iter().all(|&b| b == 0), 25)?;
+    }
+    for nr in sys::NR_GETUID..sys::NR_GETUID + 4 {
+        check(sys::syscall3(nr, 0, 0, 0) == 0, 25)?;
+    }
+    check(sys::syscall3(sys::NR_SET_TID_ADDRESS, 0, 0, 0) == sys::getpid(), 25)?;
+    check(sys::syscall3(sys::NR_SYNC, 0, 0, 0) == 0, 25)?;
+    // The kernel names the call in one line, not two.
+    for _ in 0..2 {
+        check(sys::syscall3(sys::NR_SENDFILE, 0, 0, 0) == -ENOSYS, 25)?;
+    }
+    ok(b"writev, uname, ids");
     Ok(())
 }

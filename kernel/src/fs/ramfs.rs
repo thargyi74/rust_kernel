@@ -355,8 +355,9 @@ impl FileOps for RegularFile {
         Ok(done)
     }
 
-    /// Writes at the file's position, and moves it past each piece that was
-    /// written. The call returns the bytes written before the first error, or
+    /// Writes at the file's position, or at the end of the file with
+    /// `O_APPEND`, and moves the position past each piece that was written.
+    /// The call returns the bytes written before the first error, or
     /// that error if there are none.
     fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
         // `vfs_open` opens no archive file for writing.
@@ -367,10 +368,16 @@ impl FileOps for RegularFile {
             let piece = &mut buf_piece[..(count - done).min(CHUNK)];
             // `sys_write` checked the whole range, so this does not wrap.
             let copied = copy_from_user(piece, UserPtr(buf.0 + done as u64)).map_err(|_| -EFAULT);
-            let pos = file.pos();
-            match copied.and_then(|()| data.lock().write_at(pos, piece)) {
-                Ok(n) => {
-                    file.set_pos(pos + n as u64);
+            let written = copied.and_then(|()| {
+                let mut data = data.lock();
+                // Under the same lock, so that no other write can come first
+                // (`generic_write_checks`).
+                let pos = if file.append() { data.size() as u64 } else { file.pos() };
+                data.write_at(pos, piece).map(|n| (n, pos + n as u64))
+            });
+            match written {
+                Ok((n, pos)) => {
+                    file.set_pos(pos);
                     done += n;
                 }
                 Err(e) => return if done > 0 { Ok(done) } else { Err(e) },

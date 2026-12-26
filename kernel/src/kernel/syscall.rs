@@ -6,11 +6,12 @@
 
 use crate::fs::dcache::sys_getcwd;
 use crate::fs::exec::sys_execve;
+use crate::fs::fcntl::sys_fcntl;
 use crate::fs::file::sys_dup3;
 use crate::fs::namei::sys_unlinkat;
 use crate::fs::open::{sys_chdir, sys_close, sys_openat};
 use crate::fs::pipe::sys_pipe2;
-use crate::fs::read_write::{sys_read, sys_write};
+use crate::fs::read_write::{sys_read, sys_write, sys_writev};
 use crate::fs::readdir::sys_getdents64;
 use crate::fs::stat::{sys_fstat, sys_newfstatat};
 use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
@@ -20,10 +21,32 @@ use crate::kernel::sched::core::sys_sched_yield;
 use crate::kernel::signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigsuspend, sys_tkill,
 };
+use crate::kernel::sys::{sys_getuid, sys_set_tid_address, sys_sync, sys_uname};
 use crate::mm::mmap::{sys_brk, sys_mmap, sys_munmap};
 use crate::pr_info;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::syscall::{Syscall, decode};
 use klib::uapi::errno::ENOSYS;
+use klib::uapi::syscall_names::syscall_name;
+
+/// A bit for each system-call number that `report_unknown` has named. Plain
+/// loads and stores.
+static REPORTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Prints a line for a system call that we do not have. One that Linux has is
+/// named, and only the first time: a program may try it again and again.
+fn report_unknown(nr: u64) {
+    let word = usize::try_from(nr / 64).ok().and_then(|i| REPORTED.get(i));
+    let (Some(name), Some(word)) = (syscall_name(nr), word) else {
+        pr_info!("rust_kernel: unknown system call {}", nr);
+        return;
+    };
+    let (seen, bit) = (word.load(Relaxed), 1u64 << (nr % 64));
+    if seen & bit == 0 {
+        word.store(seen | bit, Relaxed);
+        pr_info!("rust_kernel: unknown system call {} ({})", nr, name);
+    }
+}
 
 /// Runs system call `nr` with the argument registers `args`, and returns
 /// what goes to `x0`.
@@ -56,10 +79,16 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::RtSigreturn => sys_rt_sigreturn(),
         Syscall::SchedYield => sys_sched_yield(),
         Syscall::Reboot { magic1, magic2, cmd, arg } => sys_reboot(magic1, magic2, cmd, arg),
+        Syscall::Fcntl { fd, cmd, arg } => sys_fcntl(fd, cmd, arg),
+        Syscall::Writev { fd, vec, vlen } => sys_writev(fd, vec, vlen),
+        Syscall::Uname { name } => sys_uname(name),
+        Syscall::Sync => sys_sync(),
+        Syscall::SetTidAddress { tidptr } => sys_set_tid_address(tidptr),
+        Syscall::Getuid => sys_getuid(),
         Syscall::Getpid => sys_getpid(),
         Syscall::Getppid => sys_getppid(),
         Syscall::Unknown { nr } => {
-            pr_info!("rust_kernel: unknown system call {}", nr);
+            report_unknown(nr);
             -ENOSYS
         }
     }

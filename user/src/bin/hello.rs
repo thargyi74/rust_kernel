@@ -11,14 +11,11 @@
 mod sys;
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use sys::{EBADF, EFAULT, EIO, Line};
+use sys::{EBADF, EFAULT, EIO, ENOSYS, Line};
 
 /// How long to spin at the end, so timer interrupts arrive while we run
 /// at EL0.
 const SPIN_MS: u64 = 20;
-
-/// `errno.h:18`.
-const ENOSYS: i64 = 38;
 
 /// The kernel's load address (`kernel.ld`): no user program may read it.
 const KERNEL_IMAGE: u64 = 0x4008_0000;

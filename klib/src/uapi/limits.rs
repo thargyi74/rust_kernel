@@ -9,3 +9,5 @@ pub const PATH_MAX: usize = 4096;
 /// The longest write to a pipe that is never mixed with another one
 /// (`limits.h:14`).
 pub const PIPE_BUF: usize = 4096;
+/// The most pieces of one `writev` (`include/uapi/linux/uio.h:46`).
+pub const UIO_MAXIOV: u64 = 1024;

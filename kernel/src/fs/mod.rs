@@ -6,6 +6,7 @@ pub mod binfmt_elf;
 pub mod char_dev;
 pub mod dcache;
 pub mod exec;
+pub mod fcntl;
 pub mod file;
 pub mod file_table;
 pub mod inode;

@@ -11,6 +11,7 @@ pub mod printk;
 pub mod reboot;
 pub mod sched;
 pub mod signal;
+pub mod sys;
 pub mod syscall;
 pub mod task;
 pub mod umh;

@@ -5,9 +5,12 @@
 use crate::fs::inode::Inode;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use foundation::sync::SpinLock;
 use foundation::uaccess::UserPtr;
+use klib::fs::open::OpenFlags;
 use klib::uapi::errno::ENFILE;
+use klib::uapi::fcntl::{O_APPEND, O_LARGEFILE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
 
 /// The most open files in the whole system (Linux `files_stat.max_files`).
 pub const NR_FILE_MAX: usize = 1024;
@@ -29,6 +32,14 @@ pub fn nr_files() -> usize {
 pub trait FileOps: Send + Sync {
     fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64>;
     fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64>;
+
+    /// Writes `bytes`, at most `PIPE_BUF` of them, whole or not at all, from
+    /// kernel memory: `writev` uses it for a small write in several pieces
+    /// (M6 plan, Decision 16). `None` means that this file has no records.
+    /// Empty `bytes` write nothing, so a caller can ask with them.
+    fn write_record(&self, _: &File, _: &[u8]) -> Option<Result<usize, i64>> {
+        None
+    }
 }
 
 /// One `open` of a file. Every fd that `dup3` or `fork` made from it shares
@@ -37,7 +48,10 @@ pub trait FileOps: Send + Sync {
 pub struct File {
     readable: bool,
     writable: bool,
-    nonblock: bool,
+    /// `O_NONBLOCK` and `O_APPEND`, which `fcntl` can change. Plain loads and
+    /// stores.
+    nonblock: AtomicBool,
+    append: AtomicBool,
     /// Where the next read or write starts. Never held across a user copy:
     /// it is read before the copy and written after it, and nothing runs in
     /// between on the one CPU (M5 plan, Decision 10; M7 needs a sleeping
@@ -49,15 +63,10 @@ pub struct File {
 }
 
 impl File {
-    /// A new open file at position 0. `-ENFILE` if there are `NR_FILE_MAX`
-    /// already (`alloc_empty_file`, `file_table.c:243-283`).
-    pub fn new(
-        ops: Box<dyn FileOps>,
-        readable: bool,
-        writable: bool,
-        nonblock: bool,
-        inode: Option<Arc<Inode>>,
-    ) -> Result<Arc<File>, i64> {
+    /// A new open file at position 0, with the access mode, `O_NONBLOCK` and
+    /// `O_APPEND` from `flags`. `-ENFILE` if there are `NR_FILE_MAX` already
+    /// (`alloc_empty_file`, `file_table.c:243-283`).
+    pub fn new(ops: Box<dyn FileOps>, flags: &OpenFlags, inode: Option<Arc<Inode>>) -> Result<Arc<File>, i64> {
         {
             let mut n = NR_FILES.lock();
             if *n >= NR_FILE_MAX {
@@ -65,7 +74,15 @@ impl File {
             }
             *n += 1;
         }
-        Ok(Arc::new(File { readable, writable, nonblock, pos: SpinLock::new(0), inode, ops }))
+        Ok(Arc::new(File {
+            readable: flags.read,
+            writable: flags.write,
+            nonblock: AtomicBool::new(flags.nonblock),
+            append: AtomicBool::new(flags.append),
+            pos: SpinLock::new(0),
+            inode,
+            ops,
+        }))
     }
 
     /// Opened for reading (`FMODE_READ`).
@@ -78,9 +95,36 @@ impl File {
         self.writable
     }
 
-    /// Opened with `O_NONBLOCK`.
+    /// `O_NONBLOCK`: a call gives `-EAGAIN` where it would sleep.
     pub fn nonblock(&self) -> bool {
-        self.nonblock
+        self.nonblock.load(Relaxed)
+    }
+
+    /// `O_APPEND`: every write goes to the end of the file.
+    pub fn append(&self) -> bool {
+        self.append.load(Relaxed)
+    }
+
+    /// Changes the two flags that can change (`setfl`, `fs/fcntl.c:39-90`).
+    pub fn set_flags(&self, append: bool, nonblock: bool) {
+        self.append.store(append, Relaxed);
+        self.nonblock.store(nonblock, Relaxed);
+    }
+
+    /// Linux `f_flags`, for `F_GETFL`: the access mode and the flags. A 64-bit
+    /// `openat` always sets `O_LARGEFILE` (`open.c:1437-1438`); `pipe2` does
+    /// not.
+    pub fn flags(&self) -> i32 {
+        let access = match (self.readable, self.writable) {
+            (true, true) => O_RDWR,
+            (false, true) => O_WRONLY,
+            _ => O_RDONLY,
+        };
+        let flag = |on: bool, bit: i32| if on { bit } else { 0 };
+        access
+            | flag(self.append(), O_APPEND)
+            | flag(self.nonblock(), O_NONBLOCK)
+            | flag(self.inode.is_some(), O_LARGEFILE)
     }
 
     pub fn inode(&self) -> Option<&Arc<Inode>> {

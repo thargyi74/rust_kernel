@@ -28,7 +28,7 @@ pub fn vfs_open(inode: &Arc<Inode>, flags: &OpenFlags) -> Result<Arc<File>, i64>
         // `O_TRUNC` means nothing to a device (`namei.c:4259`).
         InodeKind::CharDev { major, minor } => chrdev_open(*major, *minor)?,
     };
-    File::new(ops, flags.read, flags.write, flags.nonblock, Some(inode.clone()))
+    File::new(ops, flags, Some(inode.clone()))
 }
 
 /// Opens the file at the absolute path `path`, for the kernel itself

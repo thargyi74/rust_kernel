@@ -17,7 +17,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use foundation::sync::{SpinLock, SpinLockGuard};
 use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
-use klib::fs::open::pipe2_flags;
+use klib::fs::open::{OpenFlags, pipe2_flags};
 use klib::fs::pipe::{PIPE_BUF, PipeRing, writable_now};
 use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{EAGAIN, EBADF, EFAULT, ENFILE, ENOMEM, EPIPE};
@@ -158,6 +158,44 @@ impl FileOps for PipeReader {
     }
 }
 
+impl PipeWriter {
+    /// Puts `bytes`, a part of a write of `total` bytes, into the pipe, and
+    /// sleeps while it is full. Returns how many went in, and why it stopped
+    /// before the end, if it did: the last reader has gone (`-EPIPE`, and the
+    /// writer gets `SIGPIPE`), or the pipe is full with `O_NONBLOCK`
+    /// (`-EAGAIN`) or for a signal (`-ERESTARTSYS`). A write of at most
+    /// `PIPE_BUF` bytes goes in whole or not at all.
+    fn push(&self, file: &File, me: &Arc<Task>, bytes: &[u8], total: usize) -> (usize, Result<(), i64>) {
+        let mut rest = bytes;
+        let done = |rest: &[u8]| bytes.len() - rest.len();
+        while !rest.is_empty() {
+            let mut inner = self.0.inner.lock();
+            if inner.readers == 0 {
+                // No signal is sent under a pipe's lock.
+                drop(inner);
+                send_sigpipe(me);
+                return (done(rest), Err(-EPIPE));
+            }
+            let n = writable_now(inner.ring.space(), rest.len(), total);
+            if n == 0 {
+                if file.nonblock() {
+                    return (done(rest), Err(-EAGAIN));
+                }
+                if let Err(e) = self.0.sleep(inner, me, |p| &mut p.wr_wait) {
+                    return (done(rest), Err(e));
+                }
+                continue;
+            }
+            inner.ring.push(&rest[..n]);
+            let readers = inner.rd_wait.take();
+            drop(inner);
+            wake_all(readers);
+            rest = &rest[n..];
+        }
+        (done(rest), Ok(()))
+    }
+}
+
 impl FileOps for PipeWriter {
     fn read(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
         Err(-EBADF)
@@ -181,34 +219,21 @@ impl FileOps for PipeWriter {
             if copy_from_user(piece, UserPtr(buf.0 + done as u64)).is_err() {
                 return end(done, -EFAULT);
             }
-            let mut rest = &piece[..];
-            while !rest.is_empty() {
-                let mut inner = self.0.inner.lock();
-                if inner.readers == 0 {
-                    // No signal is sent under a pipe's lock.
-                    drop(inner);
-                    send_sigpipe(&me);
-                    return end(done, -EPIPE);
-                }
-                let n = writable_now(inner.ring.space(), rest.len(), count);
-                if n == 0 {
-                    if file.nonblock() {
-                        return end(done, -EAGAIN);
-                    }
-                    if let Err(e) = self.0.sleep(inner, &me, |p| &mut p.wr_wait) {
-                        return end(done, e);
-                    }
-                    continue;
-                }
-                inner.ring.push(&rest[..n]);
-                let readers = inner.rd_wait.take();
-                drop(inner);
-                wake_all(readers);
-                rest = &rest[n..];
-                done += n;
+            let (n, stopped) = self.push(file, &me, piece, count);
+            done += n;
+            if let Err(e) = stopped {
+                return end(done, e);
             }
         }
         Ok(done)
+    }
+
+    /// One record: [`writable_now`] never splits it, so an error means that
+    /// nothing went in.
+    fn write_record(&self, file: &File, bytes: &[u8]) -> Option<Result<usize, i64>> {
+        debug_assert!(bytes.len() <= PIPE_BUF);
+        let (n, stopped) = self.push(file, &current(), bytes, bytes.len());
+        Some(stopped.map(|()| n))
     }
 }
 
@@ -253,8 +278,9 @@ fn do_pipe2(fildes: u64, flags: i32) -> Result<(), i64> {
     let r = get_unused_fd()?;
     let w = get_unused_fd()?;
     let (reader, writer) = Pipe::new_ends()?;
-    let reader = File::new(Box::new(reader), true, false, flags.nonblock, None)?;
-    let writer = File::new(Box::new(writer), false, true, flags.nonblock, None)?;
+    let end = OpenFlags { nonblock: flags.nonblock, ..OpenFlags::default() };
+    let reader = File::new(Box::new(reader), &OpenFlags { read: true, ..end }, None)?;
+    let writer = File::new(Box::new(writer), &OpenFlags { write: true, ..end }, None)?;
     let mut fds = [0; 8];
     fds[..4].copy_from_slice(&(r.fd() as i32).to_le_bytes());
     fds[4..].copy_from_slice(&(w.fd() as i32).to_le_bytes());

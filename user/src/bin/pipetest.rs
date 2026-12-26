@@ -2,7 +2,7 @@
 //! Pipes from user space: `pipe2`, blocking and `O_NONBLOCK` reads and
 //! writes, EOF, `-EPIPE`, what a failed `pipe2` leaves behind, a program
 //! with its output on a pipe, and atomic writes (M5 plan, Tasks 11-12; step
-//! 10 is M5's exit test). Each step prints `pipetest: <what> OK`, or
+//! 10 is M5's exit test); small `writev`s (M6 plan, Task 14). Each step prints `pipetest: <what> OK`, or
 //! `pipetest: FAIL step N` and returns N. With `argv[1] == "quiet"` it
 //! prints only failures. It must start with only fds 0-2 open; each step
 //! starts and ends that way too, so a new pipe is always fds 3 and 4.
@@ -18,7 +18,8 @@ mod sys;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
-    SIG_DFL, SIG_IGN, SIGPIPE, close, dup3, message_byte, pipe2, pipe2_raw, read, sched_yield, spin_ms, write,
+    SIG_DFL, SIG_IGN, SIGPIPE, close, dup3, message_byte, piece, pipe2, pipe2_raw, read, sched_yield, spin_ms, write,
+    writev,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -65,7 +66,8 @@ fn run() -> Result<(), u8> {
     failed_pipe2()?;
     two_processes()?;
     cat_through_a_pipe()?;
-    atomic_writes()
+    atomic_writes()?;
+    small_writev()
 }
 
 /// Whether `pipe2(flags)` works and gives fds `R` and `W`.
@@ -293,5 +295,34 @@ fn atomic_writes() -> Result<(), u8> {
     check(records == [RECORDS; 2] && total == 2 * RECORDS * PIPE_BUF, 11)?;
     check(exits_0(a) && exits_0(b) && close(R) == 0, 11)?;
     ok(b"two writers' 4096-byte records stay whole");
+    Ok(())
+}
+
+/// Step 12: a `writev` of at most `PIPE_BUF` bytes goes in whole or not at
+/// all.
+fn small_writev() -> Result<(), u8> {
+    let big = [b'w'; PIPE_BUF];
+    let pieces = |a: usize, b: usize| [piece(&big[..a]), [0, 0], piece(&big[..b])];
+    // 50 bytes stay free.
+    check(new_pipe(O_NONBLOCK) && write(W, &big) == 4096 && write(W, &big[..4046]) == 4046, 12)?;
+    // Piece by piece, the first two would give 40.
+    check(writev(W, &pieces(40, 60)) == -EAGAIN && writev(W, &pieces(40, 4056)) == -EAGAIN, 12)?;
+    // A larger one may be split.
+    check(writev(W, &pieces(40, 4057)) == 40, 12)?;
+    // Nothing else went in: 10 bytes are free now.
+    check(write(W, &big[..11]) == -EAGAIN && write(W, &big[..10]) == 10 && write(W, b"x") == -EAGAIN, 12)?;
+    check(close_both(), 12)?;
+
+    check(new_pipe(O_NONBLOCK), 12)?;
+    let mut text = [0u8; 100];
+    for (i, b) in text.iter_mut().enumerate() {
+        *b = message_byte(i);
+    }
+    check(writev(W, &[piece(&text[..40]), [0, 0], piece(&text[40..])]) == 100, 12)?;
+    let mut buf = [0u8; 200];
+    check(read(R, &mut buf) == 100 && buf[..100] == text, 12)?;
+    check(writev(W, &[piece(&text[..40]), [0, 0], [UNMAPPED, 60]]) == -EFAULT, 12)?;
+    check(read(R, &mut buf) == -EAGAIN && close_both(), 12)?;
+    ok(b"a small writev is one record");
     Ok(())
 }

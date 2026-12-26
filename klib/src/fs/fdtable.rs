@@ -55,7 +55,13 @@ impl<T> FdTable<T> {
     /// Takes the lowest free slot, or gives `-EMFILE` (`alloc_fd`,
     /// `file.c:569-612`).
     pub fn reserve(&mut self) -> Result<u32, i64> {
-        let fd = self.slots.iter().position(|slot| matches!(slot, Slot::Free)).ok_or(-EMFILE)?;
+        self.reserve_from(0)
+    }
+
+    /// Takes the lowest free slot from `min` on, or gives `-EMFILE`.
+    fn reserve_from(&mut self, min: usize) -> Result<u32, i64> {
+        let free = |fd: &usize| matches!(self.slots[*fd], Slot::Free);
+        let fd = (min..FD_SLOTS).find(free).ok_or(-EMFILE)?;
         self.slots[fd] = Slot::Reserved;
         Ok(fd as u32)
     }
@@ -85,6 +91,38 @@ impl<T> FdTable<T> {
         let fd = self.reserve()?;
         self.install(fd, file, cloexec);
         Ok(fd)
+    }
+
+    /// Puts `file` in the lowest free slot from `min` on, for `F_DUPFD`
+    /// (`f_dupfd`, `file.c:1496-1508`). `-EINVAL` if no fd can be that high,
+    /// `-EMFILE` if all of them are taken. An error drops `file`, so the
+    /// caller must have it somewhere else too.
+    pub fn alloc_from(&mut self, min: u32, file: T, cloexec: bool) -> Result<u32, i64> {
+        if min as usize >= FD_SLOTS {
+            return Err(-EINVAL);
+        }
+        let fd = self.reserve_from(min as usize)?;
+        self.install(fd, file, cloexec);
+        Ok(fd)
+    }
+
+    /// The close-on-exec bit of `fd`; `None` if it holds no file.
+    pub fn cloexec(&self, fd: u32) -> Option<bool> {
+        match self.slots.get(fd as usize) {
+            Some(Slot::Installed { cloexec, .. }) => Some(*cloexec),
+            _ => None,
+        }
+    }
+
+    /// Changes the close-on-exec bit of `fd`; `false` if it holds no file.
+    pub fn set_cloexec(&mut self, fd: u32, on: bool) -> bool {
+        match self.slots.get_mut(fd as usize) {
+            Some(Slot::Installed { cloexec, .. }) => {
+                *cloexec = on;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The file of `fd`. `None` if `fd` is free, reserved or out of range.
@@ -199,6 +237,40 @@ mod tests {
         assert!(t.close(63).is_some());
         assert_eq!(t.reserve(), Ok(63));
         assert_eq!(t.reserve(), Err(-EMFILE));
+    }
+
+    #[test]
+    fn alloc_from_takes_the_lowest_at_or_above() {
+        let mut t = table(3);
+        assert_eq!(t.alloc_from(10, "ten".into(), true), Ok(10));
+        assert_eq!(t.alloc_from(10, "eleven".into(), false), Ok(11));
+        // Below the first free one, and with a slot free below `min`.
+        assert_eq!(t.alloc_from(1, "three".into(), false), Ok(3));
+        assert!(t.close(0).is_some());
+        assert_eq!(t.alloc_from(3, "four".into(), false), Ok(4));
+        assert_eq!((slot(&t, 10), slot(&t, 11)), (Some((&"ten".into(), true)), Some((&"eleven".into(), false))));
+        // A reserved slot is taken.
+        assert_eq!((t.reserve(), t.reserve()), (Ok(0), Ok(5)));
+        assert_eq!(t.alloc_from(5, "six".into(), false), Ok(6));
+        assert_eq!(t.alloc_from(63, "last".into(), false), Ok(63));
+        assert_eq!(t.alloc_from(63, "no".into(), false), Err(-EMFILE));
+        for min in [64, u32::MAX] {
+            assert_eq!(t.alloc_from(min, "no".into(), false), Err(-EINVAL));
+        }
+    }
+
+    #[test]
+    fn cloexec_flag_round_trip() {
+        let mut t = table(2);
+        assert_eq!((t.cloexec(0), t.set_cloexec(0, true), t.cloexec(0), t.cloexec(1)), (Some(false), true, Some(true), Some(false)));
+        assert_eq!(t.take_cloexec(), ["file 0"]);
+        assert!(t.set_cloexec(1, true) && t.set_cloexec(1, false));
+        assert_eq!(t.take_cloexec(), [""; 0]);
+        // A free slot, a reserved one, and numbers out of range.
+        assert_eq!(t.reserve(), Ok(0));
+        for fd in [0, 2, 64, u32::MAX] {
+            assert_eq!((t.cloexec(fd), t.set_cloexec(fd, true)), (None, false), "{fd}");
+        }
     }
 
     #[test]

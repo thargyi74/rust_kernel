@@ -6,10 +6,11 @@
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
 use crate::uapi::unistd::{
-    NR_BRK, NR_CHDIR, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_FSTAT, NR_GETCWD,
-    NR_GETDENTS64, NR_GETPID, NR_GETPPID, NR_KILL, NR_MMAP, NR_MUNMAP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_READ,
-    NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_YIELD, NR_TKILL,
-    NR_UNLINKAT, NR_WAIT4, NR_WRITE,
+    NR_BRK, NR_CHDIR, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_FCNTL, NR_FSTAT, NR_GETCWD,
+    NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPID, NR_GETPPID, NR_GETUID, NR_KILL, NR_MMAP, NR_MUNMAP,
+    NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN,
+    NR_RT_SIGSUSPEND, NR_SCHED_YIELD, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
+    NR_WRITEV,
 };
 
 /// A system call, with each argument in its C type.
@@ -92,6 +93,21 @@ pub enum Syscall {
     /// `reboot(int magic1, int magic2, unsigned int cmd, void __user
     /// *arg)` (`kernel/reboot.c:738`).
     Reboot { magic1: i32, magic2: i32, cmd: u32, arg: u64 },
+    /// `fcntl(unsigned int fd, unsigned int cmd, unsigned long arg)`
+    /// (`fs/fcntl.c:590`).
+    Fcntl { fd: u32, cmd: u32, arg: u64 },
+    /// `writev(unsigned long fd, const struct iovec __user *vec, unsigned
+    /// long vlen)` (`fs/read_write.c:1169`). A file descriptor has 32 bits.
+    Writev { fd: u32, vec: u64, vlen: u64 },
+    /// `sync(void)` (`fs/sync.c:109`).
+    Sync,
+    /// `set_tid_address(int __user *tidptr)` (`kernel/fork.c:1837`).
+    SetTidAddress { tidptr: u64 },
+    /// `uname(struct new_utsname __user *name)` (`kernel/sys.c:1351`).
+    Uname { name: u64 },
+    /// `getuid`, `geteuid`, `getgid` and `getegid` (`kernel/sys.c:1027-1048`):
+    /// everybody is user 0 in group 0.
+    Getuid,
     /// `getpid(void)` (`kernel/sys.c:999`).
     Getpid,
     /// `getppid(void)` (`kernel/sys.c:1016`).
@@ -149,6 +165,12 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_RT_SIGSUSPEND => Syscall::RtSigsuspend { unewset: args[0], size: args[1] },
         NR_RT_SIGRETURN => Syscall::RtSigreturn,
         NR_REBOOT => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
+        NR_FCNTL => Syscall::Fcntl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
+        NR_WRITEV => Syscall::Writev { fd: args[0] as u32, vec: args[1], vlen: args[2] },
+        NR_SYNC => Syscall::Sync,
+        NR_SET_TID_ADDRESS => Syscall::SetTidAddress { tidptr: args[0] },
+        NR_UNAME => Syscall::Uname { name: args[0] },
+        NR_GETUID | NR_GETEUID | NR_GETGID | NR_GETEGID => Syscall::Getuid,
         NR_GETPID => Syscall::Getpid,
         NR_GETPPID => Syscall::Getppid,
         nr => Syscall::Unknown { nr },
@@ -213,6 +235,25 @@ mod tests {
             decode(80, [HIGH | 3, 0x7f_0000_1000, 9, 9, 9, 9]),
             Syscall::Fstat { fd: 3, statbuf: 0x7f_0000_1000 }
         );
+    }
+
+    #[test]
+    fn decode_small_calls() {
+        const HIGH: u64 = 0x1_0000_0000;
+        assert_eq!(
+            decode(25, [HIGH | 3, HIGH | 1030, HIGH | 10, 9, 9, 9]),
+            Syscall::Fcntl { fd: 3, cmd: 1030, arg: HIGH | 10 }
+        );
+        assert_eq!(
+            decode(66, [HIGH | 3, 0x7f_0000_1000, HIGH | 2, 9, 9, 9]),
+            Syscall::Writev { fd: 3, vec: 0x7f_0000_1000, vlen: HIGH | 2 }
+        );
+        assert_eq!(decode(81, [5; 6]), Syscall::Sync);
+        assert_eq!(decode(96, [0x7f_0000_1000; 6]), Syscall::SetTidAddress { tidptr: 0x7f_0000_1000 });
+        assert_eq!(decode(160, [0x7f_0000_1000; 6]), Syscall::Uname { name: 0x7f_0000_1000 });
+        for nr in 174..=177 {
+            assert_eq!(decode(nr, [5; 6]), Syscall::Getuid, "{nr}");
+        }
     }
 
     #[test]

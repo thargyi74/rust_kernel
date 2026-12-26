@@ -20,9 +20,12 @@ use core::sync::atomic::AtomicU32;
 /// `pipe2` and `read` at `:36`, `:48`, `:74-75`, `:77`, `:82`; `brk`,
 /// `munmap` and `mmap` at `:258-259`, `:267`; the signal calls at
 /// `:165-176`; `getcwd`, `chdir`, `getdents64`, `newfstatat` and `fstat` at
-/// `:29`, `:67`, `:79`, `:102`, `:104`).
+/// `:29`, `:67`, `:79`, `:102`, `:104`; `fcntl`, `sendfile`, `writev`,
+/// `sync`, `set_tid_address`, `uname` and `getuid` at `:38`, `:91`, `:85`,
+/// `:105`, `:123`, `:197`, `:215`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
+const NR_FCNTL: u64 = 25;
 const NR_UNLINKAT: u64 = 35;
 const NR_CHDIR: u64 = 49;
 const NR_OPENAT: u64 = 56;
@@ -31,10 +34,14 @@ const NR_PIPE2: u64 = 59;
 const NR_GETDENTS64: u64 = 61;
 const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
+const NR_WRITEV: u64 = 66;
+pub const NR_SENDFILE: u64 = 71;
 const NR_NEWFSTATAT: u64 = 79;
 const NR_FSTAT: u64 = 80;
+pub const NR_SYNC: u64 = 81;
 const NR_EXIT: u64 = 93;
 const NR_EXIT_GROUP: u64 = 94;
+pub const NR_SET_TID_ADDRESS: u64 = 96;
 const NR_SCHED_YIELD: u64 = 124;
 pub const NR_KILL: u64 = 129;
 const NR_TKILL: u64 = 130;
@@ -43,8 +50,11 @@ const NR_RT_SIGACTION: u64 = 134;
 const NR_RT_SIGPROCMASK: u64 = 135;
 const NR_RT_SIGRETURN: u64 = 139;
 const NR_REBOOT: u64 = 142;
+const NR_UNAME: u64 = 160;
 pub const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
+/// The first of `getuid`, `geteuid`, `getgid` and `getegid`.
+pub const NR_GETUID: u64 = 174;
 const NR_BRK: u64 = 214;
 const NR_MUNMAP: u64 = 215;
 const NR_CLONE: u64 = 220;
@@ -76,6 +86,7 @@ pub const ENOSPC: i64 = 28;
 pub const EPIPE: i64 = 32;
 pub const ERANGE: i64 = 34;
 pub const ENAMETOOLONG: i64 = 36;
+pub const ENOSYS: i64 = 38;
 
 /// `openat`'s flags, with arm64's values
 /// (`arch/arm64/include/uapi/asm/fcntl.h:23-26`,
@@ -100,6 +111,16 @@ pub const AT_REMOVEDIR: u32 = 0x200;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 pub const AT_NO_AUTOMOUNT: u32 = 0x800;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+/// `fcntl`'s commands (`asm-generic/fcntl.h:110-114`, `linux/fcntl.h:30`),
+/// and the one flag of an fd.
+pub const F_DUPFD: u32 = 0;
+pub const F_GETFD: u32 = 1;
+pub const F_SETFD: u32 = 2;
+pub const F_GETFL: u32 = 3;
+pub const F_SETFL: u32 = 4;
+pub const F_DUPFD_CLOEXEC: u32 = 1030;
+pub const FD_CLOEXEC: u32 = 1;
 
 /// `mmap`'s rights and flags (`asm-generic/mman-common.h:10-31`,
 /// `linux/mman.h:17-18`).
@@ -739,6 +760,28 @@ pub fn getcwd(buf: &mut [u8]) -> i64 {
 /// `dup3(old, new, flags)`: `new`, or a negative errno.
 pub fn dup3(old: u32, new: u32, flags: u32) -> i64 {
     syscall3(NR_DUP3, old as u64, new as u64, flags as u64)
+}
+
+/// `fcntl(fd, cmd, arg)`: what the command gives, or a negative errno.
+pub fn fcntl(fd: u32, cmd: u32, arg: u32) -> i64 {
+    syscall3(NR_FCNTL, fd as u64, cmd as u64, arg as u64)
+}
+
+/// `writev(fd, pieces)`: the bytes written, or a negative errno. A piece is
+/// an address and a length, as in `struct iovec`; the address may be bad.
+pub fn writev(fd: u32, pieces: &[[u64; 2]]) -> i64 {
+    syscall3(NR_WRITEV, fd as u64, pieces.as_ptr() as u64, pieces.len() as u64)
+}
+
+/// `bytes` as a piece for [`writev`].
+pub fn piece(bytes: &[u8]) -> [u64; 2] {
+    [bytes.as_ptr() as u64, bytes.len() as u64]
+}
+
+/// `uname(name)`: 0 with six fields of 65 bytes in `name`, or a negative
+/// errno.
+pub fn uname(name: &mut [u8; 390]) -> i64 {
+    syscall3(NR_UNAME, name.as_mut_ptr() as u64, 0, 0)
 }
 
 /// `pipe2(fds, flags)`: 0 with the read end in `fds[0]` and the write end

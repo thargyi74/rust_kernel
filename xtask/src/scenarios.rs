@@ -145,6 +145,9 @@ pub const SCENARIOS: &[Scenario] = &[
                 "fstest: getdents64 lists every name once OK",
                 "fstest: removing while listing skips nothing OK",
                 "fstest: chdir and getcwd OK",
+                "fstest: fcntl OK",
+                "fstest: O_APPEND OK",
+                "fstest: writev, uname, ids OK",
                 "init: fstest[",
                 "] exited with code 0",
                 // Pipes (Review Focus 2 and 3).
@@ -160,6 +163,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 // The M5 exit test, and PIPE_BUF.
                 "pipetest: cat /etc/message through a pipe: 12288 bytes, then EOF OK",
                 "pipetest: two writers' 4096-byte records stay whole OK",
+                "pipetest: a small writev is one record OK",
                 "init: pipetest[",
                 "] exited with code 0",
                 // FP/SIMD registers per process (M6 plan, Task 6).
@@ -241,8 +245,14 @@ pub const SCENARIOS: &[Scenario] = &[
             // forktest's orphan is reaped by `init` whenever it exits: before
             // or after forktest itself. spin 1 started first, so it may end
             // (and be reaped) before or after spin 2's last round. The kernel
-            // prints one line for each forged frame of sigtest.
-            must_contain_anywhere: &["init: reaped orphan [", "spin 1: done", "]: bad frame in rt_sigreturn: pc="],
+            // prints one line for each forged frame of sigtest. It names an
+            // unknown call only once, for the first fstest of the leak test.
+            must_contain_anywhere: &[
+                "init: reaped orphan [",
+                "spin 1: done",
+                "]: bad frame in rt_sigreturn: pc=",
+                "rust_kernel: unknown system call 71 (sendfile)",
+            ],
             must_not_contain: &[
                 "Kernel panic",
                 "wrong address",

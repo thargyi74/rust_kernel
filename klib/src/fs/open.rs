@@ -9,7 +9,7 @@
 
 use crate::uapi::errno::EINVAL;
 use crate::uapi::fcntl::{
-    O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY, O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY, O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
 /// What `openat` takes. `O_LARGEFILE` and `O_NOCTTY` change nothing here:
@@ -20,6 +20,7 @@ const OPEN_FLAGS: i32 = O_ACCMODE
     | O_EXCL
     | O_NOCTTY
     | O_TRUNC
+    | O_APPEND
     | O_NONBLOCK
     | O_DIRECTORY
     | O_LARGEFILE
@@ -34,6 +35,8 @@ pub struct OpenFlags {
     /// Only set with `create`: Linux ignores `O_EXCL` without `O_CREAT`.
     pub excl: bool,
     pub trunc: bool,
+    /// Every write goes to the end of the file.
+    pub append: bool,
     pub directory: bool,
     pub cloexec: bool,
     pub nonblock: bool,
@@ -64,6 +67,7 @@ pub fn build_open_flags(flags: i32, mode: u16) -> Result<OpenFlags, i64> {
         create: has(O_CREAT),
         excl: has(O_EXCL) && has(O_CREAT),
         trunc: has(O_TRUNC),
+        append: has(O_APPEND),
         directory: has(O_DIRECTORY),
         cloexec: has(O_CLOEXEC),
         nonblock: has(O_NONBLOCK),
@@ -98,6 +102,7 @@ mod tests {
         create: false,
         excl: false,
         trunc: false,
+        append: false,
         directory: false,
         cloexec: false,
         nonblock: false,
@@ -131,15 +136,24 @@ mod tests {
     }
 
     #[test]
+    fn o_append_is_accepted() {
+        assert_eq!(build_open_flags(0x400, 0), Ok(OpenFlags { append: true, ..RDONLY }));
+        let write = OpenFlags { read: false, write: true, append: true, ..RDONLY };
+        assert_eq!(build_open_flags(0x401, 0), Ok(write));
+        // It is no write by itself.
+        assert_eq!(build_open_flags(0x400, 0).map(|f| f.may_write()), Ok(false));
+    }
+
+    #[test]
     fn excl_without_creat_is_ignored() {
         assert_eq!(build_open_flags(0x80, 0), Ok(RDONLY));
     }
 
     #[test]
     fn rejected_flags() {
-        // O_APPEND, O_NOFOLLOW, O_DIRECT, an unknown bit, the sign bit and
+        // O_NOFOLLOW, O_DIRECT, an unknown bit, the sign bit and
         // access mode 3.
-        for flags in [0x400, 0x8000, 0x1_0000, 0x4000_0000, i32::MIN, 3] {
+        for flags in [0x8000, 0x1_0000, 0x4000_0000, i32::MIN, 3] {
             assert_eq!(build_open_flags(flags, 0), Err(-EINVAL), "{flags:#x}");
             assert_eq!(build_open_flags(flags | 0x40, 0o644), Err(-EINVAL), "{flags:#x} with O_CREAT");
         }
