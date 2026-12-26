@@ -207,6 +207,15 @@ pub const SCENARIOS: &[Scenario] = &[
                 "sigtest: a handler runs, and every register comes back OK",
                 "sigtest: a forged frame gives SIGSEGV OK",
                 "sigtest: flags and masks OK",
+                // Interrupted calls (Task 12; Review Focus 2).
+                "sigtest: read without SA_RESTART gives -EINTR OK",
+                "sigtest: read with SA_RESTART goes on OK",
+                "sigtest: wait4, both ways OK",
+                "sigtest: a SIGCHLD handler does not change wait4's result OK",
+                "sigtest: a write that moved bytes returns their count OK",
+                "sigtest: SIGPIPE kills by default OK",
+                "sigtest: rt_sigsuspend OK",
+                "sigtest: ignored SIGCHLD leaves no zombie OK",
                 "init: sigtest[",
                 "] exited with code 0",
                 // Two spinning processes interleave under preemption, each

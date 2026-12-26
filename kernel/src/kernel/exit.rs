@@ -8,14 +8,19 @@ use crate::fs::file::exit_files;
 use crate::kernel::fork::mm_release;
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_process};
-use crate::kernel::task::{Pid, TaskState};
+use crate::kernel::sched::wait::sleep_interruptible;
+use crate::kernel::signal::do_notify_parent;
+use crate::kernel::task::{Pid, Task, TaskState};
 use crate::pr_info;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::mm::layout::THREAD_SIZE;
 use foundation::uaccess::{UserPtr, put_user_i32};
 use klib::process::{INIT_PID, WaitError, WaitFor, exit_status};
+use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{ECHILD, EFAULT, EINVAL, ESRCH};
-use klib::uapi::wait::WNOHANG;
+use klib::uapi::wait::{WNOHANG, WUNTRACED};
 
 /// `exit(error_code)` (`kernel/exit.c:1094-1097`): only the low 8 bits of
 /// the code are kept, as `do_exit((error_code & 0xff) << 8)` keeps them.
@@ -43,7 +48,8 @@ fn check_stack_usage() {
 
 /// Ends the running task with wait status `status` (`do_exit`): it becomes
 /// a zombie that its parent reaps, its children go to `init`, and it never
-/// runs again.
+/// runs again. If its parent does not want to wait for it, it leaves the
+/// process tree at once.
 ///
 /// # Panics
 ///
@@ -64,25 +70,42 @@ pub fn do_exit(status: u32) -> ! {
     // stay open for as long as the task is a zombie.
     exit_files(&current());
     check_stack_usage();
-    {
-        let mut tree = TASKLIST.lock();
-        let notice = tree.exit(pid, status).unwrap_or_else(|e| panic!("do_exit: PID {pid}: {e:?}"));
-        // Under `TASKLIST`, as `exit_notify` wakes the parent under
-        // `tasklist_lock`; the run queue comes after it in the lock order.
-        if let Some(parent) = tree.get(notice.parent) {
-            wake_up_process(parent);
-        }
-        if notice.init_has_zombie
-            && let Some(init) = tree.get(INIT_PID)
-        {
-            wake_up_process(init);
-        }
-    }
+    // Dropped here, after the `TASKLIST` guard.
+    drop(exit_notify(pid, status));
     set_current_state(TaskState::Dead);
-    // Nothing of this task is left on its stack: the tree holds its
-    // `Task` until the parent reaps it.
+    // Nothing of this task is left on its stack. The tree holds its `Task`
+    // until the parent reaps it; if it has left the tree, the run queue holds
+    // the last count, which this last `schedule()` drops.
     schedule();
     panic!("do_exit: PID {pid} ran again after it died");
+}
+
+/// The process-tree part of an exit (`exit_notify`, `exit.c:748-789`): `pid`
+/// becomes a zombie, its children go to `init`, and the new parents hear of
+/// every zombie they have got. Returns the tasks whose parent does not want
+/// to wait for them: they are out of the tree, and the caller drops them
+/// with no lock held.
+///
+/// All of it is under `TASKLIST`, as in Linux; a task's `signal` lock and the
+/// run queue come after it in the lock order.
+fn exit_notify(pid: Pid, status: u32) -> Vec<Arc<Task>> {
+    let mut released = Vec::new();
+    let mut tree = TASKLIST.lock();
+    let notice = tree.exit(pid, status).unwrap_or_else(|e| panic!("do_exit: PID {pid}: {e:?}"));
+    // The children that have ended already (`reparent_leader`,
+    // `exit.c:685-707`), then the task itself.
+    let orphans = notice.adopted.iter().filter_map(|&child| Some((INIT_PID, child, tree.zombie_status(child)?)));
+    let ended: Vec<(Pid, Pid, u32)> = orphans.chain([(notice.parent, pid, status)]).collect();
+    for (parent, child, status) in ended {
+        // The idle task, PID 0, is not in the tree and waits for nobody.
+        let Some(parent) = tree.get(parent).cloned() else { continue };
+        if do_notify_parent(&parent, child, status) {
+            released.extend(tree.reap_self(child));
+        }
+        // In any case: its `wait4` may now have to give `-ECHILD`.
+        wake_up_process(&parent);
+    }
+    released
 }
 
 /// Waits for a child of the running task that `which` matches to exit,
@@ -98,7 +121,8 @@ pub fn kernel_wait(which: WaitFor) -> Result<(Pid, u32), i64> {
 /// `do_wait`: reaps a child that `which` matches once one has exited, and
 /// returns its PID and wait status. With `nohang`, `Ok(None)` at once if
 /// none has exited yet; without, it sleeps until one does. `-ECHILD` if no
-/// child matches.
+/// child matches; `-ERESTARTSYS` if a signal comes first. The children come
+/// before the signal, so a child that has been reaped is always reported.
 fn do_wait(which: WaitFor, nohang: bool) -> Result<Option<(Pid, u32)>, i64> {
     let me = current().pid;
     loop {
@@ -120,20 +144,20 @@ fn do_wait(which: WaitFor, nohang: bool) -> Result<Option<(Pid, u32)>, i64> {
                 set_current_state(TaskState::Running);
                 return Ok(None);
             }
-            Ok(None) => schedule(),
+            Ok(None) => sleep_interruptible().map_err(|_| -ERESTARTSYS)?,
         }
     }
 }
 
 /// `wait4(pid, wstatus, options, rusage)` (`kernel_wait4`,
 /// `exit.c:1857-1898`), with M4's limits (Decision 15): `pid` is -1 (any
-/// child) or a PID, `options` is 0 or `WNOHANG`, and `rusage` is NULL;
-/// anything else is `-EINVAL`. Returns the reaped child's PID, or 0 with
+/// child) or a PID, `options` may hold `WNOHANG` and `WUNTRACED`, and `rusage`
+/// is NULL; anything else is `-EINVAL`. Returns the reaped child's PID, or 0 with
 /// `WNOHANG` while no child has exited. The status is written after the
 /// reap, outside `TASKLIST`; if that write faults the call gives
 /// `-EFAULT`, and the child stays reaped, as in Linux.
 pub fn sys_wait4(pid: i32, wstatus: u64, options: i32, rusage: u64) -> i64 {
-    if options & !WNOHANG != 0 {
+    if options & !(WNOHANG | WUNTRACED) != 0 {
         return -EINVAL;
     }
     // `-INT_MIN` is not defined.

@@ -19,14 +19,38 @@
 //! }
 //! ```
 //!
+//! A wait that a signal may end calls [`sleep_interruptible`] in place of
+//! `schedule`. It checks the condition first in each round, so a result that
+//! is there is never lost to a signal.
+//!
 //! The waker changes the condition and `take`s the queue under the lock,
 //! and calls [`wake_all`] after it.
 
-use super::core::wake_up_process;
-use crate::kernel::task::Task;
+use super::core::{schedule, set_current_state, wake_up_process};
+use crate::kernel::signal::signal_pending;
+use crate::kernel::task::{Task, TaskState};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use klib::uapi::errno::ENOMEM;
+
+/// A signal ended the wait, or was there before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interrupted;
+
+/// Sleeps until something wakes the running task, or returns at once if a
+/// signal waits for it (the body of `___wait_event`, `include/linux/wait.h`,
+/// with `prepare_to_wait_event`). The caller has set the state to
+/// `Interruptible`, and holds no lock. After `Ok` it must look at its
+/// condition again: a signal, too, wakes the task, and the next call
+/// reports it.
+pub fn sleep_interruptible() -> Result<(), Interrupted> {
+    if signal_pending() {
+        set_current_state(TaskState::Running);
+        return Err(Interrupted);
+    }
+    schedule();
+    Ok(())
+}
 
 /// The tasks that wait for one thing.
 #[derive(Default)]

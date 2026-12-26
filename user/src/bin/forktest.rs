@@ -185,7 +185,7 @@ fn run() -> Result<(), u8> {
     check(sys::peek_i32(STACK_AREA_BOTTOM) == 5 << 8, 5)?;
     ok(b"forktest: wait4 WNOHANG OK\n");
 
-    // 6. Options outside M4's two (0x4000_0000 is Linux's `__WALL`).
+    // 6. An option that we do not have (Linux's `__WALL`).
     check(sys::wait4(-1, &mut st, 0x4000_0000) == -EINVAL, 6)?;
     ok(b"forktest: wait4 with unknown options gives -EINVAL OK\n");
 

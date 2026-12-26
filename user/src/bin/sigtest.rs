@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Signals (M6 plan, Tasks 10-12): `kill`, the mask, the default actions,
-//! handlers and the way back from them. Each step prints
+//! handlers and the way back from them, interrupted and restarted calls,
+//! `SIGCHLD`, `SIGPIPE` and `rt_sigsuspend`. Each step prints
 //! `sigtest: <what> OK`, or `sigtest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures; with
 //! `argv[1] == "after-exec"` it checks what step 10 left to it. Linux
@@ -19,9 +20,10 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use sys::{
-    EAGAIN, EINVAL, ESRCH, Handler, Line, MAP_ANONYMOUS, MAP_PRIVATE, NR_GETPID, NR_KILL, O_NONBLOCK, PROT_READ,
-    SA_NODEFER, SA_RESETHAND, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_UNBLOCK, SIGCHLD, SIGKILL, SIGSEGV, SIGTERM,
-    SIGTRAP, SIGTSTP, SIGUSR1, SIGUSR2, handler, kill, sigaction, sigbit,
+    EAGAIN, ECHILD, EINTR, EINVAL, ESRCH, Handler, Line, MAP_ANONYMOUS, MAP_PRIVATE, NR_GETPID, NR_KILL, O_NONBLOCK,
+    PROT_READ, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_UNBLOCK,
+    SIGCHLD, SIGKILL, SIGPIPE, SIGSEGV, SIGTERM, SIGTRAP, SIGTSTP, SIGUSR1, SIGUSR2, WUNTRACED, handler, kill,
+    sigaction, sigbit,
 };
 
 /// How long a child runs that a signal must end: so long that the test sees
@@ -37,6 +39,10 @@ const HELPER_MS: u64 = 20;
 /// Past the program and far below the stack: no area holds it.
 const UNMAPPED: u64 = 0x50_0000;
 const PAGE: u64 = 4096;
+/// What a pipe holds.
+const PIPE_SIZE: usize = 8192;
+/// How many children step 14 waits for.
+const ROUNDS: i32 = 50;
 
 // Offsets in the signal frame (`klib/src/arch/aarch64/signal.rs`).
 const SI_CODE: u64 = 8;
@@ -235,7 +241,133 @@ extern "C" fn see_fault(sig: i32, info: u64, _: u64) {
 
 fn run() -> Result<(), u8> {
     sending()?;
-    handling()
+    handling()?;
+    interrupting()?;
+    children()
+}
+
+/// Forks a helper that sends `SIGUSR1` to this process after `HELPER_MS`,
+/// runs `then` after as long again, and exits with what that returns.
+fn interrupt_me(then: impl FnOnce() -> i32) -> i32 {
+    let target = me();
+    spawn(|| {
+        sys::spin_ms(HELPER_MS);
+        kill(target, SIGUSR1);
+        sys::spin_ms(HELPER_MS);
+        then()
+    })
+}
+
+/// Steps 11-13: a signal comes while a call sleeps. Each runs in a child of its
+/// own, so its handlers and its count are new.
+fn interrupting() -> Result<(), u8> {
+    let read = passes(|| {
+        on(SIGUSR1, just_count, 0, 0);
+        let Some((from, _to)) = pipe(0) else { return false };
+        let helper = interrupt_me(|| 0);
+        let r = sys::read(from, &mut [0u8; 1]);
+        r == -EINTR && COUNT.load(Relaxed) == 1 && status_of(helper) == 0
+    });
+    check(read, 11)?;
+    ok(b"read without SA_RESTART gives -EINTR");
+
+    let read = passes(|| {
+        on(SIGUSR1, just_count, SA_RESTART, 0);
+        let Some((from, to)) = pipe(0) else { return false };
+        let helper = interrupt_me(|| i32::from(sys::write(to, b"z") != 1));
+        read_byte(from) == Some(b'z') && COUNT.load(Relaxed) == 1 && status_of(helper) == 0
+    });
+    check(read, 12)?;
+    ok(b"read with SA_RESTART goes on");
+
+    let interrupted = passes(|| {
+        on(SIGUSR1, just_count, 0, 0);
+        let helper = interrupt_me(|| 5);
+        let mut status = -1;
+        let r = sys::wait4(helper, &mut status, WUNTRACED);
+        r == -EINTR && status == -1 && COUNT.load(Relaxed) == 1 && status_of(helper) == 5 << 8
+    });
+    let restarted = passes(|| {
+        on(SIGUSR1, just_count, SA_RESTART, 0);
+        status_of(interrupt_me(|| 5)) == 5 << 8 && COUNT.load(Relaxed) == 1
+    });
+    check(interrupted && restarted, 13)?;
+    ok(b"wait4, both ways");
+    Ok(())
+}
+
+/// Steps 14-18: `SIGCHLD`, a write cut short, `SIGPIPE` and `rt_sigsuspend`.
+fn children() -> Result<(), u8> {
+    let rounds = passes(|| {
+        on(SIGCHLD as i32, just_count, 0, 0);
+        (0..ROUNDS).all(|i| {
+            let child = spawn(|| i);
+            // Every second child ends before this process calls `wait4`.
+            if i % 2 == 1 {
+                sys::spin_ms(1);
+                sys::sched_yield();
+            }
+            status_of(child) == i << 8 && COUNT.load(Relaxed) == i as u32 + 1
+        })
+    });
+    check(rounds, 14)?;
+    ok(b"a SIGCHLD handler does not change wait4's result");
+
+    // `SA_RESTART` must not run a call again that has a result.
+    let write = passes(|| {
+        on(SIGUSR1, just_count, SA_RESTART, 0);
+        let Some((_from, to)) = pipe(0) else { return false };
+        let helper = interrupt_me(|| 0);
+        let r = sys::write(to, &[b'b'; 12_000]);
+        r == PIPE_SIZE as i64 && COUNT.load(Relaxed) == 1 && status_of(helper) == 0
+    });
+    check(write, 15)?;
+    ok(b"a write that moved bytes returns their count");
+
+    let writer = spawn(|| {
+        if let Some((from, to)) = pipe(0) {
+            sys::close(from);
+            sys::write(to, b"x");
+        }
+        1
+    });
+    check(status_of(writer) == SIGPIPE, 16)?;
+    ok(b"SIGPIPE kills by default");
+
+    let suspend = passes(|| {
+        on(SIGUSR1, just_count, 0, 0);
+        sys::sigprocmask(SIG_BLOCK, sigbit(SIGUSR1));
+        // One that waits already, and one that comes later.
+        kill(me(), SIGUSR1);
+        let first = COUNT.load(Relaxed) == 0 && sys::sigsuspend(0) == -EINTR && COUNT.load(Relaxed) == 1;
+        let helper = interrupt_me(|| 0);
+        let second = sys::sigsuspend(sigbit(SIGUSR2)) == -EINTR && COUNT.load(Relaxed) == 2;
+        first && second && sys::blocked() == sigbit(SIGUSR1) && status_of(helper) == 0
+    });
+    check(suspend, 17)?;
+    ok(b"rt_sigsuspend");
+
+    // The child is gone, not a zombie: `kill` does not find it either.
+    let leaves_nothing = || {
+        let child = spawn(|| {
+            sys::spin_ms(HELPER_MS);
+            3
+        });
+        let mut status = -1;
+        child > 0 && sys::wait4(child, &mut status, 0) == -ECHILD && status == -1 && kill(child, 0) == -ESRCH
+    };
+    let ignored = passes(|| {
+        sigaction(SIGCHLD as i32, SIG_IGN, 0, 0);
+        leaves_nothing()
+    });
+    // With this flag the handler still runs.
+    let no_wait = passes(|| {
+        on(SIGCHLD as i32, just_count, SA_NOCLDWAIT, 0);
+        leaves_nothing() && COUNT.load(Relaxed) == 1
+    });
+    check(ignored && no_wait, 18)?;
+    ok(b"ignored SIGCHLD leaves no zombie");
+    Ok(())
 }
 
 /// Installs `f` for `sig`. In a test this cannot fail; if it does, the

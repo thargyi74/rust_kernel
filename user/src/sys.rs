@@ -32,6 +32,7 @@ const NR_EXIT_GROUP: u64 = 94;
 const NR_SCHED_YIELD: u64 = 124;
 pub const NR_KILL: u64 = 129;
 const NR_TKILL: u64 = 130;
+const NR_RT_SIGSUSPEND: u64 = 133;
 const NR_RT_SIGACTION: u64 = 134;
 const NR_RT_SIGPROCMASK: u64 = 135;
 const NR_RT_SIGRETURN: u64 = 139;
@@ -135,6 +136,7 @@ pub const SIG_BLOCK: i32 = 0;
 pub const SIG_UNBLOCK: i32 = 1;
 pub const SIG_SETMASK: i32 = 2;
 /// `sa_flags` (`signal-defs.h:30-65`; `SA_RESTORER`: `asm/signal.h:21`).
+pub const SA_NOCLDWAIT: u64 = 2;
 pub const SA_SIGINFO: u64 = 4;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
@@ -146,8 +148,9 @@ pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_FS: u64 = 0x200;
 pub const CLONE_VFORK: u64 = 0x4000;
 pub const VFORK: u64 = CLONE_VM | CLONE_VFORK | SIGCHLD;
-/// `wait4`'s option: do not sleep (`wait.h:5`).
+/// `wait4`'s options: do not sleep, and report stopped children (`wait.h:5-6`).
 pub const WNOHANG: i32 = 1;
+pub const WUNTRACED: i32 = 2;
 
 /// `reboot`'s magic numbers and its power-off command
 /// (`uapi/linux/reboot.h:9-10`, `:33`).
@@ -541,6 +544,12 @@ pub fn sigaction_get(sig: i32) -> [u64; 4] {
 /// `rt_sigprocmask(how, &set, NULL, 8)`: 0, or a negative errno.
 pub fn sigprocmask(how: i32, set: u64) -> i64 {
     syscall6(NR_RT_SIGPROCMASK, [how as u64, (&raw const set) as u64, 0, 8, 0, 0])
+}
+
+/// `rt_sigsuspend(&set, 8)`: blocks only `set` until a handler has run;
+/// `-EINTR`.
+pub fn sigsuspend(set: u64) -> i64 {
+    syscall3(NR_RT_SIGSUSPEND, (&raw const set) as u64, 8, 0)
 }
 
 /// The signals that are blocked now.

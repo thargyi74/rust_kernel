@@ -9,8 +9,9 @@
 
 use crate::fs::file::get_unused_fd;
 use crate::fs::file_table::{File, FileOps};
-use crate::kernel::sched::core::{current, schedule};
-use crate::kernel::sched::wait::{WaitQueue, wake_all};
+use crate::kernel::sched::core::current;
+use crate::kernel::sched::wait::{WaitQueue, sleep_interruptible, wake_all};
+use crate::kernel::signal::send_sigpipe;
 use crate::kernel::task::{Task, TaskState};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -18,6 +19,7 @@ use foundation::sync::{SpinLock, SpinLockGuard};
 use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use klib::fs::open::pipe2_flags;
 use klib::fs::pipe::{PIPE_BUF, PipeRing, writable_now};
+use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{EAGAIN, EBADF, EFAULT, ENFILE, ENOMEM, EPIPE};
 
 /// The most pipes in the whole system.
@@ -72,6 +74,7 @@ impl Pipe {
     /// Sleeps on the queue that `queue` picks, until a waker of that queue,
     /// or anything else, wakes the running task `me`. Takes the guard under
     /// which the caller saw that it must wait. The caller checks again.
+    /// `-ERESTARTSYS` if a signal waits; either way `me` is out of the queue.
     fn sleep(
         &self,
         mut inner: SpinLockGuard<'_, PipeInner>,
@@ -82,10 +85,10 @@ impl Pipe {
         // A plain store: `set_current_state` would take the run-queue lock.
         me.set_state(TaskState::Interruptible);
         drop(inner);
-        schedule();
-        // A child's exit wakes its parent wherever it sleeps.
+        let slept = sleep_interruptible();
+        // A child's exit and a signal wake a task wherever it sleeps.
         queue(&mut self.inner.lock()).remove(me);
-        Ok(())
+        slept.map_err(|_| -ERESTARTSYS)
     }
 }
 
@@ -104,7 +107,8 @@ struct PipeWriter(Arc<Pipe>);
 impl FileOps for PipeReader {
     /// `anon_pipe_read` (`pipe.c:343-479`): the bytes that are there, up to
     /// `count`. An empty pipe gives 0 once it has no writer; until then
-    /// the call sleeps, or gives `-EAGAIN` with `O_NONBLOCK`. Bytes that
+    /// the call sleeps, or gives `-EAGAIN` with `O_NONBLOCK`; a signal ends
+    /// the sleep with `-ERESTARTSYS`, before any byte has moved. Bytes that
     /// could not be copied out stay in the pipe.
     fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
         if count == 0 {
@@ -161,10 +165,11 @@ impl FileOps for PipeWriter {
 
     /// `anon_pipe_write` (`pipe.c:507-676`): all `count` bytes, sleeping
     /// while the pipe is full. It ends early when the last reader goes, when
-    /// a piece cannot be copied in, or with `O_NONBLOCK` when the pipe is
-    /// full; then it returns the bytes written before that, or `-EPIPE`,
-    /// `-EFAULT` or `-EAGAIN` if there are none. (Linux also sends
-    /// `SIGPIPE`; we have no signals yet.)
+    /// a piece cannot be copied in, or, when the pipe is full, with
+    /// `O_NONBLOCK` or for a signal; then it returns the bytes written before
+    /// that, or `-EPIPE`, `-EFAULT`, `-EAGAIN` or `-ERESTARTSYS` if there are
+    /// none. With no reader the writer also gets `SIGPIPE`, even if some
+    /// bytes were written.
     fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
         let me = current();
         let mut stage = [0; PIPE_BUF];
@@ -180,6 +185,9 @@ impl FileOps for PipeWriter {
             while !rest.is_empty() {
                 let mut inner = self.0.inner.lock();
                 if inner.readers == 0 {
+                    // No signal is sent under a pipe's lock.
+                    drop(inner);
+                    send_sigpipe(&me);
                     return end(done, -EPIPE);
                 }
                 let n = writable_now(inner.ring.space(), rest.len(), count);

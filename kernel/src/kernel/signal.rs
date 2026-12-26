@@ -8,8 +8,9 @@
 
 use crate::kernel::exit::do_exit;
 use crate::kernel::pid::TASKLIST;
-use crate::kernel::sched::core::{current, wake_up_process};
-use crate::kernel::task::{Pid, Task};
+use crate::kernel::sched::core::{current, set_current_state, wake_up_process};
+use crate::kernel::sched::wait::sleep_interruptible;
+use crate::kernel::task::{Pid, Task, TaskState};
 use crate::mm::memory::fault_was_oom;
 use crate::mm::mmap::current_mm;
 use crate::{pr_err, pr_info};
@@ -19,11 +20,11 @@ use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user_u64};
 use foundation::user::UserFault;
 use klib::arch::aarch64::signal::{FRAME_SIZE, SigContext, build_frame, frame_address, parse_frame};
 use klib::process::{INIT_PID, signal_status};
-use klib::signal::{Forced, Restart, SigAction, SigFields, SigInfo, SigSet, Taken, restart};
+use klib::signal::{ERESTARTNOHAND, Forced, Restart, SigAction, SigFields, SigInfo, SigSet, Taken, restart};
 use klib::uapi::errno::{EFAULT, EINTR, EINVAL, ESRCH};
 use klib::uapi::signal::{
-    BUS_ADRALN, ILL_ILLOPC, NSIG, SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR, SI_KERNEL, SI_TKILL, SI_USER, SIGBUS, SIGILL,
-    SIGKILL, SIGSEGV, SIGTRAP, TRAP_BRKPT,
+    BUS_ADRALN, CLD_EXITED, CLD_KILLED, ILL_ILLOPC, NSIG, SA_NOCLDWAIT, SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR,
+    SI_KERNEL, SI_TKILL, SI_USER, SIG_IGN, SIGBUS, SIGCHLD, SIGILL, SIGKILL, SIGPIPE, SIGSEGV, SIGTRAP, TRAP_BRKPT,
 };
 
 /// The size of a signal set, which every `rt_` call must give.
@@ -64,6 +65,30 @@ pub fn send_signal(t: &Arc<Task>, info: SigInfo) {
     if wake {
         wake_up_process(t);
     }
+}
+
+/// Sends `SIGPIPE` to `me`, the running task, which wrote to a pipe that has
+/// no reader (`send_sig(SIGPIPE, current, 0)`, `fs/pipe.c:536-539`,
+/// `:576-582`). The caller holds no lock.
+pub fn send_sigpipe(me: &Arc<Task>) {
+    send_signal(me, SigInfo { signo: SIGPIPE, code: SI_USER, fields: SigFields::Kill { pid: me.pid, uid: 0 } });
+}
+
+/// Tells `parent` with `SIGCHLD` that its child `pid` has ended with wait
+/// status `status` (`do_notify_parent`, `kernel/signal.c:2241-2341`). Returns
+/// whether the parent does not want to wait for the child, because it
+/// ignores `SIGCHLD` or has set `SA_NOCLDWAIT`: then the caller must remove
+/// the child from the tree. The caller holds `TASKLIST`, and wakes the
+/// parent in any case.
+pub fn do_notify_parent(parent: &Arc<Task>, pid: Pid, status: u32) -> bool {
+    let killed_by = status & 0x7f;
+    let (code, detail) = if killed_by == 0 { (CLD_EXITED, (status >> 8) & 0xff) } else { (CLD_KILLED, killed_by) };
+    // Only looks: with no new action, and a good number, it cannot fail.
+    let act = parent.signal.lock().action(SIGCHLD, None).unwrap_or(SigAction::DEFAULT);
+    // An ignored signal is dropped here.
+    let fields = SigFields::Chld { pid, uid: 0, status: detail as i32 };
+    send_signal(parent, SigInfo { signo: SIGCHLD, code, fields });
+    act.handler == SIG_IGN || act.flags & SA_NOCLDWAIT != 0
 }
 
 /// The signal for a fault of the running program
@@ -229,6 +254,25 @@ fn write_frame(frame: u64, record: u64, info: &SigInfo, context: &SigContext) ->
     link[..8].copy_from_slice(&context.regs[29].to_le_bytes());
     link[8..].copy_from_slice(&context.regs[30].to_le_bytes());
     copy_to_user(UserPtr(frame), &bytes).is_ok() && copy_to_user(UserPtr(record), &link).is_ok()
+}
+
+/// `rt_sigsuspend(set, size)` (`kernel/signal.c:4902-4933`): blocks only
+/// `set` and sleeps until a signal comes. The old mask is back when the call
+/// returns: a handler's frame keeps it, or `do_signal` restores it. The call
+/// gives `-EINTR` after a handler, and goes on sleeping if none ran.
+pub fn sys_rt_sigsuspend(set: u64, size: u64) -> i64 {
+    if size != SIGSET_SIZE {
+        return -EINVAL;
+    }
+    let Ok(set) = get_user_u64(UserPtr(set)) else { return -EFAULT };
+    current().signal.lock().suspend(SigSet(set));
+    loop {
+        // Before the check, so that a signal after it still wakes us.
+        set_current_state(TaskState::Interruptible);
+        if sleep_interruptible().is_err() {
+            return -ERESTARTNOHAND;
+        }
+    }
 }
 
 /// `rt_sigreturn()` (`arch/arm64/kernel/signal.c:1132-1169`): the program goes

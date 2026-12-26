@@ -18,7 +18,7 @@ mod sys;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
-    close, dup3, message_byte, pipe2, pipe2_raw, read, sched_yield, spin_ms, write,
+    SIG_DFL, SIG_IGN, SIGPIPE, close, dup3, message_byte, pipe2, pipe2_raw, read, sched_yield, spin_ms, write,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -80,6 +80,12 @@ fn gives(want: &[u8]) -> bool {
     read(R, &mut buf) == want.len() as i64 && &buf[..want.len()] == want
 }
 
+/// Sets what `SIGPIPE` does. By default it would end this program at a write
+/// with no reader; ignored, the write gives `-EPIPE`. A child inherits it.
+fn on_sigpipe(action: u64) -> bool {
+    sys::sigaction(SIGPIPE, action, 0, 0) == 0
+}
+
 /// Closes `R` and `W`, which must both be open.
 fn close_both() -> bool {
     close(R) == 0 && close(W) == 0
@@ -115,7 +121,8 @@ fn one_process() -> Result<(), u8> {
     ok(b"EOF after the writer closes");
 
     check(new_pipe(0) && close(R) == 0, 5)?;
-    check(write(W, b"x") == -EPIPE && close(W) == 0, 5)?;
+    check(on_sigpipe(SIG_IGN) && write(W, b"x") == -EPIPE && close(W) == 0, 5)?;
+    check(on_sigpipe(SIG_DFL), 5)?;
     ok(b"write with no reader gives -EPIPE");
     Ok(())
 }
@@ -181,6 +188,7 @@ fn two_processes() -> Result<(), u8> {
     // The pipe is full before each child starts, so however long a process
     // waits for the CPU, only the last write can see the reader go.
     let full = [b'f'; 2 * PIPE_BUF];
+    check(on_sigpipe(SIG_IGN), 9)?;
     check(new_pipe(0) && write(W, &full) == 8192, 9)?;
     let child = spawn(|| {
         if close(W) != 0 {
@@ -196,6 +204,7 @@ fn two_processes() -> Result<(), u8> {
     let child = spawn(|| if close(R) == 0 && write(W, &[b'x'; 100]) == -EPIPE { 0 } else { 1 });
     spin_ms(20);
     check(close(R) == 0 && exits_0(child) && close(W) == 0, 9)?;
+    check(on_sigpipe(SIG_DFL), 9)?;
     ok(b"a blocked writer gets -EPIPE when the reader goes");
     Ok(())
 }

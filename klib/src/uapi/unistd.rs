@@ -27,6 +27,8 @@ pub const NR_SCHED_YIELD: u64 = 124;
 pub const NR_KILL: u64 = 129;
 /// `tkill(pid, sig)` (`syscall.tbl:166`).
 pub const NR_TKILL: u64 = 130;
+/// `rt_sigsuspend(unewset, sigsetsize)` (`syscall.tbl:169`).
+pub const NR_RT_SIGSUSPEND: u64 = 133;
 /// `rt_sigaction(sig, act, oact, sigsetsize)` (`syscall.tbl:170`).
 pub const NR_RT_SIGACTION: u64 = 134;
 /// `rt_sigprocmask(how, nset, oset, sigsetsize)` (`syscall.tbl:171`).

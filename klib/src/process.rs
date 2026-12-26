@@ -138,6 +138,20 @@ impl<T> ProcessTree<T> {
         Ok(ExitNotice { parent, adopted, init_has_zombie })
     }
 
+    /// The wait status of `pid`, if it is a zombie.
+    pub fn zombie_status(&self, pid: Pid) -> Option<u32> {
+        self.nodes.get(&pid)?.zombie
+    }
+
+    /// Removes `pid` if it is a zombie, and returns its item: its parent does
+    /// not want to wait for it (`exit_notify` → `release_task`,
+    /// `exit.c:748-789`). `None` for a live process or an unknown PID; then
+    /// nothing changes.
+    pub fn reap_self(&mut self, pid: Pid) -> Option<T> {
+        self.zombie_status(pid)?;
+        self.nodes.remove(&pid).map(|n| n.item)
+    }
+
     /// Reaps one exited child of `parent` that `which` matches, the lowest
     /// PID first (`do_wait` → `wait_task_zombie`), and removes it.
     /// `Ok(None)`: some child matches, but none has exited yet.
@@ -219,6 +233,19 @@ mod tests {
         assert_eq!((r.pid, r.status), (2, 0x300));
         let r = t.reap(1, WaitFor::Any).unwrap().unwrap();
         assert_eq!((r.pid, r.status), (3, 0x500));
+    }
+
+    #[test]
+    fn reap_self_removes_only_a_zombie() {
+        let mut t = tree();
+        assert_eq!((t.zombie_status(2), t.reap_self(2), t.reap_self(42)), (None, None, None));
+        assert_eq!(t.get(2), Some(&"a"));
+        t.exit(2, exit_status(3)).unwrap();
+        assert_eq!(t.zombie_status(2), Some(0x300));
+        assert_eq!(t.reap_self(2), Some("a"));
+        // Gone: nobody can reap it a second time.
+        assert_eq!((t.get(2), t.reap_self(2)), (None, None));
+        assert_eq!(t.reap(1, WaitFor::Pid(2)).err(), Some(WaitError::NoChild));
     }
 
     #[test]
