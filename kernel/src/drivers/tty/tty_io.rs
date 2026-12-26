@@ -6,18 +6,20 @@
 //! A key's way: the UART's interrupt puts it into `foundation::console`'s
 //! ring; the thread `ttyd` takes it out, and gives it to the line discipline
 //! (`klib::drivers::tty::n_tty`), which echoes it; `ttyd` wakes the readers
-//! when there is something to read.
+//! when there is something to read. Ctrl-C and its relatives become signals
+//! (`tty_jobctrl`).
 //!
 //! [`TTY`] is a leaf lock: under it there is no user copy, no `schedule()`,
 //! no wake-up and no signal. No interrupt handler takes it.
 
 use crate::drivers::tty::tty_ioctl::tty_ioctl;
+use crate::drivers::tty::tty_jobctrl::{signal_front_group, tty_check_change};
 use crate::fs::file_table::{File, FileOps};
 use crate::kernel::sched::core::{cond_resched, current, schedule, set_current_state, wake_up_process};
 use crate::kernel::sched::kernel_thread;
 use crate::kernel::sched::wait::{WaitQueue, sleep_interruptible, wake_all};
 use crate::kernel::softirq::{Softirq, raise};
-use crate::kernel::task::{Task, TaskState};
+use crate::kernel::task::{Pid, Task, TaskState};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use foundation::boot::BootFdt;
@@ -30,6 +32,7 @@ use klib::drivers::tty::n_tty::{N_TTY_BUF_SIZE, NTty};
 use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{EAGAIN, EFAULT, EIO};
 use klib::uapi::poll::{POLLIN, POLLOUT};
+use klib::uapi::signal::SIGTTIN;
 
 /// How much a write copies from user memory at a time, on the stack.
 const CHUNK: usize = 256;
@@ -42,6 +45,10 @@ pub struct Tty {
     pub ldisc: NTty,
     /// Readers that wait for a line, or in raw mode for a key.
     read_wait: WaitQueue,
+    /// The session whose controlling terminal this is (Linux `ctrl.session`).
+    pub session: Option<Pid>,
+    /// Its process group in front; 0 without a session (Linux `ctrl.pgrp`).
+    pub pgrp: Pid,
 }
 
 impl Tty {
@@ -71,7 +78,7 @@ pub fn with_tty<R>(f: impl FnOnce(&mut Tty) -> R) -> Result<R, i64> {
 /// If there is no memory, or the UART's interrupt cannot be set up.
 pub fn tty_init(fdt: &BootFdt, mmu: &MmuOn) {
     let ldisc = NTty::new().unwrap_or_else(|e| panic!("tty_init: {e}"));
-    *TTY.lock() = Some(Tty { ldisc, read_wait: WaitQueue::new() });
+    *TTY.lock() = Some(Tty { ldisc, read_wait: WaitQueue::new(), session: None, pgrp: 0 });
     let intid = console::init_rx(fdt, mmu).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
     request_irq(intid, uart_interrupt).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
     enable_irq(intid).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
@@ -125,15 +132,18 @@ fn ttyd(_: usize) {
     }
 }
 
-/// Handles one key: the echo, and the readers if it finished a line.
+/// Handles one key: the echo, the signal if it is a Ctrl-C, and the readers
+/// if it finished a line.
 fn receive(key: u8) {
-    let readers = with_tty(|tty| {
-        // The signal of a Ctrl-C has nobody to go to yet: there are no
-        // process groups before Task 22 of the M6 plan.
-        let _signal = tty.ldisc.receive(key, &mut console::write_bytes);
-        tty.take_readers()
+    let done = with_tty(|tty| {
+        let signal = tty.ldisc.receive(key, &mut console::write_bytes);
+        (signal, tty.pgrp, tty.take_readers())
     });
-    wake_all(readers.unwrap_or_default());
+    let Ok((signal, pgrp, readers)) = done else { return };
+    if let Some(signo) = signal {
+        signal_front_group(pgrp, signo);
+    }
+    wake_all(readers);
 }
 
 /// The console, device 5:1.
@@ -145,11 +155,13 @@ impl FileOps for ConsoleFile {
     /// there. It sleeps until there is something, or gives `-EAGAIN` with
     /// `O_NONBLOCK`; a signal ends the sleep with `-ERESTARTSYS`. One call
     /// gives at most the terminal's whole buffer. Bytes that cannot be copied
-    /// out are lost, as in Linux.
+    /// out are lost, as in Linux. A process group that is not in front gets
+    /// `-EIO`.
     fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
         if count == 0 {
             return Ok(0);
         }
+        tty_check_change(SIGTTIN)?;
         let me = current();
         let mut stage = [0; N_TTY_BUF_SIZE];
         let n = loop {
@@ -213,7 +225,7 @@ impl FileOps for ConsoleFile {
         let _ = with_tty(|tty| tty.read_wait.remove(t));
     }
 
-    fn ioctl(&self, _: &File, cmd: u32, arg: u64) -> Result<i64, i64> {
-        tty_ioctl(cmd, arg)
+    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, i64> {
+        tty_ioctl(file, cmd, arg)
     }
 }

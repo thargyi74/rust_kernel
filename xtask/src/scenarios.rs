@@ -88,6 +88,25 @@ const BUSYBOX_SCRIPT: &[Step] = &[
     Step { wait: "/etc # ", send: b"poweroff -f\r" },
 ];
 
+/// The scenario `busybox-ctrl-c`. A program that a signal must end has printed
+/// something before the key is typed: a key that comes earlier reaches the
+/// shell, which is still in raw mode.
+const CTRL_C_SCRIPT: &[Step] = &[
+    Step { wait: "/ # ", send: b"cat /etc/link-a -\r" },
+    Step { wait: "linked", send: b"half\x03" },
+    wait("half^C"),
+    Step { wait: "/ # ", send: b"echo \"st=$?\"\r" },
+    wait("st=130"),
+    Step { wait: "/ # ", send: b"sh -c 'echo g\"\"o; exec sleep 100'\r" },
+    Step { wait: "go", send: b"\x1c" },
+    wait("^\\"),
+    Step { wait: "/ # ", send: b"echo \"st=$?\"\r" },
+    wait("st=131"),
+    Step { wait: "/ # ", send: b"ls / | cat > /dev/null; echo \"p=$?\"\r" },
+    wait("p=0"),
+    Step { wait: "/ # ", send: b"poweroff -f\r" },
+];
+
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "boot",
@@ -659,6 +678,7 @@ pub const SCENARIOS: &[Scenario] = &[
             Step { wait: "ttytest: ready 5b", send: b"\x03" },
             Step { wait: "ttytest: ready 6", send: b"half" },
             Step { wait: "ttytest: ready 9", send: b"k" },
+            Step { wait: "ttytest: ready 11", send: b"\x03" },
         ],
         expect: Expect {
             must_contain: &[
@@ -676,6 +696,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "ttytest: a nonblocking read gives -EAGAIN OK",
                 "ttytest: ppoll on the terminal OK",
                 "ttytest: nanosleep OK",
+                "ttytest: ready 11\n^C",
+                "ttytest: job control OK",
                 "reboot: Power down",
             ],
             must_contain_anywhere: &[],
@@ -706,6 +728,35 @@ pub const SCENARIOS: &[Scenario] = &[
         allowed_unknown: Some(&["sendfile"]),
         timeout: Duration::from_secs(120),
     },
+    Scenario {
+        // The shell leads a session that owns the terminal, so Ctrl-C ends
+        // the program that runs, and not the shell.
+        name: "busybox-ctrl-c",
+        features: &[],
+        archive: Archive::Busybox,
+        machine: "virt",
+        cmdline: "rdinit=/bin/setsid -- -c /bin/sh",
+        script: CTRL_C_SCRIPT,
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/bin/setsid -- -c /bin/sh",
+                "half^C",
+                "st=130",
+                "st=131",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            must_not_contain: &[
+                "job control turned off",
+                "Kernel panic",
+                "Out of memory",
+                "unhandled exception",
+                "panicked",
+            ],
+        },
+        allowed_unknown: Some(&["sendfile"]),
+        timeout: Duration::from_secs(120),
+    },
 ];
 
 #[cfg(test)]
@@ -725,10 +776,14 @@ mod tests {
     /// the echo would match it.
     #[test]
     fn busybox_answers_are_not_in_the_typing() {
-        let typed: Vec<&str> = BUSYBOX_SCRIPT.iter().map(|s| std::str::from_utf8(s.send).unwrap()).collect();
-        for answer in ["hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "aarch64", "slept", "w=0"] {
-            assert!(BUSYBOX_SCRIPT.iter().any(|s| s.wait == answer), "{answer}");
-            assert!(typed.iter().all(|line| !line.contains(answer)), "{answer}");
+        let first = ["hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "aarch64", "slept", "w=0"];
+        let second = ["linked", "half^C", "st=130", "go", "^\\", "st=131", "p=0"];
+        for (script, answers) in [(BUSYBOX_SCRIPT, &first[..]), (CTRL_C_SCRIPT, &second[..])] {
+            let typed: Vec<&str> = script.iter().map(|s| std::str::from_utf8(s.send).unwrap()).collect();
+            for answer in answers {
+                assert!(script.iter().any(|s| s.wait == *answer), "{answer}");
+                assert!(typed.iter().all(|line| !line.contains(answer)), "{answer}");
+            }
         }
     }
 }

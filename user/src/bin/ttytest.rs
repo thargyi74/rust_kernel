@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The terminal (M6 plan, Task 16): lines and their editing, Ctrl-D, a line
 //! that is too long, raw mode, keys that come early, the `ioctl`s and
-//! nonblocking reads; `ppoll` on it, and `nanosleep` (Task 17). It runs as PID 1 (`rdinit=/ttytest`), and somebody must
-//! type: `cargo xtask test` does it in the scenario `tty`, one answer for each
-//! `ttytest: ready N`. Each step prints `ttytest: <what> OK`, or
-//! `ttytest: FAIL step N`; then it powers the machine off. Linux counterpart:
-//! none (`tools/testing/selftests/tty` has a few checks).
+//! nonblocking reads; `ppoll` on it, and `nanosleep` (Task 17); sessions,
+//! process groups and Ctrl-C (Task 22). It runs as PID 1 (`rdinit=/ttytest`),
+//! and somebody must type: `cargo xtask test` does it in the scenario `tty`,
+//! one answer for each `ttytest: ready N`. Each step prints
+//! `ttytest: <what> OK`, or `ttytest: FAIL step N`; then it powers the machine
+//! off. Linux counterpart: none (`tools/testing/selftests/tty` has a few
+//! checks).
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
@@ -16,8 +18,9 @@ mod sys;
 
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, EAGAIN, EBADF, ECHO, EFAULT, EINTR, EINVAL, ENOTTY, F_GETFL, F_SETFL, ICANON, ISIG, Line, O_NONBLOCK,
-    O_RDONLY, POLLIN, POLLOUT, PollFd, SIG_DFL, SIGCHLD, TCGETS, TCSETS, TCSETSF, TIOCSTI, nanosleep, ppoll,
+    AT_FDCWD, EAGAIN, EBADF, ECHO, EFAULT, EINTR, EINVAL, EIO, ENOTTY, EPERM, ESRCH, F_GETFL, F_SETFL, ICANON, ISIG,
+    Line, O_NONBLOCK, O_RDONLY, POLLIN, POLLOUT, PollFd, SIG_BLOCK, SIG_DFL, SIGCHLD, SIGHUP, SIGINT, SIGTTOU, TCGETS,
+    TCSETS, TCSETSF, TIOCSCTTY, TIOCSPGRP, TIOCSTI, nanosleep, ppoll, tcgetpgrp, tcsetpgrp,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -30,6 +33,10 @@ const EARLY_MS: u64 = 100;
 /// How long the child of step 10 runs, so that its parent surely sleeps when
 /// it ends.
 const CHILD_MS: u64 = 40;
+/// How long a child runs that a signal must end.
+const LONG_MS: u64 = 5_000;
+/// No process has this PID.
+const NO_PID: i32 = 30_000;
 
 /// How many `SIGCHLD`s have come.
 static CHILDREN: AtomicU32 = AtomicU32::new(0);
@@ -52,7 +59,8 @@ fn run() -> Result<(), u8> {
     ioctl_errors(&normal)?;
     nonblocking()?;
     poll_the_terminal(&normal)?;
-    sleeping()
+    sleeping()?;
+    job_control(&normal)
 }
 
 fn ok(what: &[u8]) {
@@ -230,5 +238,87 @@ fn sleeping() -> Result<(), u8> {
     check(sys::wait4(pid as i32, &mut status, 0) == pid && status == 0, 10)?;
     check(sys::sigaction(SIGCHLD as i32, SIG_DFL, 0, 0) == 0, 10)?;
     ok(b"nanosleep");
+    Ok(())
+}
+
+/// Forks a child that runs `child` and exits with what it returns. The
+/// parent gets its PID, or a negative errno.
+fn spawn(child: impl FnOnce() -> i32) -> i32 {
+    match sys::fork() {
+        0 => sys::exit(child()),
+        pid => pid as i32,
+    }
+}
+
+/// Reaps child `pid`; its wait status, or -1.
+fn status_of(pid: i32) -> i32 {
+    let mut status = -1;
+    if pid > 0 && sys::wait4(pid, &mut status, 0) == i64::from(pid) { status } else { -1 }
+}
+
+/// Whether `child`, run in a child process, exits with code 0.
+fn passes(child: impl FnOnce() -> bool) -> bool {
+    status_of(spawn(|| i32::from(!child()))) == 0
+}
+
+/// Makes the console the controlling terminal; `arg` 1 asks to steal it.
+fn take_terminal(arg: u64) -> i64 {
+    sys::ioctl_raw(0, TIOCSCTTY, arg)
+}
+
+/// Step 11: who owns the terminal, who is in front, and who gets Ctrl-C.
+fn job_control(normal: &[u8; 36]) -> Result<(), u8> {
+    let me = sys::getpid();
+    // Not a session leader yet.
+    check(take_terminal(0) == -EPERM, 11)?;
+
+    // A session leader ends: the group in front gets SIGHUP, and the terminal
+    // is free for this process below.
+    let leader = spawn(|| {
+        let took = sys::setsid() == sys::getpid() && take_terminal(0) == 0;
+        let front = spawn(|| {
+            sys::spin_ms(LONG_MS);
+            1
+        });
+        i32::from(!(took && sys::setpgid(front, 0) == 0 && tcsetpgrp(0, front) == 0))
+    });
+    check(status_of(leader) == 0, 11)?;
+    // This process has adopted it.
+    let mut status = -1;
+    check(sys::wait4(-1, &mut status, 0) > 0 && status == SIGHUP, 11)?;
+
+    // Fd 0 is still the console, but not the new session's terminal.
+    check(sys::setsid() == me && tcgetpgrp(0) == Err(-ENOTTY), 11)?;
+    check(tcsetpgrp(0, me as i32) == -ENOTTY, 11)?;
+    check(take_terminal(0) == 0 && tcgetpgrp(0) == Ok(me) && take_terminal(0) == 0, 11)?;
+    check(passes(|| sys::getsid(0) == me && tcgetpgrp(0) == Ok(me)), 11)?;
+    check(tcsetpgrp(0, NO_PID) == -ESRCH && tcsetpgrp(0, 0) == -ESRCH && tcsetpgrp(0, -1) == -EINVAL, 11)?;
+    check(sys::ioctl_raw(0, TIOCSPGRP, UNMAPPED) == -EFAULT, 11)?;
+
+    // Ctrl-C ends the group in front, and not this process.
+    let child = spawn(|| {
+        while tcgetpgrp(0) != Ok(sys::getpid()) {
+            sys::sched_yield();
+        }
+        ready(b"11");
+        sys::read(0, &mut [0; 1]);
+        1
+    });
+    check(sys::setpgid(child, 0) == 0 && tcsetpgrp(0, child) == 0, 11)?;
+    check(status_of(child) == SIGINT, 11)?;
+    // Now this process is behind. To come back it must block SIGTTOU, or
+    // ignore it, as a shell does.
+    check(tcsetpgrp(0, me as i32) == -ENOTTY && sys::tcsets(0, TCSETS, normal) == -EIO, 11)?;
+    check(sys::sigprocmask(SIG_BLOCK, sys::sigbit(SIGTTOU)) == 0, 11)?;
+    check(sys::tcsets(0, TCSETS, normal) == 0 && tcsetpgrp(0, me as i32) == 0 && tcgetpgrp(0) == Ok(me), 11)?;
+
+    // A group behind may not read, and another session gets nothing.
+    check(passes(|| sys::setpgid(0, 0) == 0 && sys::read(0, &mut [0; 1]) == -EIO), 11)?;
+    let other = passes(|| {
+        let new = sys::setsid() == sys::getpid();
+        new && take_terminal(1) == -EPERM && tcgetpgrp(0) == Err(-ENOTTY) && tcsetpgrp(0, me as i32) == -ENOTTY
+    });
+    check(other && tcgetpgrp(0) == Ok(me), 11)?;
+    ok(b"job control");
     Ok(())
 }

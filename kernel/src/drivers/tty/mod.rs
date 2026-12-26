@@ -3,3 +3,4 @@
 
 pub mod tty_io;
 pub mod tty_ioctl;
+pub mod tty_jobctrl;

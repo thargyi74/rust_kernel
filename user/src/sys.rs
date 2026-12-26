@@ -137,6 +137,9 @@ pub const FD_CLOEXEC: u32 = 1;
 pub const TCGETS: u32 = 0x5401;
 pub const TCSETS: u32 = 0x5402;
 pub const TCSETSF: u32 = 0x5404;
+pub const TIOCSCTTY: u32 = 0x540e;
+pub const TIOCGPGRP: u32 = 0x540f;
+pub const TIOCSPGRP: u32 = 0x5410;
 pub const TIOCSTI: u32 = 0x5412;
 pub const TIOCGWINSZ: u32 = 0x5413;
 /// Flags in `c_lflag` (`asm-generic/termbits.h:127-131`).
@@ -181,6 +184,8 @@ pub fn message_byte(i: usize) -> u8 {
 pub const SIGCHLD: u64 = 17;
 /// More signals (`signal.h:11-46`). `SIGCHLD` is a `u64`, because it is also
 /// a `clone` flag word.
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
 pub const SIGTRAP: i32 = 5;
 pub const SIGKILL: i32 = 9;
 pub const SIGUSR1: i32 = 10;
@@ -189,6 +194,7 @@ pub const SIGUSR2: i32 = 12;
 pub const SIGPIPE: i32 = 13;
 pub const SIGTERM: i32 = 15;
 pub const SIGTSTP: i32 = 20;
+pub const SIGTTOU: i32 = 22;
 /// The two handlers that are not addresses, and how `sigprocmask` changes
 /// the mask (`signal-defs.h:71-89`).
 pub const SIG_DFL: u64 = 0;
@@ -842,6 +848,20 @@ pub fn tcgets(fd: u32) -> Result<[u8; 36], i64> {
 /// of it. 0, or a negative errno.
 pub fn tcsets(fd: u32, cmd: u32, termios: &[u8; 36]) -> i64 {
     ioctl_raw(fd, cmd, termios.as_ptr() as u64)
+}
+
+/// The process group in front on the terminal `fd`, or a negative errno.
+pub fn tcgetpgrp(fd: u32) -> Result<i64, i64> {
+    let mut pgrp = -1i32;
+    match ioctl_raw(fd, TIOCGPGRP, &raw mut pgrp as u64) {
+        0 => Ok(i64::from(pgrp)),
+        e => Err(e),
+    }
+}
+
+/// Puts process group `pgrp` in front. 0, or a negative errno.
+pub fn tcsetpgrp(fd: u32, pgrp: i32) -> i64 {
+    ioctl_raw(fd, TIOCSPGRP, &raw const pgrp as u64)
 }
 
 /// The window size of the terminal `fd`, a `struct winsize` of 8 bytes, or a

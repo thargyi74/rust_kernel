@@ -4,6 +4,7 @@
 //! `:853-872`, `kernel_wait`, `do_wait` and `kernel_wait4` at
 //! `:1857-1898`), and `getpid`/`getppid` (`kernel/sys.c:999-1022`).
 
+use crate::drivers::tty::tty_jobctrl::disassociate_ctty;
 use crate::fs::file::exit_files;
 use crate::kernel::fork::mm_release;
 use crate::kernel::pid::TASKLIST;
@@ -72,6 +73,8 @@ pub fn do_exit(status: u32) -> ! {
     // `exit_fs` (`exit.c:982`).
     let cwd = current().cwd.lock().take();
     drop(cwd);
+    // The end of a session leader frees its terminal (`exit.c:984`).
+    disassociate_ctty(pid);
     check_stack_usage();
     // Dropped here, after the `TASKLIST` guard.
     drop(exit_notify(pid, status));
