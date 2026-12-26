@@ -26,6 +26,7 @@ pub fn sys_read(fd: u32, buf: u64, count: u64) -> i64 {
 
 fn do_read(fd: u32, buf: u64, count: u64) -> Result<usize, i64> {
     let file = fget(fd)?;
+    let _pos = file.lock_pos();
     if !file.readable() {
         return Err(-EBADF);
     }
@@ -47,6 +48,7 @@ pub fn sys_write(fd: u32, buf: u64, count: u64) -> i64 {
 
 fn do_write(fd: u32, buf: u64, count: u64) -> Result<usize, i64> {
     let file = writable_file(fd)?;
+    let _pos = file.lock_pos();
     vfs_write(&file, buf, count)
 }
 
@@ -82,6 +84,8 @@ pub fn sys_writev(fd: u32, vec: u64, vlen: u64) -> i64 {
 
 fn do_writev(fd: u32, vec: u64, vlen: u64) -> Result<usize, i64> {
     let file = writable_file(fd)?;
+    // For all pieces together.
+    let _pos = file.lock_pos();
     if vlen > UIO_MAXIOV {
         return Err(-EINVAL);
     }

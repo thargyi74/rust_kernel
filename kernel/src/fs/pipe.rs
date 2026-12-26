@@ -6,9 +6,17 @@
 //! The pipe's lock is a leaf: under it there is no user copy, no
 //! `schedule()` and no wake-up. A call that sleeps follows the steps in
 //! `kernel::sched::wait`.
+//!
+//! A read copies the bytes out while they are still in the pipe, and takes
+//! them out only after the copy, so that a bad address loses none. So one
+//! reader at a time has the turn, `read_turn`, from its look at the pipe to
+//! the end of its last copy. It never sleeps for a writer with it. (Linux
+//! holds one mutex, `pipe->mutex`, for readers and writers.) A writer needs no
+//! turn: each piece goes in under the pipe's lock.
 
 use crate::fs::file::get_unused_fd;
 use crate::fs::file_table::{File, FileOps};
+use crate::kernel::locking::mutex::{Mutex, MutexGuard};
 use crate::kernel::sched::core::current;
 use crate::kernel::sched::wait::{WaitQueue, sleep_interruptible, wake_all};
 use crate::kernel::signal::send_sigpipe;
@@ -39,6 +47,8 @@ const CHUNK: usize = 256;
 
 /// One pipe (Linux `struct pipe_inode_info`). Its two ends keep it alive.
 struct Pipe {
+    /// Who has it is the only one that takes bytes out. Taken before `inner`.
+    read_turn: Mutex,
     inner: SpinLock<PipeInner>,
 }
 
@@ -68,16 +78,19 @@ impl Pipe {
         }
         let (rd_wait, wr_wait) = (WaitQueue::new(), WaitQueue::new());
         let inner = PipeInner { ring, readers: 1, writers: 1, rd_wait, wr_wait };
-        let pipe = Arc::new(Pipe { inner: SpinLock::new(inner) });
+        let pipe = Arc::new(Pipe { read_turn: Mutex::new(), inner: SpinLock::new(inner) });
         Ok((PipeReader(pipe.clone()), PipeWriter(pipe)))
     }
 
     /// Sleeps on the queue that `queue` picks, until a waker of that queue,
     /// or anything else, wakes the running task `me`. Takes the guard under
-    /// which the caller saw that it must wait. The caller checks again.
+    /// which the caller saw that it must wait, and a reader's `turn`, which it
+    /// gives back before it sleeps. The caller checks again.
     /// `-ERESTARTSYS` if a signal waits; either way `me` is out of the queue.
     fn sleep(
         &self,
+        // Before `inner`, so that an early return drops it after `inner`.
+        turn: Option<MutexGuard<'_>>,
         mut inner: SpinLockGuard<'_, PipeInner>,
         me: &Arc<Task>,
         queue: fn(&mut PipeInner) -> &mut WaitQueue,
@@ -87,6 +100,7 @@ impl Pipe {
         // The pipe's lock orders it: every waker changes the pipe under it.
         me.set_state(TaskState::Interruptible);
         drop(inner);
+        drop(turn);
         let slept = sleep_interruptible();
         // A child's exit and a signal wake a task wherever it sleeps.
         queue(&mut self.inner.lock()).remove(me);
@@ -117,10 +131,12 @@ impl FileOps for PipeReader {
             return Ok(0);
         }
         let me = current();
-        loop {
+        // Until the end of the call: the bytes that it sees stay there.
+        let _turn = loop {
+            let turn = self.0.read_turn.lock();
             let inner = self.0.inner.lock();
             if !inner.ring.is_empty() {
-                break;
+                break turn;
             }
             if inner.writers == 0 {
                 return Ok(0);
@@ -128,8 +144,8 @@ impl FileOps for PipeReader {
             if file.nonblock() {
                 return Err(-EAGAIN);
             }
-            self.0.sleep(inner, &me, |p| &mut p.rd_wait)?;
-        }
+            self.0.sleep(Some(turn), inner, &me, |p| &mut p.rd_wait)?;
+        };
         let mut stage = [0; CHUNK];
         let mut done = 0;
         while done < count {
@@ -143,8 +159,8 @@ impl FileOps for PipeReader {
             }
             let writers = {
                 let mut inner = self.0.inner.lock();
-                // Still the same bytes: nothing ran since the peek (one
-                // CPU, and the copy does not sleep).
+                // Still the same bytes: writers only add some, and this
+                // reader has the turn.
                 inner.ring.consume(n);
                 // Any space at all may be what a writer waits for.
                 inner.wr_wait.take()
@@ -198,7 +214,7 @@ impl PipeWriter {
                 if file.nonblock() {
                     return (done(rest), Err(-EAGAIN));
                 }
-                if let Err(e) = self.0.sleep(inner, me, |p| &mut p.wr_wait) {
+                if let Err(e) = self.0.sleep(None, inner, me, |p| &mut p.wr_wait) {
                     return (done(rest), Err(e));
                 }
                 continue;

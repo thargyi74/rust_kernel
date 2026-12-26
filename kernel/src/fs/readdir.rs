@@ -44,6 +44,7 @@ fn do_getdents64(fd: u32, dirent: u64, count: usize) -> Result<usize, i64> {
     let file = fget(fd)?;
     let Some(inode) = file.inode() else { return Err(-ENOTDIR) };
     let InodeKind::Dir(dir) = &inode.kind else { return Err(-ENOTDIR) };
+    let _pos = file.lock_pos();
     let mut record = [0; DIRENT_MAX];
     let mut done = 0;
     // The directory is locked only while a record is made, not for the copy.

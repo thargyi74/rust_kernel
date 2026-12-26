@@ -2,7 +2,8 @@
 //! Open files. Linux counterpart: `struct file` (`include/linux/fs.h:1255-1296`),
 //! `struct file_operations`, and `fs/file_table.c`, which counts them.
 
-use crate::fs::inode::Inode;
+use crate::fs::inode::{Inode, InodeKind};
+use crate::kernel::locking::mutex::{Mutex, MutexGuard};
 use crate::kernel::task::Task;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -76,11 +77,13 @@ pub struct File {
     /// stores.
     nonblock: AtomicBool,
     append: AtomicBool,
-    /// Where the next read or write starts. Never held across a user copy:
-    /// it is read before the copy and written after it, and nothing runs in
-    /// between on the one CPU (M5 plan, Decision 10; M7 needs a sleeping
-    /// lock).
+    /// Where the next read or write starts. This lock is never held across a
+    /// user copy: the position is read before the copy and written after it.
+    /// `pos_lock` keeps other calls out in between.
     pos: SpinLock<u64>,
+    /// Held for the whole of a call that uses the position (Linux
+    /// `f_pos_lock`).
+    pos_lock: Mutex,
     /// `None` for the end of a pipe.
     inode: Option<Arc<Inode>>,
     ops: Box<dyn FileOps>,
@@ -104,6 +107,7 @@ impl File {
             nonblock: AtomicBool::new(flags.nonblock),
             append: AtomicBool::new(flags.append),
             pos: SpinLock::new(0),
+            pos_lock: Mutex::new(),
             inode,
             ops,
         }))
@@ -153,6 +157,19 @@ impl File {
 
     pub fn inode(&self) -> Option<&Arc<Inode>> {
         self.inode.as_ref()
+    }
+
+    /// Keeps the position for one call, from before its first use to the end
+    /// (`fdget_pos`, `fs/file.c:1252`): two tasks that share this file then
+    /// never read the same bytes twice, or write over each other. Only
+    /// regular files and directories have a position (`FMODE_ATOMIC_POS`,
+    /// `open.c:963-965`). `None` for the others: a read of a terminal or of a
+    /// pipe may take for ever, and must not keep a writer out.
+    pub fn lock_pos(&self) -> Option<MutexGuard<'_>> {
+        match &self.inode.as_ref()?.kind {
+            InodeKind::File(_) | InodeKind::Dir(_) => Some(self.pos_lock.lock()),
+            InodeKind::CharDev { .. } => None,
+        }
     }
 
     pub fn pos(&self) -> u64 {

@@ -5,6 +5,7 @@ pub mod entry;
 pub mod exit;
 pub mod fork;
 pub mod irq;
+pub mod locking;
 pub mod panic;
 pub mod pid;
 pub mod printk;

@@ -16,6 +16,7 @@ use super::core::{
 use super::idle::idle_loops;
 use super::kernel_thread_on;
 use crate::kernel::exit::{do_exit, kernel_wait};
+use crate::kernel::locking::mutex::Mutex;
 use crate::kernel::smp::Deadline;
 use crate::kernel::task::{Pid, Task, TaskState};
 use crate::pr_info;
@@ -47,6 +48,7 @@ pub fn smp_sched_selftest() {
     wake_selftest();
     forced_wake_selftest();
     balance_selftest();
+    mutex_selftest();
 }
 
 /// Starts `f(arg)` as a child of the running task, on the CPUs of `cpus`.
@@ -484,5 +486,42 @@ fn spinner(i: usize) {
         cond_resched();
     }
     RAN_NS[i].store(current_runtime_ns(), Relaxed);
+    do_exit(0)
+}
+
+// --- The mutex ---
+
+/// How many turns the thread of each CPU has.
+const MUTEX_TURNS: u32 = 5000;
+/// After so many turns the holder sleeps for a tick, with the lock.
+const MUTEX_SLEEP_EVERY: u32 = 500;
+const MUTEX_TEST: &str = "mutex self-test";
+static MUTEX: Mutex = Mutex::new();
+/// `MUTEX` guards it. Each turn reads it, lets others run, and writes it: two
+/// threads inside at once lose a count.
+static GUARDED: AtomicU32 = AtomicU32::new(0);
+
+fn mutex_selftest() {
+    let cpus = online();
+    for cpu in cpus.iter() {
+        start(CpuMask::of(cpu), mutex_user, 0, "mutex-user");
+    }
+    reap(cpus.count());
+    let turns = GUARDED.load(Relaxed);
+    assert_eq!(turns, MUTEX_TURNS * cpus.count() as u32, "{MUTEX_TEST}: two threads had the lock at once");
+    pr_info!("rust_kernel: {} OK ({} CPUs, {} turns)", MUTEX_TEST, cpus.count(), turns);
+}
+
+fn mutex_user(_: usize) {
+    for turn in 0..MUTEX_TURNS {
+        let guard = MUTEX.lock();
+        let n = GUARDED.load(Relaxed);
+        if turn.is_multiple_of(MUTEX_SLEEP_EVERY) {
+            sleep_ticks(1);
+        }
+        cond_resched();
+        GUARDED.store(n + 1, Relaxed);
+        drop(guard);
+    }
     do_exit(0)
 }
