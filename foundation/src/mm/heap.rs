@@ -13,7 +13,7 @@ use core::sync::atomic::Ordering::{Acquire, Release};
 use klib::mm::addr::{PAGE_SIZE, Pfn, VirtAddr};
 use klib::mm::buddy::BuddyError;
 use klib::mm::layout::LinearMap;
-use klib::mm::slab::{SlabError, SlabHeader, SlabPages, Slabs, page_order, size_class, slot_at, slot_offset};
+use klib::mm::slab::{SlabError, SlabHeader, SlabPages, SlabUsage, Slabs, page_order, size_class, slot_at, slot_offset};
 
 /// Set by [`init`]. Until then `alloc` returns null and takes no lock,
 /// because the MMU may still be off. Only a plain load and store.
@@ -48,6 +48,15 @@ pub(super) fn init(mmu: &MmuOn) {
     }
     *heap = Some(Heap { slabs: Slabs::new(), lm: *mmu.linear_map() });
     READY.store(true, Release);
+}
+
+/// The slabs and the objects in them, for the leak self-test. Bigger
+/// requests take whole pages, and are not in it.
+pub fn usage() -> SlabUsage {
+    match SLABS.lock().as_ref() {
+        Some(heap) => heap.slabs.usage(),
+        None => SlabUsage::default(),
+    }
 }
 
 /// Slab pages from the page allocator, reached through the linear map.

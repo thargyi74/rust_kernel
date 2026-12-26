@@ -21,9 +21,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use foundation::irq::{local_irq_disable, local_irq_restore, local_irq_save};
-use foundation::mm::nr_free_pages;
+use foundation::mm::{heap, nr_free_pages, nr_kernel_tables};
 use foundation::sync::SpinLock;
 use foundation::task::{Thread, set_user_tls, switch_to, user_tls};
+use klib::mm::slab::SIZE_CLASSES;
 use klib::process::{INIT_PID, WaitFor, exit_status};
 use klib::uapi::errno::ECHILD;
 
@@ -180,7 +181,12 @@ const LEAK_RUNS: usize = 5;
 /// the page count cannot: an object that is smaller than a page.
 #[derive(Debug, PartialEq, Eq)]
 struct Live {
+    /// Free pages, and the pages that the heap's slabs and the kernel's
+    /// tables keep. Those two only follow the busiest moment so far, which
+    /// depends on timing: more of them is no leak.
     pages: u64,
+    /// The heap's objects of each size class.
+    objects: [usize; SIZE_CLASSES.len()],
     files: usize,
     pipes: usize,
     scratch_inodes: usize,
@@ -196,8 +202,10 @@ struct Live {
 impl Live {
     fn now() -> Live {
         let (scratch_inodes, scratch_bytes) = scratch_usage();
+        let heap = heap::usage();
         Live {
-            pages: nr_free_pages(),
+            pages: nr_free_pages() + heap.slabs.iter().sum::<usize>() as u64 + nr_kernel_tables(),
+            objects: heap.objects,
             files: nr_files(),
             pipes: nr_pipes(),
             scratch_inodes,
@@ -212,17 +220,19 @@ impl Live {
 
 /// From PID 1 (M4 plan, Review Focus 4; M5 plan, Decision 12; M6 plan,
 /// Task 23): runs the
-/// test programs once to warm up (the heap and the kernel-stack tables keep
-/// pages they have taken), records the live counts, runs them `LEAK_RUNS`
-/// more times, and checks that nothing changed: fork, exec, exit and wait
-/// give back every kernel stack, page table, user page and `Task`, and the
-/// file calls every open file, pipe and scratch file. So do `vfork`, `munmap`,
+/// test programs once to warm up (some lists keep the size they once had),
+/// records the live counts, runs them `LEAK_RUNS` more times, and checks that
+/// nothing changed: fork, exec, exit and wait give back every kernel stack,
+/// page table, user page, `Task` and smaller object, and the file calls every
+/// open file, pipe and scratch file. So do `vfork`, `munmap`,
 /// and a signal that ends a process while it sleeps inside a call.
 pub fn leak_selftest() {
     leak_run();
+    print_memory(0);
     let before = Live::now();
-    for _ in 0..LEAK_RUNS {
+    for run in 1..=LEAK_RUNS {
         leak_run();
+        print_memory(run);
     }
     let after = Live::now();
     if after != before {
@@ -231,7 +241,20 @@ pub fn leak_selftest() {
     pr_info!(
         "rust_kernel: leak self-test OK ({} runs of forktest, fstest, pipetest, vforktest, memtest and sigtest; pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged): {} pages free",
         LEAK_RUNS,
-        after.pages
+        nr_free_pages()
+    );
+}
+
+/// Where the pages are after run `run`; 0 is the warm-up. Only until it is
+/// clear why the first runs on the PC ended one free page short.
+fn print_memory(run: usize) {
+    let heap = heap::usage();
+    pr_info!(
+        "leak self-test: run {run}: {} pages free, {} kernel tables, slabs {:?}, objects {:?}",
+        nr_free_pages(),
+        nr_kernel_tables(),
+        heap.slabs,
+        heap.objects
     );
 }
 

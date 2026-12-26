@@ -7,6 +7,7 @@
 use crate::arch;
 use crate::mm::{KernelRoots, alloc_pages, kernel_roots};
 use crate::sync::SpinLock;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::arch::aarch64::pgtable::{ENTRIES, Table, TableMemory, map, table_addr, translate, unmap};
 use klib::mm::addr::{PhysAddr, VirtAddr};
 use klib::mm::layout::LinearMap;
@@ -15,6 +16,16 @@ use klib::mm::map::{MapError, Mapping};
 /// Serialises every change to, and every walk of, the kernel's tables
 /// (Linux: `init_mm.page_table_lock`). Never taken in interrupt context.
 static KERNEL_PT: SpinLock<()> = SpinLock::new(());
+
+/// Pages that [`LinearTables`] took for tables. Written under [`KERNEL_PT`],
+/// so a load and a store are enough.
+static NR_TABLES: AtomicU64 = AtomicU64::new(0);
+
+/// How many pages the kernel's tables have taken from the page allocator, for
+/// the leak self-test. They are never given back.
+pub fn nr_kernel_tables() -> u64 {
+    NR_TABLES.load(Relaxed)
+}
 
 /// Page tables reached through the linear map (Linux: `__va` of a table's
 /// physical address). New tables come from the page allocator, zeroed, and
@@ -45,6 +56,7 @@ impl TableMemory for LinearTables {
         // The zeros must be visible before the descriptor that links the
         // table in (the Part 1 review's deferred barrier).
         arch::table_publish_barrier();
+        NR_TABLES.store(NR_TABLES.load(Relaxed) + 1, Relaxed);
         // The page now belongs to the table tree for good. `Pages` has no
         // `Drop`: letting it go keeps the page allocated.
         Some(pa)

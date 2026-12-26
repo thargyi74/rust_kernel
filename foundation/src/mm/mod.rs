@@ -20,7 +20,7 @@ mod kernel_pt;
 pub mod kstack;
 pub mod user_pt;
 
-pub use kernel_pt::kernel_translate;
+pub use kernel_pt::{kernel_translate, nr_kernel_tables};
 
 /// Set once the boot memblock exists. Only a plain load and store, because
 /// it runs with the MMU off; that is enough with one CPU and no interrupts.

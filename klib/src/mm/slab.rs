@@ -160,9 +160,21 @@ pub trait SlabPages {
     fn header(&mut self, pfn: Pfn) -> &mut SlabHeader;
 }
 
+/// How much of each class there is (Linux: `/proc/slabinfo`), in the order
+/// of [`SIZE_CLASSES`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlabUsage {
+    /// Pages. Never fewer than before, because empty slabs are kept: this
+    /// follows the highest number of objects there ever was.
+    pub slabs: [usize; SIZE_CLASSES.len()],
+    /// Objects that somebody holds now.
+    pub objects: [usize; SIZE_CLASSES.len()],
+}
+
 /// One list of partial slabs per class (Linux: `kmem_cache_node.partial`).
 pub struct Slabs {
     partial: [Option<Pfn>; SIZE_CLASSES.len()],
+    usage: SlabUsage,
 }
 
 impl Default for Slabs {
@@ -173,7 +185,13 @@ impl Default for Slabs {
 
 impl Slabs {
     pub const fn new() -> Self {
-        Slabs { partial: [None; SIZE_CLASSES.len()] }
+        let none = [0; SIZE_CLASSES.len()];
+        Slabs { partial: [None; SIZE_CLASSES.len()], usage: SlabUsage { slabs: none, objects: none } }
+    }
+
+    /// The slabs and the objects of each class.
+    pub fn usage(&self) -> SlabUsage {
+        self.usage
     }
 
     /// An object of `class`: from the first partial slab, or from a new
@@ -187,11 +205,13 @@ impl Slabs {
                 *h = SlabHeader::new(class);
                 h.on_partial = true;
                 self.partial[class] = Some(pfn);
+                self.usage.slabs[class] += 1;
                 pfn
             }
         };
         let h = pages.header(pfn);
         let slot = h.alloc_slot()?;
+        self.usage.objects[class] += 1;
         if h.is_full() {
             self.partial[class] = h.next.take();
             h.on_partial = false;
@@ -207,8 +227,9 @@ impl Slabs {
             return Err(SlabError::NotASlab);
         }
         h.free_slot(slot)?;
+        let class = h.class();
+        self.usage.objects[class] -= 1;
         if !h.on_partial {
-            let class = h.class();
             h.next = self.partial[class];
             h.on_partial = true;
             self.partial[class] = Some(pfn);
@@ -387,6 +408,24 @@ mod tests {
     }
 
     #[test]
+    fn usage_counts_objects_exactly_and_slabs_at_their_peak() {
+        let (mut pages, mut slabs) = (FakePages::new(2), Slabs::new());
+        assert_eq!(slabs.usage(), SlabUsage::default());
+        let held: Vec<_> = (0..4).map(|_| slabs.alloc(&mut pages, C1024).unwrap()).collect();
+        assert_eq!((slabs.usage().slabs[C1024], slabs.usage().objects[C1024]), (2, 4));
+        for &(pfn, slot) in &held {
+            assert_eq!(slabs.free(&mut pages, pfn, slot), Ok(()));
+        }
+        // An error counts nothing: not a double free, and not an allocation
+        // that gets no page.
+        assert_eq!(slabs.free(&mut pages, held[0].0, held[0].1), Err(SlabError::DoubleFree));
+        assert_eq!(slabs.alloc(&mut pages, 0), None);
+        let mut want = SlabUsage::default();
+        want.slabs[C1024] = 2;
+        assert_eq!(slabs.usage(), want);
+    }
+
+    #[test]
     fn random_alloc_free_never_hands_out_a_slot_twice() {
         let (mut pages, mut slabs) = (FakePages::new(1000), Slabs::new());
         let mut rng = XorShift64::new(3);
@@ -406,6 +445,8 @@ mod tests {
                 held.push((class, pfn, slot));
             }
         }
+        assert_eq!(slabs.usage().objects.iter().sum::<usize>(), held.len());
+        assert_eq!(slabs.usage().slabs.iter().sum::<usize>(), pages.headers.len());
         for (_, pfn, slot) in held.drain(..) {
             assert_eq!(slabs.free(&mut pages, pfn, slot), Ok(()));
         }
