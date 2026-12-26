@@ -9,6 +9,8 @@ pub const NR_GETCWD: u64 = 17;
 pub const NR_DUP3: u64 = 24;
 /// `fcntl(fd, cmd, arg)` (`syscall.tbl:38`).
 pub const NR_FCNTL: u64 = 25;
+/// `ioctl(fd, cmd, arg)` (`syscall.tbl:42`).
+pub const NR_IOCTL: u64 = 29;
 /// `unlinkat(dfd, pathname, flag)` (`syscall.tbl:48`).
 pub const NR_UNLINKAT: u64 = 35;
 /// `chdir(filename)` (`syscall.tbl:67`).

@@ -10,6 +10,7 @@ pub mod fcntl;
 pub mod file;
 pub mod file_table;
 pub mod inode;
+pub mod ioctl;
 pub mod namei;
 pub mod open;
 pub mod pipe;

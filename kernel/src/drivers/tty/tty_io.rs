@@ -1,23 +1,180 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! `/dev/console` as an open file. Linux counterpart:
+//! The terminal behind `/dev/console`. Linux counterpart:
 //! `drivers/tty/tty_io.c` (`tty_read` at `:903`, `file_tty_write` at
-//! `:1037`). Output only: there is no terminal input before M6.
+//! `:1037`), with the way of a key from `drivers/tty/tty_buffer.c`.
+//!
+//! A key's way: the UART's interrupt puts it into `foundation::console`'s
+//! ring; the thread `ttyd` takes it out, and gives it to the line discipline
+//! (`klib::drivers::tty::n_tty`), which echoes it; `ttyd` wakes the readers
+//! when there is something to read.
+//!
+//! [`TTY`] is a leaf lock: under it there is no user copy, no `schedule()`,
+//! no wake-up and no signal. No interrupt handler takes it.
 
+use crate::drivers::tty::tty_ioctl::tty_ioctl;
 use crate::fs::file_table::{File, FileOps};
+use crate::kernel::sched::core::{cond_resched, current, schedule, set_current_state, wake_up_process};
+use crate::kernel::sched::kernel_thread;
+use crate::kernel::sched::wait::{WaitQueue, sleep_interruptible, wake_all};
+use crate::kernel::softirq::{Softirq, raise};
+use crate::kernel::task::{Task, TaskState};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use foundation::boot::BootFdt;
 use foundation::console;
-use foundation::uaccess::{UserPtr, copy_from_user};
-use klib::uapi::errno::{EFAULT, EIO};
+use foundation::irq::{enable_irq, request_irq};
+use foundation::mm::MmuOn;
+use foundation::sync::SpinLock;
+use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
+use klib::drivers::tty::n_tty::{N_TTY_BUF_SIZE, NTty};
+use klib::signal::ERESTARTSYS;
+use klib::uapi::errno::{EAGAIN, EFAULT, EIO};
 
 /// How much a write copies from user memory at a time, on the stack.
 const CHUNK: usize = 256;
+
+/// How many keys `ttyd` takes at a time.
+const KEYS: usize = 256;
+
+/// The one terminal (Linux `struct tty_struct`).
+pub struct Tty {
+    pub ldisc: NTty,
+    /// Readers that wait for a line, or in raw mode for a key.
+    read_wait: WaitQueue,
+}
+
+impl Tty {
+    /// If there is something to read: who waits for it, for [`wake_all`]
+    /// after the lock.
+    pub fn take_readers(&mut self) -> Vec<Weak<Task>> {
+        if self.ldisc.readable() { self.read_wait.take() } else { Vec::new() }
+    }
+}
+
+/// The terminal; `None` before [`tty_init`].
+pub static TTY: SpinLock<Option<Tty>> = SpinLock::new(None);
+
+/// The thread that handles the keys, once it runs. A leaf lock.
+static TTYD: SpinLock<Option<Arc<Task>>> = SpinLock::new(None);
+
+/// Runs `f` on the terminal, under its lock; `-EIO` if there is none.
+pub fn with_tty<R>(f: impl FnOnce(&mut Tty) -> R) -> Result<R, i64> {
+    TTY.lock().as_mut().map(f).ok_or(-EIO)
+}
+
+/// Makes the terminal and turns on the UART's input. Needs the heap and the
+/// interrupt controller.
+///
+/// # Panics
+///
+/// If there is no memory, or the UART's interrupt cannot be set up.
+pub fn tty_init(fdt: &BootFdt, mmu: &MmuOn) {
+    let ldisc = NTty::new().unwrap_or_else(|e| panic!("tty_init: {e}"));
+    *TTY.lock() = Some(Tty { ldisc, read_wait: WaitQueue::new() });
+    let intid = console::init_rx(fdt, mmu).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
+    request_irq(intid, uart_interrupt).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
+    enable_irq(intid).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
+}
+
+/// The UART's interrupt handler. Interrupt context: no lock, no allocation,
+/// no wake-up.
+fn uart_interrupt() {
+    if console::rx_interrupt() {
+        raise(Softirq::Tty);
+    }
+}
+
+/// Starts the thread that handles the keys.
+///
+/// # Panics
+///
+/// If there is no kernel stack left.
+pub fn start_ttyd() {
+    kernel_thread(ttyd, 0, "ttyd", 0).unwrap_or_else(|e| panic!("start_ttyd: {e}"));
+}
+
+/// Wakes `ttyd`, for `kernel::softirq`. Before it has started, nothing is
+/// lost: it looks at the ring first.
+pub fn wake_ttyd() {
+    let ttyd = TTYD.lock().clone();
+    if let Some(ttyd) = ttyd {
+        wake_up_process(&ttyd);
+    }
+}
+
+/// The thread `ttyd` (Linux's `flush_to_ldisc`, on a kernel worker,
+/// `tty_buffer.c:469-514`): gives every key to the line discipline.
+fn ttyd(_: usize) {
+    let me = current();
+    *TTYD.lock() = Some(me);
+    let mut keys = [0; KEYS];
+    loop {
+        // Before the look at the ring, so that a key after it still wakes us.
+        set_current_state(TaskState::Interruptible);
+        let n = console::read_bytes(&mut keys);
+        if n == 0 {
+            schedule();
+            continue;
+        }
+        set_current_state(TaskState::Running);
+        for &key in &keys[..n] {
+            receive(key);
+        }
+        cond_resched();
+    }
+}
+
+/// Handles one key: the echo, and the readers if it finished a line.
+fn receive(key: u8) {
+    let readers = with_tty(|tty| {
+        // The signal of a Ctrl-C has nobody to go to yet: there are no
+        // process groups before Task 22 of the M6 plan.
+        let _signal = tty.ldisc.receive(key, &mut |bytes| console::write_bytes(bytes));
+        tty.take_readers()
+    });
+    wake_all(readers.unwrap_or_default());
+}
 
 /// The console, device 5:1.
 pub struct ConsoleFile;
 
 impl FileOps for ConsoleFile {
-    /// There is no input, so a read gives `-EIO`; a read of nothing gives 0.
-    fn read(&self, _: &File, _: UserPtr, count: usize) -> Result<usize, i64> {
-        if count == 0 { Ok(0) } else { Err(-EIO) }
+    /// `tty_read` and `n_tty_read` (`n_tty.c:2184-2313`): in line mode the
+    /// next line, or as much of it as fits; in raw mode the keys that are
+    /// there. It sleeps until there is something, or gives `-EAGAIN` with
+    /// `O_NONBLOCK`; a signal ends the sleep with `-ERESTARTSYS`. One call
+    /// gives at most the terminal's whole buffer. Bytes that cannot be copied
+    /// out are lost, as in Linux.
+    fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let me = current();
+        let mut stage = [0; N_TTY_BUF_SIZE];
+        let n = loop {
+            let ready = with_tty(|tty| {
+                if let Some(n) = tty.ldisc.read(&mut stage[..count.min(N_TTY_BUF_SIZE)]) {
+                    return Ok(Some(n));
+                }
+                if file.nonblock() {
+                    return Err(-EAGAIN);
+                }
+                tty.read_wait.add(&me)?;
+                // A plain store: `set_current_state` would take the run-queue
+                // lock.
+                me.set_state(TaskState::Interruptible);
+                Ok(None)
+            })??;
+            if let Some(n) = ready {
+                break n;
+            }
+            let slept = sleep_interruptible();
+            // Something else may have woken it.
+            with_tty(|tty| tty.read_wait.remove(&me))?;
+            slept.map_err(|_| -ERESTARTSYS)?;
+        };
+        copy_to_user(buf, &stage[..n]).map_err(|_| -EFAULT)?;
+        Ok(n)
     }
 
     /// Copies and prints `CHUNK` bytes at a time. A chunk that faults is
@@ -34,8 +191,14 @@ impl FileOps for ConsoleFile {
                 return if done > 0 { Ok(done) } else { Err(-EFAULT) };
             }
             console::write_bytes(&chunk[..n]);
+            // Where the cursor is now, for erasing a tab.
+            with_tty(|tty| tty.ldisc.note_output(&chunk[..n]))?;
             done += n;
         }
         Ok(count)
+    }
+
+    fn ioctl(&self, _: &File, cmd: u32, arg: u64) -> Result<i64, i64> {
+        tty_ioctl(cmd, arg)
     }
 }

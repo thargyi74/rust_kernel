@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The terminal (M6 plan, Task 16): lines and their editing, Ctrl-D, a line
+//! that is too long, raw mode, keys that come early, the `ioctl`s and
+//! nonblocking reads. It runs as PID 1 (`rdinit=/ttytest`), and somebody must
+//! type: `cargo xtask test` does it in the scenario `tty`, one answer for each
+//! `ttytest: ready N`. Each step prints `ttytest: <what> OK`, or
+//! `ttytest: FAIL step N`; then it powers the machine off. Linux counterpart:
+//! none (`tools/testing/selftests/tty` has a few checks).
+#![no_std]
+#![no_main]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code, dead_code)]
+#[path = "../sys.rs"]
+mod sys;
+
+use sys::{
+    AT_FDCWD, EAGAIN, EBADF, ECHO, EFAULT, ENOTTY, F_GETFL, F_SETFL, ICANON, ISIG, Line, O_NONBLOCK, O_RDONLY, TCGETS,
+    TCSETS, TCSETSF, TIOCSTI,
+};
+
+/// Below `TASK_SIZE`, past the program and far below the stack: no area
+/// holds it.
+const UNMAPPED: u64 = 0x50_0000;
+/// How many letters of a line the terminal keeps.
+const LONGEST: usize = 4095;
+/// How long step 6 lets keys come in before it looks.
+const EARLY_MS: u64 = 100;
+
+fn main(_: &sys::Args) -> i32 {
+    if let Err(step) = run() {
+        Line::new().push(b"ttytest: FAIL step ").num(u64::from(step)).push(b"\n").print();
+    }
+    let e = sys::reboot(sys::LINUX_REBOOT_MAGIC1, sys::LINUX_REBOOT_MAGIC2, sys::LINUX_REBOOT_CMD_POWER_OFF, 0);
+    Line::new().push(b"ttytest: FAIL: reboot gave ").int(e).push(b"\n").print();
+    1
+}
+
+fn run() -> Result<(), u8> {
+    let normal = sys::tcgets(0).map_err(|_| 0)?;
+    lines()?;
+    long_line()?;
+    raw_mode(&normal)?;
+    keys_typed_early(&normal)?;
+    ioctl_errors(&normal)?;
+    nonblocking()
+}
+
+fn ok(what: &[u8]) {
+    Line::new().push(b"ttytest: ").push(what).push(b" OK\n").print();
+}
+
+fn check(cond: bool, step: u8) -> Result<(), u8> {
+    if cond { Ok(()) } else { Err(step) }
+}
+
+/// Asks for the keys of step `what`.
+fn ready(what: &[u8]) {
+    Line::new().push(b"ttytest: ready ").push(what).push(b"\n").print();
+}
+
+/// One `read` from the terminal must give exactly `want`.
+fn read_gives(want: &[u8], step: u8) -> Result<(), u8> {
+    let mut buf = [0; 64];
+    let n = sys::read(0, &mut buf);
+    check(n == want.len() as i64 && buf[..want.len()] == *want, step)
+}
+
+/// Steps 1-3: a line comes whole, with its corrections made; Ctrl-D ends a
+/// read without a new line, and alone it is the end of the file.
+fn lines() -> Result<(), u8> {
+    ready(b"1");
+    read_gives(b"abc\n", 1)?;
+    ok(b"a line");
+    ready(b"2");
+    read_gives(b"abc\n", 2)?;
+    ok(b"erase");
+    ready(b"3");
+    read_gives(b"xy", 3)?;
+    ready(b"3b");
+    read_gives(b"", 3)?;
+    ok(b"Ctrl-D");
+    Ok(())
+}
+
+/// Step 4: of a line of 5,000 letters the first 4,095 are kept, and its end.
+/// The next line is a clean one.
+fn long_line() -> Result<(), u8> {
+    ready(b"4");
+    let mut buf = [0; 1000];
+    let mut done = 0;
+    while done <= LONGEST {
+        let n = usize::try_from(sys::read(0, &mut buf)).map_err(|_| 4)?;
+        check(n > 0 && done + n <= LONGEST + 1, 4)?;
+        for (i, &b) in buf[..n].iter().enumerate() {
+            let at = done + i;
+            // The same rule as `LONG_LINE` in `xtask/src/scenarios.rs`.
+            let want = if at == LONGEST { b'\n' } else { b'a' + (at % 26) as u8 };
+            check(b == want, 4)?;
+        }
+        done += n;
+    }
+    ready(b"4b");
+    read_gives(b"ok\n", 4)?;
+    ok(b"5,000 letters");
+    Ok(())
+}
+
+/// `termios` without the flags `off` in `c_lflag`, its fourth word.
+fn without(termios: &[u8; 36], off: u32) -> [u8; 36] {
+    let mut new = *termios;
+    for (byte, off) in new[12..16].iter_mut().zip(off.to_le_bytes()) {
+        *byte &= !off;
+    }
+    new
+}
+
+/// Step 5: one key is enough, and Ctrl-C is a byte like any other. The
+/// scenario checks that nothing is echoed.
+fn raw_mode(normal: &[u8; 36]) -> Result<(), u8> {
+    check(sys::tcsets(0, TCSETS, &without(normal, ICANON | ECHO | ISIG)) == 0, 5)?;
+    ready(b"5");
+    read_gives(b"q", 5)?;
+    ready(b"5b");
+    read_gives(b"\x03", 5)?;
+    ok(b"raw mode");
+    Ok(())
+}
+
+/// Step 6: half a line typed while the program is busy, in line mode, can be
+/// read once the terminal is in raw mode.
+fn keys_typed_early(normal: &[u8; 36]) -> Result<(), u8> {
+    check(sys::tcsets(0, TCSETS, normal) == 0, 6)?;
+    ready(b"6");
+    sys::spin_ms(EARLY_MS);
+    check(sys::tcsets(0, TCSETS, &without(normal, ICANON | ECHO)) == 0, 6)?;
+    // On a slow machine the last keys may still be on their way.
+    let mut buf = [0; 4];
+    let mut done = 0;
+    while done < buf.len() {
+        let n = sys::read(0, &mut buf[done..]);
+        check(n > 0, 6)?;
+        done += n as usize;
+    }
+    check(&buf == b"half", 6)?;
+    ok(b"keys typed early");
+    Ok(())
+}
+
+/// Step 7: requests that must fail, and settings that come back as they were
+/// written.
+fn ioctl_errors(normal: &[u8; 36]) -> Result<(), u8> {
+    // Refused before it looks at the address.
+    check(sys::ioctl_raw(0, TIOCSTI, UNMAPPED) == -ENOTTY, 7)?;
+    let file = sys::openat(AT_FDCWD, b"/etc/message\0", O_RDONLY, 0);
+    check(file == 3 && sys::tcgets(3) == Err(-ENOTTY), 7)?;
+    check(sys::close(3) == 0 && sys::tcgets(60) == Err(-EBADF), 7)?;
+    check(sys::ioctl_raw(0, TCGETS, UNMAPPED) == -EFAULT, 7)?;
+    check(sys::ioctl_raw(0, TCSETS, UNMAPPED) == -EFAULT, 7)?;
+    check(sys::window_size(0) == Ok([0; 8]), 7)?;
+    let raw = without(normal, ICANON | ECHO);
+    check(sys::tcgets(0) == Ok(raw), 7)?;
+    check(sys::tcsets(0, TCSETSF, normal) == 0 && sys::tcgets(0) == Ok(*normal), 7)?;
+    ok(b"ioctl errors");
+    Ok(())
+}
+
+/// Step 8.
+fn nonblocking() -> Result<(), u8> {
+    let flags = sys::fcntl(0, F_GETFL, 0);
+    check(flags >= 0 && sys::fcntl(0, F_SETFL, flags as u32 | O_NONBLOCK) == 0, 8)?;
+    let mut buf = [0; 8];
+    check(sys::read(0, &mut buf) == -EAGAIN, 8)?;
+    check(sys::fcntl(0, F_SETFL, flags as u32) == 0, 8)?;
+    ok(b"a nonblocking read gives -EAGAIN");
+    Ok(())
+}

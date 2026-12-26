@@ -9,11 +9,22 @@
 //! writes to the UART's physical address; once `paging_init` has turned
 //! the MMU on, it writes through the UART's `ioremap` address in `TTBR1`
 //! ([`remap`]).
+//!
+//! Input starts with [`init_rx`]. The UART's interrupt moves the bytes into
+//! a ring ([`rx_interrupt`]), and one thread takes them out ([`read_bytes`]),
+//! as Linux's `tty_buffer` stands between `pl011_int` and the line
+//! discipline.
 
 use crate::boot::BootFdt;
 use crate::drivers::pl011;
+use crate::irq::{local_irq_restore, local_irq_save};
+use crate::mm::MmuOn;
 use core::fmt;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use klib::drivers::serial::pl011::uart_intid;
 use klib::mm::addr::VirtAddr;
 
 /// The address console writes go to; 0 means no console yet. Only plain
@@ -24,6 +35,21 @@ static UART_BASE: AtomicUsize = AtomicUsize::new(0);
 /// device tree.
 static UART_PHYS: AtomicUsize = AtomicUsize::new(0);
 static UART_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// How many bytes the receive ring holds; a power of two, so that the
+/// counters may wrap.
+const RX_SIZE: usize = 1024;
+/// The receive ring. The byte with number `n` is at `n % RX_SIZE`; the bytes
+/// from number `RX_TAIL` up to `RX_HEAD` are in it.
+static RX: [AtomicU8; RX_SIZE] = [const { AtomicU8::new(0) }; RX_SIZE];
+/// How many bytes have come in. One writer, [`receive`], which runs with
+/// interrupts masked. Plain loads and stores, as everywhere here.
+static RX_HEAD: AtomicU32 = AtomicU32::new(0);
+/// How many bytes have been taken out. One writer, [`read_bytes`].
+static RX_TAIL: AtomicU32 = AtomicU32::new(0);
+/// The ring was full, so the receive interrupts are held back and the bytes
+/// wait in the UART. Written with interrupts masked.
+static RX_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Why [`init`] found no console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +103,84 @@ pub fn mmio_range() -> Option<(usize, usize)> {
         0 => None,
         base => Some((base, UART_SIZE.load(Relaxed))),
     }
+}
+
+/// Why [`init_rx`] could not turn the input on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxError {
+    /// [`init`] has not found a console.
+    NoConsole,
+    /// The UART's node names no interrupt.
+    NoInterrupt,
+}
+
+/// Turns on the console's input, and returns the INTID of its interrupt. The
+/// caller installs a handler for it that calls [`rx_interrupt`]. `_mmu` shows
+/// that the UART is mapped.
+pub fn init_rx(fdt: &BootFdt, _mmu: &MmuOn) -> Result<u32, RxError> {
+    let base = UART_BASE.load(Relaxed);
+    let node = fdt.chosen_stdout().filter(|_| base != 0).ok_or(RxError::NoConsole)?;
+    let intid = uart_intid(&node).ok_or(RxError::NoInterrupt)?;
+    pl011::enable_rx(base);
+    Ok(intid)
+}
+
+/// The UART's interrupt (`pl011_int`, `amba-pl011.c:1667-1705`): moves what
+/// has come in to the ring. Returns whether there are new bytes for
+/// [`read_bytes`].
+pub fn rx_interrupt() -> bool {
+    let base = UART_BASE.load(Relaxed);
+    base != 0 && pl011::ack_rx(base) && receive(base)
+}
+
+/// Moves bytes from the UART to the ring until the UART has no more
+/// (`pl011_fifo_to_tty`, `amba-pl011.c:377-424`), or the ring is full: then
+/// the rest waits in the UART, and its interrupts are held back until
+/// [`read_bytes`] has made room (Linux throttles the port:
+/// `tty_throttle_safe`). A sender that does not wait then loses bytes in the
+/// UART. Runs with interrupts masked. Returns whether it moved any.
+fn receive(base: usize) -> bool {
+    let mut any = false;
+    loop {
+        let head = RX_HEAD.load(Relaxed);
+        if head.wrapping_sub(RX_TAIL.load(Acquire)) as usize >= RX_SIZE {
+            RX_PAUSED.store(true, Relaxed);
+            pl011::set_rx_interrupts(base, false);
+            return any;
+        }
+        if !pl011::rx_ready(base) {
+            break;
+        }
+        if let Some(byte) = pl011::take(base) {
+            RX[head as usize % RX_SIZE].store(byte, Relaxed);
+            RX_HEAD.store(head.wrapping_add(1), Release);
+            any = true;
+        }
+    }
+    if RX_PAUSED.load(Relaxed) {
+        RX_PAUSED.store(false, Relaxed);
+        pl011::set_rx_interrupts(base, true);
+    }
+    any
+}
+
+/// Takes the oldest bytes out of the receive ring, as many as fit into
+/// `buf`; returns how many. Only one thread may call it. After a 0 the next
+/// byte raises the interrupt.
+pub fn read_bytes(buf: &mut [u8]) -> usize {
+    let tail = RX_TAIL.load(Relaxed);
+    let there = RX_HEAD.load(Acquire).wrapping_sub(tail) as usize;
+    let n = there.min(buf.len());
+    for (i, byte) in buf[..n].iter_mut().enumerate() {
+        *byte = RX[tail.wrapping_add(i as u32) as usize % RX_SIZE].load(Relaxed);
+    }
+    RX_TAIL.store(tail.wrapping_add(n as u32), Release);
+    if n > 0 && RX_PAUSED.load(Relaxed) {
+        let flags = local_irq_save();
+        receive(UART_BASE.load(Relaxed));
+        local_irq_restore(flags);
+    }
+    n
 }
 
 /// Writes `s` to the console without any formatting machinery. Drops it if

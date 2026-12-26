@@ -22,10 +22,11 @@ use core::sync::atomic::AtomicU32;
 /// `:165-176`; `getcwd`, `chdir`, `getdents64`, `newfstatat` and `fstat` at
 /// `:29`, `:67`, `:79`, `:102`, `:104`; `fcntl`, `sendfile`, `writev`,
 /// `sync`, `set_tid_address`, `uname` and `getuid` at `:38`, `:91`, `:85`,
-/// `:105`, `:123`, `:197`, `:215`).
+/// `:105`, `:123`, `:197`, `:215`; `ioctl` at `:42`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_FCNTL: u64 = 25;
+const NR_IOCTL: u64 = 29;
 const NR_UNLINKAT: u64 = 35;
 const NR_CHDIR: u64 = 49;
 const NR_OPENAT: u64 = 56;
@@ -81,6 +82,7 @@ pub const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
 pub const EMFILE: i64 = 24;
+pub const ENOTTY: i64 = 25;
 pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
 pub const EPIPE: i64 = 32;
@@ -121,6 +123,18 @@ pub const F_GETFL: u32 = 3;
 pub const F_SETFL: u32 = 4;
 pub const F_DUPFD_CLOEXEC: u32 = 1030;
 pub const FD_CLOEXEC: u32 = 1;
+
+/// The terminal's `ioctl`s (`asm-generic/ioctls.h:20-40`). `TIOCSTI`, which
+/// types into a terminal, is one that the kernel must refuse.
+pub const TCGETS: u32 = 0x5401;
+pub const TCSETS: u32 = 0x5402;
+pub const TCSETSF: u32 = 0x5404;
+pub const TIOCSTI: u32 = 0x5412;
+pub const TIOCGWINSZ: u32 = 0x5413;
+/// Flags in `c_lflag` (`asm-generic/termbits.h:127-131`).
+pub const ISIG: u32 = 1;
+pub const ICANON: u32 = 2;
+pub const ECHO: u32 = 8;
 
 /// `mmap`'s rights and flags (`asm-generic/mman-common.h:10-31`,
 /// `linux/mman.h:17-18`).
@@ -765,6 +779,39 @@ pub fn dup3(old: u32, new: u32, flags: u32) -> i64 {
 /// `fcntl(fd, cmd, arg)`: what the command gives, or a negative errno.
 pub fn fcntl(fd: u32, cmd: u32, arg: u32) -> i64 {
     syscall3(NR_FCNTL, fd as u64, cmd as u64, arg as u64)
+}
+
+/// `ioctl(fd, cmd, arg)`: what the request gives, or a negative errno. `arg`
+/// may be any address, also a bad one, but not that of a Rust object: use
+/// [`tcgets`], [`tcsets`] and [`window_size`] for those.
+pub fn ioctl_raw(fd: u32, cmd: u32, arg: u64) -> i64 {
+    syscall3(NR_IOCTL, fd as u64, cmd as u64, arg)
+}
+
+/// The settings of the terminal `fd`, a `struct termios` of 36 bytes, or a
+/// negative errno.
+pub fn tcgets(fd: u32) -> Result<[u8; 36], i64> {
+    let mut termios = [0; 36];
+    match ioctl_raw(fd, TCGETS, termios.as_mut_ptr() as u64) {
+        0 => Ok(termios),
+        e => Err(e),
+    }
+}
+
+/// Changes the settings of the terminal `fd`; `cmd` is `TCSETS` or a relative
+/// of it. 0, or a negative errno.
+pub fn tcsets(fd: u32, cmd: u32, termios: &[u8; 36]) -> i64 {
+    ioctl_raw(fd, cmd, termios.as_ptr() as u64)
+}
+
+/// The window size of the terminal `fd`, a `struct winsize` of 8 bytes, or a
+/// negative errno.
+pub fn window_size(fd: u32) -> Result<[u8; 8], i64> {
+    let mut size = [0xff; 8];
+    match ioctl_raw(fd, TIOCGWINSZ, size.as_mut_ptr() as u64) {
+        0 => Ok(size),
+        e => Err(e),
+    }
 }
 
 /// `writev(fd, pieces)`: the bytes written, or a negative errno. A piece is

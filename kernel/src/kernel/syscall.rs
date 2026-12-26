@@ -8,6 +8,7 @@ use crate::fs::dcache::sys_getcwd;
 use crate::fs::exec::sys_execve;
 use crate::fs::fcntl::sys_fcntl;
 use crate::fs::file::sys_dup3;
+use crate::fs::ioctl::sys_ioctl;
 use crate::fs::namei::sys_unlinkat;
 use crate::fs::open::{sys_chdir, sys_close, sys_openat};
 use crate::fs::pipe::sys_pipe2;
@@ -80,6 +81,7 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::SchedYield => sys_sched_yield(),
         Syscall::Reboot { magic1, magic2, cmd, arg } => sys_reboot(magic1, magic2, cmd, arg),
         Syscall::Fcntl { fd, cmd, arg } => sys_fcntl(fd, cmd, arg),
+        Syscall::Ioctl { fd, cmd, arg } => sys_ioctl(fd, cmd, arg),
         Syscall::Writev { fd, vec, vlen } => sys_writev(fd, vec, vlen),
         Syscall::Uname { name } => sys_uname(name),
         Syscall::Sync => sys_sync(),

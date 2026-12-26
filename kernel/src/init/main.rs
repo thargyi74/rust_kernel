@@ -2,6 +2,7 @@
 //! Linux counterpart: `init/main.c`.
 
 use crate::drivers::firmware::psci::psci_dt_init;
+use crate::drivers::tty::tty_io::{start_ttyd, tty_init};
 use crate::kernel::entry::exit_to_user_mode_loop;
 use crate::kernel::irq::irq_selftest;
 use crate::kernel::sched::core::{current, sched_init};
@@ -125,6 +126,9 @@ pub fn start_kernel(info: BootInfo) -> ! {
     foundation::irq::init(&mmu).unwrap_or_else(|e| panic!("init_IRQ: {:?}", e));
     irq_selftest();
     time_init(&fdt);
+    // Linux: `tty_init` and the UART's driver are initcalls, much later. Keys
+    // wait in a ring until `kernel_init` starts the terminal's thread.
+    tty_init(&fdt, &mmu);
     // As in Linux (`init/main.c:1117-1118`), interrupts stay on from here.
     foundation::irq::local_irq_enable();
     tick_selftest();
@@ -187,7 +191,7 @@ fn boot_params(fdt: &BootFdt) -> BootParams {
 /// `kernel_init` as PID 1, the first task ever made, then become the idle
 /// task. The boot stack's use is final here: idle needs little more.
 pub fn rest_init() -> ! {
-    let pid = kernel_thread(kernel_init, 0, "init").unwrap_or_else(|e| panic!("rest_init: kernel_init: {e}"));
+    let pid = kernel_thread(kernel_init, 0, "init", 0).unwrap_or_else(|e| panic!("rest_init: kernel_init: {e}"));
     if pid != INIT_PID {
         panic!("rest_init: kernel_init got PID {pid}, not {INIT_PID}");
     }
@@ -208,6 +212,7 @@ fn kernel_init(_: usize) {
     path_walk_selftest();
     console_on_rootfs();
     exit_wait_selftest();
+    start_ttyd();
     leak_selftest();
     // After the leak test, so its two threads are not counted as children
     // of the forktest runs.

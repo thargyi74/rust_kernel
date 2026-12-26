@@ -7,8 +7,8 @@
 
 use crate::uapi::unistd::{
     NR_BRK, NR_CHDIR, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_FCNTL, NR_FSTAT, NR_GETCWD,
-    NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPID, NR_GETPPID, NR_GETUID, NR_KILL, NR_MMAP, NR_MUNMAP,
-    NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN,
+    NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPID, NR_GETPPID, NR_GETUID, NR_IOCTL, NR_KILL, NR_MMAP,
+    NR_MUNMAP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN,
     NR_RT_SIGSUSPEND, NR_SCHED_YIELD, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
     NR_WRITEV,
 };
@@ -96,6 +96,9 @@ pub enum Syscall {
     /// `fcntl(unsigned int fd, unsigned int cmd, unsigned long arg)`
     /// (`fs/fcntl.c:590`).
     Fcntl { fd: u32, cmd: u32, arg: u64 },
+    /// `ioctl(unsigned int fd, unsigned int cmd, unsigned long arg)`
+    /// (`fs/ioctl.c:583`).
+    Ioctl { fd: u32, cmd: u32, arg: u64 },
     /// `writev(unsigned long fd, const struct iovec __user *vec, unsigned
     /// long vlen)` (`fs/read_write.c:1169`). A file descriptor has 32 bits.
     Writev { fd: u32, vec: u64, vlen: u64 },
@@ -166,6 +169,7 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_RT_SIGRETURN => Syscall::RtSigreturn,
         NR_REBOOT => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
         NR_FCNTL => Syscall::Fcntl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
+        NR_IOCTL => Syscall::Ioctl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
         NR_WRITEV => Syscall::Writev { fd: args[0] as u32, vec: args[1], vlen: args[2] },
         NR_SYNC => Syscall::Sync,
         NR_SET_TID_ADDRESS => Syscall::SetTidAddress { tidptr: args[0] },
@@ -334,6 +338,15 @@ mod tests {
         assert_eq!(
             decode(133, [0x7f_0000_1000, HIGH | 8, 9, 9, 9, 9]),
             Syscall::RtSigsuspend { unewset: 0x7f_0000_1000, size: HIGH | 8 }
+        );
+    }
+
+    #[test]
+    fn decode_ioctl() {
+        // musl passes the request as an `int`: the high half says nothing.
+        assert_eq!(
+            decode(29, [0x1_0000_0000, 0xffff_ffff_0000_5401, 0x7f_0000_1000, 9, 9, 9]),
+            Syscall::Ioctl { fd: 0, cmd: 0x5401, arg: 0x7f_0000_1000 }
         );
     }
 

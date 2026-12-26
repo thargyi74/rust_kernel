@@ -17,6 +17,7 @@
 //! happens differs from Linux. A wake-up never preempts a fair task
 //! (Decision 17): it sets `NEED_RESCHED` only when idle runs.
 
+use crate::kernel::softirq;
 use crate::kernel::task::{Task, TaskState};
 use crate::time::sched_clock;
 use alloc::sync::Arc;
@@ -120,6 +121,12 @@ pub fn sched_tick() {
     }
 }
 
+/// Asks the running task to call `schedule()` soon (Linux
+/// `set_need_resched_current`). For interrupt handlers too: it takes no lock.
+pub fn set_need_resched() {
+    NEED_RESCHED.store(true, Relaxed);
+}
+
 /// Whether the running task should call `schedule()`.
 pub fn need_resched() -> bool {
     NEED_RESCHED.load(Relaxed)
@@ -135,11 +142,14 @@ pub fn cond_resched() {
 /// Picks the next task and switches to it (Linux `__schedule`,
 /// `core.c:7111-7292`). The running task is charged first; if it is no
 /// longer `Running`, it leaves the queue. Returns when this task runs
-/// again, or at once if it is still the best pick.
+/// again, or at once if it is still the best pick. Before that it does what
+/// interrupt handlers have left for later, so a task that this wakes can be
+/// the one it picks.
 ///
 /// No `SpinLock` may be held by the caller: the switch may run any task.
 pub fn schedule() {
     let flags = local_irq_save();
+    softirq::run_pending();
     let mut guard = RQ.lock_irqsave();
     let Some(rq) = guard.as_mut() else {
         panic!("schedule before sched_init");

@@ -236,11 +236,17 @@ impl NTty {
         if !self.termios.l(ECHO) {
             return;
         }
-        // The width of a tab depends on everything in front of it.
+        // The width of a tab depends on what is in front of it, back to the
+        // tab before: that one ended at a multiple of 8. Looking no further
+        // keeps the erasing of a line full of tabs short.
         let echoctl = self.termios.l(ECHOCTL);
         let column = if c == b'\t' {
-            let line = (self.canon_head..self.read_head).map(|at| self.buf[index(at)]);
-            line.fold(self.canon_column % 8, |column, c| column + width(c, column, echoctl))
+            let mut line = self.canon_head..self.read_head;
+            let mut column = self.canon_column % 8;
+            if let Some(tab) = line.clone().rev().find(|&at| self.buf[index(at)] == b'\t') {
+                (line.start, column) = (tab + 1, 0);
+            }
+            line.fold(column, |column, at| column + width(self.buf[index(at)], column, echoctl))
         } else {
             0
         };
@@ -557,6 +563,17 @@ mod tests {
         // Without `ECHOCTL` a control character takes no column.
         lflag(&mut t, ECHOCTL, 0);
         assert_eq!(echo(&mut t, b"\x01\x7f"), "\x01");
+    }
+
+    #[test]
+    fn a_tab_is_measured_from_the_one_before() {
+        let mut t = tty();
+        t.note_output(b"123");
+        // From column 3: "a" to 4, a tab to 8, "^A" to 10, a tab to 16, "b".
+        assert_eq!(echo(&mut t, b"a\t\x01\tb"), "a\t^A\tb");
+        for width in [1, 6, 2, 4, 1] {
+            assert_eq!(echo(&mut t, b"\x7f"), RUBOUT.repeat(width));
+        }
     }
 
     #[test]

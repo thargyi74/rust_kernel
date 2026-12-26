@@ -89,7 +89,7 @@ pub fn sched_selftest() {
     SPIN_START.store(jiffies(), Relaxed);
     let mut pids = [0; 2];
     for (i, name) in ["sched-a", "sched-b"].into_iter().enumerate() {
-        pids[i] = kernel_thread(spin, i, name).unwrap_or_else(|e| panic!("scheduler self-test: {name}: {e}"));
+        pids[i] = kernel_thread(spin, i, name, current().pid).unwrap_or_else(|e| panic!("scheduler self-test: {name}: {e}"));
     }
     for _ in pids {
         match kernel_wait(WaitFor::Any) {
@@ -123,7 +123,7 @@ static ORPHAN_PID: AtomicU32 = AtomicU32::new(0);
 /// exits with 7. PID 1 reaps all four with `kernel_wait` until `-ECHILD`.
 pub fn exit_wait_selftest() {
     let start = |f: fn(usize), code: usize, name: &str| -> Pid {
-        kernel_thread(f, code, name).unwrap_or_else(|e| panic!("exit/wait self-test: {name}: {e}"))
+        kernel_thread(f, code, name, current().pid).unwrap_or_else(|e| panic!("exit/wait self-test: {name}: {e}"))
     };
     let a = start(exit_with, 3, "exit-a");
     let b = start(exit_with, 5, "exit-b");
@@ -152,7 +152,7 @@ fn exit_with(code: usize) {
 
 /// Starts the orphan, then exits with `code`.
 fn exit_parent(code: usize) {
-    let d = kernel_thread(orphan, 7, "exit-d").unwrap_or_else(|e| panic!("exit/wait self-test: exit-d: {e}"));
+    let d = kernel_thread(orphan, 7, "exit-d", current().pid).unwrap_or_else(|e| panic!("exit/wait self-test: exit-d: {e}"));
     ORPHAN_PID.store(d, Relaxed);
     do_exit(exit_status(code as i32))
 }

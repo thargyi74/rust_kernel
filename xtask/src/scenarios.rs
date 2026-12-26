@@ -21,6 +21,18 @@ pub struct Scenario {
     pub timeout: Duration,
 }
 
+/// 5,000 letters and a new line: more than the terminal keeps of one line.
+/// `ttytest` step 4 knows the rule for the letters.
+const LONG_LINE: [u8; 5001] = {
+    let mut line = [b'\n'; 5001];
+    let mut i = 0;
+    while i < 5000 {
+        line[i] = b'a' + (i % 26) as u8;
+        i += 1;
+    }
+    line
+};
+
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "boot",
@@ -79,7 +91,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "hello: write to fd 3 gives -EBADF",
                 "hello: write from an unmapped address gives -EFAULT",
                 "hello: write running off a mapped page gives -EFAULT",
-                "hello: read from the console gives -EIO, a zero-length read 0",
+                "hello: a zero-length read from the console gives 0",
                 "hello: close of fd 3 gives -EBADF",
                 "hello: a zero-length write from a kernel address gives -EFAULT",
                 "hello: .data and .bss work",
@@ -537,6 +549,44 @@ pub const SCENARIOS: &[Scenario] = &[
             ],
             must_contain_anywhere: &[],
             must_not_contain: &["Kernel panic", "pie: FAIL", "Hello from EL0!"],
+        },
+        timeout: Duration::from_secs(60),
+    },
+    Scenario {
+        // Somebody types: `ttytest`, as PID 1, asks for each answer.
+        name: "tty",
+        features: &[],
+        machine: "virt",
+        cmdline: "rdinit=/ttytest",
+        script: &[
+            Step { wait: "ttytest: ready 1", send: b"abc\r" },
+            Step { wait: "ttytest: ready 2", send: b"abX\x7fc\r" },
+            Step { wait: "ttytest: ready 3", send: b"xy\x04" },
+            Step { wait: "ttytest: ready 3b", send: b"\x04" },
+            Step { wait: "ttytest: ready 4", send: &LONG_LINE },
+            Step { wait: "ttytest: ready 4b", send: b"ok\r" },
+            Step { wait: "ttytest: ready 5", send: b"q" },
+            Step { wait: "ttytest: ready 5b", send: b"\x03" },
+            Step { wait: "ttytest: ready 6", send: b"half" },
+        ],
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/ttytest",
+                // The echo, on its own line, and then the answer.
+                "ttytest: ready 1\nabc\nttytest: a line OK",
+                "ttytest: ready 2\nabX\x08 \x08c\nttytest: erase OK",
+                // A Ctrl-D is not shown.
+                "ttytest: ready 3\nxyttytest: ready 3b\nttytest: Ctrl-D OK",
+                "ttytest: 5,000 letters OK",
+                // No echo in raw mode.
+                "ttytest: ready 5\nttytest: ready 5b\nttytest: raw mode OK",
+                "ttytest: keys typed early OK",
+                "ttytest: ioctl errors OK",
+                "ttytest: a nonblocking read gives -EAGAIN OK",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            must_not_contain: &["Kernel panic", "ttytest: FAIL"],
         },
         timeout: Duration::from_secs(60),
     },

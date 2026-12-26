@@ -429,7 +429,7 @@ fn file_information() -> Result<(), u8> {
 }
 
 /// What `/` holds (`xtask/src/initramfs.rs`), after `.` and `..`.
-const ROOT_NAMES: [&[u8]; 20] = [
+const ROOT_NAMES: [&[u8]; 21] = [
     b".",
     b"..",
     b"dev",
@@ -449,6 +449,7 @@ const ROOT_NAMES: [&[u8]; 20] = [
     b"pie",
     b"vforktest",
     b"sigtest",
+    b"ttytest",
     b"junk",
 ];
 

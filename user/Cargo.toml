@@ -75,3 +75,8 @@ bench = false
 name = "sigtest"
 test = false
 bench = false
+
+[[bin]]
+name = "ttytest"
+test = false
+bench = false

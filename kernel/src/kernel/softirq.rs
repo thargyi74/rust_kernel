@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Work that an interrupt handler leaves for later, because it may take no
+//! lock and wake nobody. Linux counterpart: `kernel/softirq.c`
+//! (`raise_softirq` at `:813`, `handle_softirqs` at `:602`), much simpler:
+//! `schedule()` does the work, and a handler asks for a `schedule()`. That
+//! comes at the latest on the way back to user mode, or in the idle loop.
+
+use crate::drivers::tty::tty_io::wake_ttyd;
+use crate::kernel::sched::core::set_need_resched;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// What can be left for later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Softirq {
+    /// Keys have come in for the terminal's thread.
+    Tty,
+}
+
+/// Every kind, in the order they run.
+const ALL: [Softirq; 1] = [Softirq::Tty];
+
+/// Which kinds are waiting. Plain loads and stores, with IRQs masked.
+static PENDING: [AtomicBool; ALL.len()] = [const { AtomicBool::new(false) }; ALL.len()];
+
+/// Leaves `s` for the next `schedule()`, and asks for one. For interrupt
+/// handlers: it takes no lock.
+pub fn raise(s: Softirq) {
+    PENDING[s as usize].store(true, Relaxed);
+    set_need_resched();
+}
+
+/// Does the waiting work. Only `schedule()` calls it, with IRQs masked and
+/// no lock held. It must not sleep, and what it takes long for keeps the
+/// interrupts waiting.
+pub fn run_pending() {
+    for s in ALL {
+        let pending = &PENDING[s as usize];
+        if pending.load(Relaxed) {
+            pending.store(false, Relaxed);
+            match s {
+                Softirq::Tty => wake_ttyd(),
+            }
+        }
+    }
+}

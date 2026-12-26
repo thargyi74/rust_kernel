@@ -11,7 +11,7 @@
 mod sys;
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use sys::{EBADF, EFAULT, EIO, ENOSYS, Line};
+use sys::{EBADF, EFAULT, ENOSYS, Line};
 
 /// How long to spin at the end, so timer interrupts arrive while we run
 /// at EL0.
@@ -68,12 +68,11 @@ fn main(args: &sys::Args) -> i32 {
         return fail(6);
     }
     sys::write(1, b"hello: write running off a mapped page gives -EFAULT\n");
-    // The console has no input yet; and fd 3 is not open.
-    let mut buf = [0u8; 1];
-    if sys::read(0, &mut buf) != -EIO || sys::read(0, &mut buf[..0]) != 0 {
+    // A read of nothing does not wait for a key. `ttytest` has the others.
+    if sys::read(0, &mut []) != 0 {
         return fail(8);
     }
-    sys::write(1, b"hello: read from the console gives -EIO, a zero-length read 0\n");
+    sys::write(1, b"hello: a zero-length read from the console gives 0\n");
     if sys::close(3) != -EBADF {
         return fail(9);
     }

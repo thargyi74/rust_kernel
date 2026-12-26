@@ -5,6 +5,7 @@
 
 pub mod clocksource;
 pub mod irqchip;
+pub mod serial;
 pub mod tty;
 
 use crate::fdt::{Fdt, Node};

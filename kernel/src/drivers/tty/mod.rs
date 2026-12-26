@@ -2,3 +2,4 @@
 //! Terminals. Linux counterpart: `drivers/tty/`.
 
 pub mod tty_io;
+pub mod tty_ioctl;

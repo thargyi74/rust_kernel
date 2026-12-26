@@ -7,6 +7,7 @@
 use crate::fs::exec::kernel_execve;
 use crate::init::main::{ENVP_INIT, console_on_rootfs};
 use crate::kernel::exit::{do_exit, kernel_wait};
+use crate::kernel::sched::core::current;
 use crate::kernel::sched::kernel_thread;
 use crate::kernel::task::Pid;
 use alloc::collections::BTreeMap;
@@ -40,7 +41,7 @@ pub fn call_usermodehelper(path: &'static [u8], argv: &'static [&'static [u8]]) 
         p.requests.insert(key, Request { path, argv });
         key
     };
-    let pid = match kernel_thread(call_usermodehelper_exec_async, key, "kworker/umh") {
+    let pid = match kernel_thread(call_usermodehelper_exec_async, key, "kworker/umh", current().pid) {
         Ok(pid) => pid,
         Err(e) => {
             PENDING.lock().requests.remove(&key);

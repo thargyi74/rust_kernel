@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use foundation::sync::SpinLock;
 use foundation::uaccess::UserPtr;
 use klib::fs::open::OpenFlags;
-use klib::uapi::errno::ENFILE;
+use klib::uapi::errno::{ENFILE, ENOTTY};
 use klib::uapi::fcntl::{O_APPEND, O_LARGEFILE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
 
 /// The most open files in the whole system (Linux `files_stat.max_files`).
@@ -39,6 +39,12 @@ pub trait FileOps: Send + Sync {
     /// Empty `bytes` write nothing, so a caller can ask with them.
     fn write_record(&self, _: &File, _: &[u8]) -> Option<Result<usize, i64>> {
         None
+    }
+
+    /// Request `cmd` with argument `arg`, which may be an address: the call's
+    /// result, or `-ENOTTY` if this file does not know `cmd`.
+    fn ioctl(&self, _: &File, _cmd: u32, _arg: u64) -> Result<i64, i64> {
+        Err(-ENOTTY)
     }
 }
 
