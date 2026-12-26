@@ -21,8 +21,10 @@ pub fn archive(user_dir: &Path) -> Result<Vec<u8>, String> {
     let mut w = Writer::new();
     w.dir("dev", 0o755);
     w.char_dev("dev/console", 0o600, 5, 1);
+    w.char_dev("dev/null", 0o666, 1, 3);
     w.dir("etc", 0o755);
     w.file("etc/message", 0o644, &message());
+    w.linked_file(&["etc/link-a", "etc/link-b"], 0o644, b"linked\n");
     w.dir("tmp", 0o1777);
     for name in crate::USER_PROGRAMS {
         let path = user_dir.join(name);
@@ -90,8 +92,11 @@ mod tests {
         let mut want = vec![
             ("dev".to_string(), 0o040_755),
             ("dev/console".to_string(), 0o020_600),
+            ("dev/null".to_string(), 0o020_666),
             ("etc".to_string(), 0o040_755),
             ("etc/message".to_string(), 0o100_644),
+            ("etc/link-a".to_string(), 0o100_644),
+            ("etc/link-b".to_string(), 0o100_644),
             ("tmp".to_string(), 0o041_777),
         ];
         want.extend(crate::USER_PROGRAMS.iter().map(|name| (name.to_string(), 0o100_755)));
@@ -99,8 +104,11 @@ mod tests {
         assert_eq!(seen, want);
 
         assert_eq!((found[1].rdev_major, found[1].rdev_minor), (5, 1));
-        assert_eq!(found[3].data, message());
-        assert_eq!(found[5].data, b"elf of init");
+        assert_eq!((found[2].rdev_major, found[2].rdev_minor), (1, 3));
+        assert_eq!(found[4].data, message());
+        assert_eq!((found[5].data, found[6].data), (&b"linked\n"[..], &b""[..]));
+        assert_eq!((found[5].ino, found[5].nlink), (found[6].ino, 2));
+        assert_eq!(found[8].data, b"elf of init");
         assert_eq!(found.last().unwrap().data, b"#!/bin/not-elf\n");
     }
 

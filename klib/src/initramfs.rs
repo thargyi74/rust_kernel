@@ -194,14 +194,19 @@ const PERM_BITS: u32 = 0o7777;
 /// The console's major (`TTYAUX_MAJOR`, `uapi/linux/major.h:19`) and minor
 /// number.
 const CONSOLE_DEV: (u32, u32) = (5, 1);
+/// The null device's (`MEM_MAJOR`, `uapi/linux/major.h:12`;
+/// `drivers/char/mem.c:697`).
+const NULL_DEV: (u32, u32) = (1, 3);
 
 /// What an entry makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind<'a> {
     Dir,
     File(&'a [u8]),
-    /// `dev/console`, the one device.
+    /// `dev/console`.
     Console,
+    /// `dev/null`, the only other device.
+    Null,
     /// One more name of a file: its index in `validate`'s result.
     Link(usize),
 }
@@ -258,7 +263,7 @@ impl fmt::Display for UnpackError {
 /// Checks every entry of `archive` and says what it makes, in order. Each
 /// entry's parent comes before it. Stricter than Linux, which makes what
 /// it can and skips the rest (`do_name`, `initramfs.c:370-425`): only
-/// directories, regular files and the console.
+/// directories, regular files, the console and the null device.
 ///
 /// A file with several names has one entry for each. They have the same
 /// inode number, and the first one holds the data (`maybe_link`,
@@ -344,6 +349,7 @@ fn check_entry<'a>(before: &[Node<'a>], entry: &Entry<'a>) -> Result<Node<'a>, U
         S_IFDIR | S_IFCHR if !entry.data.is_empty() => return Err(UnpackError::BodyOnNonFile { offset }),
         S_IFDIR => NodeKind::Dir,
         S_IFCHR if path == b"dev/console" && (entry.rdev_major, entry.rdev_minor) == CONSOLE_DEV => NodeKind::Console,
+        S_IFCHR if path == b"dev/null" && (entry.rdev_major, entry.rdev_minor) == NULL_DEV => NodeKind::Null,
         S_IFCHR => return Err(UnpackError::BadDevice { offset }),
         _ => return Err(UnpackError::Unsupported { offset, mode }),
     };
@@ -715,6 +721,18 @@ mod tests {
         refuses(&[], Raw::new("etc", DIR, b"1"), |offset| UnpackError::BodyOnNonFile { offset });
         let console = Raw { data: b"1".to_vec(), ..device("dev/console", 5, 1).set(FILESIZE, 1) };
         refuses(&[dir("dev")], console, |offset| UnpackError::BodyOnNonFile { offset });
+    }
+
+    #[test]
+    fn dev_null_is_accepted_and_other_devices_are_not() {
+        let a = archive(&[dir("dev"), device("dev/console", 5, 1), device("dev/null", 1, 3)]);
+        let kinds: Vec<_> = validate(&a).unwrap().iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, [NodeKind::Dir, NodeKind::Console, NodeKind::Null]);
+        for (name, major, minor) in
+            [("dev/null", 1, 5), ("dev/null", 3, 1), ("dev/null", 5, 1), ("dev/console", 1, 3), ("dev/zero", 1, 3), ("null", 1, 3)]
+        {
+            refuses(&[dir("dev")], device(name, major, minor), |offset| UnpackError::BadDevice { offset });
+        }
     }
 
     #[test]

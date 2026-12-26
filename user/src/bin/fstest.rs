@@ -3,11 +3,11 @@
 //! Linux gives for them, what `fork` and `execve` do with fds, and scratch
 //! files in `/tmp` with `unlinkat` (M5 plan, Tasks 8-10); `newfstatat`,
 //! `getdents64`, `chdir` and `getcwd` (M6 plan, Task 13); `fcntl`, `O_APPEND`,
-//! `writev` and the small calls (Task 14). Each step prints
-//! `fstest: <what> OK`, or `fstest: FAIL step N` and returns N. With
-//! `argv[1] == "quiet"` it prints only failures. It must start with only
-//! fds 0-2 open. Linux counterpart: none (`tools/testing/selftests` has
-//! similar checks).
+//! `writev` and the small calls (Task 14); hard links and `/dev/null`
+//! (Task 18). Each step prints `fstest: <what> OK`, or `fstest: FAIL step N`
+//! and returns N. With `argv[1] == "quiet"` it prints only failures. It must
+//! start with only fds 0-2 open. Linux counterpart: none
+//! (`tools/testing/selftests` has similar checks).
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
@@ -95,7 +95,8 @@ fn run() -> Result<(), u8> {
     working_directory()?;
     fcntl_commands()?;
     appending()?;
-    small_calls()
+    small_calls()?;
+    links_and_null()
 }
 
 /// Steps 1-4. They leave fd 3 inside the message and fd 4 at its end.
@@ -645,5 +646,43 @@ fn small_calls() -> Result<(), u8> {
         check(sys::syscall3(sys::NR_SENDFILE, 0, 0, 0) == -ENOSYS, 25)?;
     }
     ok(b"writev, uname, ids");
+    Ok(())
+}
+
+/// Steps 26 and 27. They end with only fds 0-2 open.
+fn links_and_null() -> Result<(), u8> {
+    const LINKS: [&[u8]; 2] = [b"/etc/link-a\0", b"/etc/link-b\0"];
+    let link = stat(LINKS[0]).map_err(|_| 26)?;
+    check(link.mode == 0o100_644 && link.nlink == 2 && link.size == 7, 26)?;
+    check(stat(LINKS[1]) == Ok(link) && stat(MESSAGE).is_ok_and(|m| m.ino != link.ino), 26)?;
+    for name in LINKS {
+        check(open(name, O_RDONLY) == 3 && gives(3, b"linked\n") && sys::close(3) == 0, 26)?;
+    }
+    // `/etc` lists both names, with one inode number.
+    let mut buf = [0u8; 256];
+    check(open(b"/etc\0", O_DIRECTORY) == 3, 26)?;
+    let n = sys::getdents64(3, &mut buf);
+    check((1..=256).contains(&n) && sys::getdents64(3, &mut [0u8; 256]) == 0 && sys::close(3) == 0, 26)?;
+    let mut rest = &buf[..n as usize];
+    let mut names = 0;
+    while !rest.is_empty() {
+        let (entry, after) = split_entry(rest).ok_or(26)?;
+        rest = after;
+        let linked = entry.name == b"link-a" || entry.name == b"link-b";
+        check(linked == (entry.ino == link.ino), 26)?;
+        names += u32::from(linked);
+    }
+    check(names == 2, 26)?;
+    ok(b"two names, one file");
+
+    let null = stat(b"/dev/null\0").map_err(|_| 27)?;
+    check(null.mode == 0o020_666 && null.rdev == 0x103 && null.nlink == 1, 27)?;
+    // As a shell opens it for `> /dev/null`.
+    check(create(b"/dev/null\0", O_RDWR | O_TRUNC) == 3, 27)?;
+    check(sys::write(3, b"0123456789") == 10 && sys::read(3, &mut [0u8; 4]) == 0, 27)?;
+    // It never looks at the bytes, but they must be in user space.
+    check(sys::write_raw(3, UNMAPPED, 10) == 10 && sys::write_raw(3, u64::MAX - 5, 10) == -EFAULT, 27)?;
+    check(sys::close(3) == 0, 27)?;
+    ok(b"/dev/null");
     Ok(())
 }

@@ -42,6 +42,14 @@ pub fn path_walk_selftest() {
         matches!(find("/dev/console").kind, InodeKind::CharDev { major: 5, minor: 1 }),
         "path walk self-test: /dev/console is not device 5:1"
     );
+    assert!(
+        matches!(find("/dev/null").kind, InodeKind::CharDev { major: 1, minor: 3 }),
+        "path walk self-test: /dev/null is not device 1:3"
+    );
+    assert!(
+        Arc::ptr_eq(&find("/etc/link-a"), &find("/etc/link-b")),
+        "path walk self-test: /etc/link-a and /etc/link-b are two files"
+    );
     for (path, want) in [("/tmp", true), ("/", false), ("/etc", false), ("/dev", false)] {
         match &find(path).kind {
             InodeKind::Dir(d) => assert_eq!(d.writable, want, "path walk self-test: {path}: writable"),

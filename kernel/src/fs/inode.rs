@@ -67,6 +67,11 @@ impl Inode {
         }
     }
 
+    /// This file has one more name (`inc_nlink`).
+    pub(crate) fn inc_nlink(&self) {
+        self.links.store(self.links.load(Relaxed) + 1, Relaxed);
+    }
+
     /// One name of this file is gone (`drop_nlink`).
     pub(crate) fn drop_nlink(&self) {
         self.links.store(self.links.load(Relaxed) - 1, Relaxed);

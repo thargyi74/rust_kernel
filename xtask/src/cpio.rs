@@ -36,7 +36,6 @@ impl Writer {
     /// holds `data` and the others are empty, as `klib` wants it. Linux's
     /// tool gives the data to the last one (`gen_init_cpio.c:416-423`), and
     /// its kernel takes both.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 18 of the M6 plan uses it"))]
     pub fn linked_file(&mut self, names: &[&str], perm: u32, data: &[u8]) {
         self.ino += 1;
         for (i, name) in names.iter().enumerate() {

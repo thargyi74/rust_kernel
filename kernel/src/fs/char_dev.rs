@@ -2,15 +2,17 @@
 //! From a device number to its driver. Linux counterpart:
 //! `fs/char_dev.c` (`chrdev_open` at `:370-416`).
 
+use crate::drivers::char::mem::NullFile;
 use crate::drivers::tty::tty_io::ConsoleFile;
 use crate::fs::file_table::FileOps;
 use alloc::boxed::Box;
 use klib::uapi::errno::ENXIO;
 
 /// The operations of character device `major:minor`; `-ENXIO` if it has no
-/// driver. The console, 5:1, is the only one.
+/// driver.
 pub fn chrdev_open(major: u32, minor: u32) -> Result<Box<dyn FileOps>, i64> {
     match (major, minor) {
+        (1, 3) => Ok(Box::new(NullFile)),
         (5, 1) => Ok(Box::new(ConsoleFile)),
         _ => Err(-ENXIO),
     }
