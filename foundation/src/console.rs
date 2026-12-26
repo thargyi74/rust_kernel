@@ -22,9 +22,9 @@
 use crate::arch;
 use crate::boot::BootFdt;
 use crate::drivers::pl011;
-use crate::irq::{local_irq_restore, local_irq_save};
+use crate::irq::{irqs_disabled, local_irq_restore, local_irq_save};
 use crate::mm::{MmuOn, mmu_enabled};
-use crate::smp::{has_panic_claim, this_cpu};
+use crate::smp::{has_panic_claim, panic_on_other_cpu, stop_this_cpu, this_cpu};
 use core::fmt;
 use core::hint::spin_loop;
 use core::sync::atomic::{
@@ -81,7 +81,12 @@ impl Turn {
     ///   fault or a panic has come in between, or this is a part of it.
     /// - This CPU reports a fatal error, and the turn has not come in 100 ms:
     ///   the other CPU may have stopped inside its message. The report goes
-    ///   out all the same. The other one keeps its turn; nobody takes it away.
+    ///   out all the same, on a new line. The other one keeps its turn;
+    ///   nobody takes it away.
+    ///
+    /// While another CPU reports a fatal error, no new message begins, so the
+    /// report waits for one message at most. This CPU is stopped here: by the
+    /// interrupt, or by itself if it has interrupts masked.
     fn wait() -> Turn {
         if !mmu_enabled() {
             return Turn { owned: false };
@@ -89,18 +94,26 @@ impl Turn {
         let me = this_cpu() as u32 + 1;
         let mut since = None;
         loop {
-            // Acquire and Release: one message's writes to the UART come after
-            // the last one's.
-            match OWNER.compare_exchange(0, me, Acquire, Relaxed) {
-                Ok(_) => return Turn { owned: true },
-                Err(owner) if owner == me => return Turn { owned: false },
-                Err(_) => {}
+            if OWNER.load(Relaxed) == me {
+                return Turn { owned: false };
             }
-            if has_panic_claim() {
+            if panic_on_other_cpu() {
+                if irqs_disabled() {
+                    stop_this_cpu();
+                }
+            } else if OWNER.compare_exchange(0, me, Acquire, Relaxed).is_ok() {
+                // Acquire and Release: one message's writes to the UART come
+                // after the last one's.
+                return Turn { owned: true };
+            } else if has_panic_claim() {
                 let now = arch::read_cntvct();
                 let start = *since.get_or_insert(now);
-                if EMERGENCY.load(Relaxed) || now.wrapping_sub(start) >= arch::read_cntfrq() / 10 {
+                if EMERGENCY.load(Relaxed) {
+                    return Turn { owned: false };
+                }
+                if now.wrapping_sub(start) >= arch::read_cntfrq() / 10 {
                     EMERGENCY.store(true, Relaxed);
+                    end_line();
                     return Turn { owned: false };
                 }
             }
@@ -114,6 +127,16 @@ impl Drop for Turn {
         if self.owned {
             OWNER.store(0, Release);
         }
+    }
+}
+
+/// Ends the line that another CPU has left open. Only for the report of a
+/// fatal error, which does not wait for a turn any more.
+fn end_line() {
+    let base = UART_BASE.load(Relaxed);
+    if base != 0 {
+        pl011::putc(base, b'\r');
+        pl011::putc(base, b'\n');
     }
 }
 

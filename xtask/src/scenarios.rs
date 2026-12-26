@@ -781,6 +781,63 @@ pub const SCENARIOS: &[Scenario] = &[
         timeout: Duration::from_secs(30),
     },
     Scenario {
+        // CPU 2 panics while the others print without a pause. They must stop
+        // first, so nothing comes after the report.
+        name: "smp-panic",
+        features: &["test-smp-panic"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "smp: Brought up 1 node, 4 CPUs",
+                "SMP: stopping secondary CPUs",
+                "Kernel panic - not syncing: smp-panic: CPU 2 gives up",
+                "---[ end Kernel panic - not syncing: smp-panic: CPU 2 gives up ]---",
+            ],
+            must_contain_anywhere: &["smp-panic: CPU 0 works", "smp-panic: CPU 1 works", "smp-panic: CPU 3 works"],
+            once: &[
+                "SMP: stopping secondary CPUs",
+                "\nKernel panic - not syncing: ",
+                "\n---[ end Kernel panic - not syncing: ",
+            ],
+            must_not_contain: &["SMP: failed to stop", "reboot: Power down"],
+            must_not_contain_after: Some(("---[ end Kernel panic", &["works", "recursive"])),
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(20),
+    },
+    Scenario {
+        // CPUs 1 and 2 panic at the same time. Only one of them may report.
+        name: "smp-panic-two",
+        features: &["test-smp-panic-two"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "smp: Brought up 1 node, 4 CPUs",
+                "SMP: stopping secondary CPUs",
+                "Kernel panic - not syncing: smp-panic-two: CPU ",
+                "---[ end Kernel panic - not syncing: smp-panic-two: CPU ",
+            ],
+            must_contain_anywhere: &["smp-panic: CPU 0 works", "smp-panic: CPU 3 works"],
+            once: &[
+                "SMP: stopping secondary CPUs",
+                "\nKernel panic - not syncing: ",
+                "\n---[ end Kernel panic - not syncing: ",
+            ],
+            must_not_contain: &["SMP: failed to stop", "recursive", "reboot: Power down"],
+            must_not_contain_after: Some(("---[ end Kernel panic", &["works"])),
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(20),
+    },
+    Scenario {
         // A read where nothing answers (4 GiB, with the MMU off) takes a
         // synchronous external abort. Linux's `do_sea` dies with the fault
         // name and prints no "Unable to handle kernel" line.

@@ -142,8 +142,11 @@ impl Gic {
     }
 
     /// Writes `sgir` to `GICD_SGIR`, which sends a software-generated
-    /// interrupt (`gic_ipi_send_mask`, `irq-gic.c:820-848`).
+    /// interrupt (`gic_ipi_send_mask`, `irq-gic.c:820-848`). A CPU that takes
+    /// it sees all that this one wrote before (`:842`); its half is in
+    /// `irq::handle_irq`.
     pub(crate) fn send_sgi(self, sgir: u32) {
+        crate::arch::smp_wmb();
         self.dist_write(GIC_DIST_SOFTINT, sgir)
     }
 }

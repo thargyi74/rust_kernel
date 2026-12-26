@@ -61,10 +61,12 @@ pub struct Thread {
 
 // SAFETY: the only shared state behind `&Thread` that is not atomic is
 // `context` and `fp`. Only `switch_to` touches them, through raw pointers:
-// it writes the running thread's and reads the next one's, with IRQs masked,
-// on the one CPU (until M7), so no two accesses overlap. `KernelStack` and
-// `Stack::Boot` hold only addresses and the stack's pages, which `&Thread`
-// methods only read.
+// it writes the running thread's and reads the next one's, with IRQs masked.
+// Until M7's Task 7 a thread runs only on the CPU whose queue it was first
+// put into, so no two CPUs do that with one thread. The CPU that made it
+// wrote its first values before it queued it there, under the queue's lock.
+// `KernelStack` and `Stack::Boot` hold only addresses and the stack's pages,
+// which `&Thread` methods only read.
 unsafe impl Sync for Thread {}
 
 impl Thread {
@@ -258,7 +260,7 @@ pub fn switch_to(next: Arc<Thread>) {
     // taken from `next` keeps `next` alive.
     let (prev_t, next_t) = unsafe { (&*prev, &*next) };
     if prev_t.user.load(Relaxed) {
-        // SAFETY: IRQs are masked, on the one CPU, and `prev` is the running
+        // SAFETY: IRQs are masked, and `prev` is this CPU's running
         // thread, so nothing else uses its `fp`: it is read only when a
         // later switch loads it. An `FpState` is 16-byte aligned.
         unsafe { arch::fpsimd_save_state(prev_t.fp.get()) };
@@ -272,14 +274,15 @@ pub fn switch_to(next: Arc<Thread>) {
     prev_t.tls.store(arch::tls_thread_switch(next_t.tls.load(Relaxed)), Relaxed);
     LAST.this().store(prev, Relaxed);
     CURRENT.this().store(next.cast_mut(), Relaxed);
-    // SAFETY: IRQs are masked (checked above), on the one CPU. `prev` is the
-    // running thread, so only this switch writes its context, and nothing
-    // reads it until a switch loads it again. Its saved `sp` lies on its own
-    // stack, which no other code uses while it is stopped: not the IRQ
-    // stack (checked above), and no other thread runs on it. `next` is not running (it is
-    // not `prev`), so its context was saved by an earlier switch or made by
-    // `kernel_thread`, and its stack stays mapped while its `Thread` lives,
-    // which `CURRENT` now ensures.
+    // SAFETY: IRQs are masked (checked above). `prev` is this CPU's running
+    // thread, and no thread changes its CPU (see `Sync`), so only this
+    // switch writes its context, and nothing reads it until a switch loads
+    // it again. Its saved `sp` lies on its own stack, which no other code
+    // uses while it is stopped: not the IRQ stack (checked above), and no
+    // other thread runs on it. `next` is not running (it is not `prev`), so
+    // its context was saved by an earlier switch or made by `kernel_thread`,
+    // and its stack stays mapped while its `Thread` lives, which `CURRENT`
+    // now ensures.
     unsafe { arch::cpu_switch_to(prev_t.context.get(), next_t.context.get()) };
     finish_task_switch();
 }

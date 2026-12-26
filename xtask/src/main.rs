@@ -16,6 +16,7 @@ mod temp_dir;
 
 use initramfs::Archive;
 use qemu::Exit;
+use scenarios::{SCENARIOS, Scenario};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
             _ => Err(usage()),
         },
         Some("test") => test(),
+        Some("scenario") => scenario_args(&rest).and_then(|(s, times)| run_scenario(s, times)),
         _ => Err(usage()),
     };
     match result {
@@ -60,7 +62,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test"
+    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test | scenario <name> [--times <n>]"
         .to_string()
 }
 
@@ -98,6 +100,18 @@ fn run_args(rest: &[&str]) -> Result<RunArgs, String> {
         }
     }
     Ok(run)
+}
+
+/// Parses `<name> [--times <n>]`: which scenario to boot, and how often.
+fn scenario_args(rest: &[&str]) -> Result<(&'static Scenario, u32), String> {
+    let (name, times) = match rest {
+        [name] => (name, 1),
+        [name, "--times", n] => (name, n.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(usage)?),
+        _ => return Err(usage()),
+    };
+    let known = || SCENARIOS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
+    let s = SCENARIOS.iter().find(|s| s.name == *name).ok_or_else(|| format!("no scenario {name}; there are: {}", known()))?;
+    Ok((s, times))
 }
 
 /// The workspace root, so nested commands see `rust-toolchain.toml` and
@@ -340,6 +354,56 @@ fn rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
+/// Builds the kernel for scenario `s` and boots it `times` times. The first
+/// run that fails ends it: with several CPUs, one failure in many runs is a
+/// failure.
+fn run_scenario(s: &Scenario, times: u32) -> Result<(), String> {
+    let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
+    let image = build_image(&features, s.archive)?;
+    for run in 1..=times {
+        boot_scenario(s, &image).map_err(|e| format!("run {run} of {times}: {e}"))?;
+    }
+    println!("xtask: scenario {}: ok{}", s.name, if times == 1 { String::new() } else { format!(" ({times} times)") });
+    Ok(())
+}
+
+/// Boots `image` once and checks what it prints.
+fn boot_scenario(s: &Scenario, image: &Path) -> Result<(), String> {
+    let qemu = qemu_command(image, s.machine, s.cpus, s.cmdline);
+    let out = if s.script.is_empty() {
+        qemu::run_with_timeout(qemu, s.timeout)
+    } else {
+        script::run_script(qemu, s.script, s.timeout)
+    }
+    .map_err(|e| format!("scenario {}: cannot start QEMU: {e}", s.name))?;
+    if let Some(step) = out.stuck_at {
+        return Err(format!(
+            "scenario {}: QEMU ended with {:?} while step {} of {} waited for {:?}\n--- the last lines ---\n{}",
+            s.name,
+            out.exit,
+            step + 1,
+            s.script.len(),
+            s.script[step].wait,
+            script::last_lines(&out.output, 40)
+        ));
+    }
+    if out.exit != Exit::Exited(Some(0)) {
+        return Err(format!(
+            "scenario {}: QEMU ended with {:?}, expected a clean power-off\n--- log ---\n{}",
+            s.name, out.exit, out.output
+        ));
+    }
+    bootlog::check(&out.output, &s.expect).map_err(|e| format!("scenario {}: {e}", s.name))?;
+    if let Some(allowed) = s.allowed_unknown {
+        let mut calls = scenarios::unknown_calls(&out.output);
+        calls.retain(|call| !allowed.contains(&call.as_str()));
+        if !calls.is_empty() {
+            return Err(format!("scenario {}: system calls that the kernel does not have: {calls:?}", s.name));
+        }
+    }
+    Ok(())
+}
+
 fn test() -> Result<(), String> {
     // Without busybox a scenario cannot run. Say so now, not after minutes.
     busybox::load()?;
@@ -381,42 +445,8 @@ fn test() -> Result<(), String> {
 
     check_instructions()?;
 
-    for s in scenarios::SCENARIOS {
-        let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
-        let image = build_image(&features, s.archive)?;
-        let qemu = qemu_command(&image, s.machine, s.cpus, s.cmdline);
-        let out = if s.script.is_empty() {
-            qemu::run_with_timeout(qemu, s.timeout)
-        } else {
-            script::run_script(qemu, s.script, s.timeout)
-        }
-        .map_err(|e| format!("scenario {}: cannot start QEMU: {e}", s.name))?;
-        if let Some(step) = out.stuck_at {
-            return Err(format!(
-                "scenario {}: QEMU ended with {:?} while step {} of {} waited for {:?}\n--- the last lines ---\n{}",
-                s.name,
-                out.exit,
-                step + 1,
-                s.script.len(),
-                s.script[step].wait,
-                script::last_lines(&out.output, 40)
-            ));
-        }
-        if out.exit != Exit::Exited(Some(0)) {
-            return Err(format!(
-                "scenario {}: QEMU ended with {:?}, expected a clean power-off\n--- log ---\n{}",
-                s.name, out.exit, out.output
-            ));
-        }
-        bootlog::check(&out.output, &s.expect).map_err(|e| format!("scenario {}: {e}", s.name))?;
-        if let Some(allowed) = s.allowed_unknown {
-            let mut calls = scenarios::unknown_calls(&out.output);
-            calls.retain(|call| !allowed.contains(&call.as_str()));
-            if !calls.is_empty() {
-                return Err(format!("scenario {}: system calls that the kernel does not have: {calls:?}", s.name));
-            }
-        }
-        println!("xtask: scenario {}: ok", s.name);
+    for s in SCENARIOS {
+        run_scenario(s, 1)?;
     }
     println!("xtask: all checks passed");
     Ok(())
@@ -446,6 +476,16 @@ mod tests {
         assert_eq!(run_args(&["--smp", "4", "--busybox", "--el2"]), Ok(all));
         for wrong in [&["--smp"][..], &["--smp", "0"], &["--smp", "9"], &["--smp", "x"], &["--fast"]] {
             assert!(run_args(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn scenario_options() {
+        let parse = |rest: &[&str]| scenario_args(rest).map(|(s, times)| (s.name, times));
+        assert_eq!(parse(&["smp"]), Ok(("smp", 1)));
+        assert_eq!(parse(&["smp", "--times", "20"]), Ok(("smp", 20)));
+        for wrong in [&["no-such"][..], &[], &["smp", "20"], &["smp", "--times"], &["smp", "--times", "0"]] {
+            assert!(parse(wrong).is_err(), "{wrong:?}");
         }
     }
 

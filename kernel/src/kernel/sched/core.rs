@@ -31,10 +31,11 @@ use core::sync::atomic::{
 use foundation::irq::{local_irq_restore, local_irq_save};
 use foundation::mm::user_pt::activate_kernel_table;
 use foundation::per_cpu;
-use foundation::smp::{PerCpu, this_cpu};
+use foundation::smp::{Ipi, PerCpu, online, send_ipi, this_cpu};
 use foundation::sync::{SpinLock, locks_held};
 use foundation::task::Thread;
 use klib::cpumask::CpuMask;
+use klib::sched::balance::{Load, select_cpu_new};
 use klib::sched::fair::FairQueue;
 
 struct RunQueue {
@@ -90,12 +91,15 @@ impl RunQueue {
 
 /// Each CPU's run queue; `None` until the CPU has one.
 static RQ: PerCpu<SpinLock<Option<RunQueue>>> = per_cpu!(SpinLock::new(None));
-/// How many tasks are queued on each CPU, for the tick. Written under that
-/// CPU's `RQ`; read without it. Plain loads and stores.
+/// How many tasks are queued on each CPU, for the tick, and for the choice of
+/// a CPU for a new task. Written under that CPU's `RQ`; read without it.
+/// Plain loads and stores.
 static NR_QUEUED: PerCpu<AtomicU32> = per_cpu!(AtomicU32::new(0));
 /// The task that a CPU runs should call `schedule()` soon (Linux
-/// `TIF_NEED_RESCHED`). Plain loads and stores: the tick and the wake-ups
-/// set it, that CPU's `schedule()` clears it, all with IRQs masked.
+/// `TIF_NEED_RESCHED`). Plain loads and stores: that CPU sets it, with IRQs
+/// masked, and any CPU that puts a task into its queue, under its `RQ`. Its
+/// `schedule()` clears it under its `RQ`, before it looks at the queue: so
+/// what it clears is never about a task that it does not see.
 static NEED_RESCHED: PerCpu<AtomicBool> = per_cpu!(AtomicBool::new(false));
 
 /// Runs `f` on this CPU's run queue, under its `RQ` with IRQs masked.
@@ -169,9 +173,13 @@ pub fn sched_tick() {
 }
 
 /// Asks `cpu` to call `schedule()` soon (Linux `resched_curr`,
-/// `core.c:1241`).
+/// `core.c:1241`). Another CPU may sleep in its idle loop, so it also gets an
+/// interrupt, after the flag: `send_ipi` has the barrier.
 pub fn resched_cpu(cpu: usize) {
     NEED_RESCHED.of(cpu).store(true, Relaxed);
+    if cpu != this_cpu() {
+        send_ipi(cpu, Ipi::Reschedule);
+    }
 }
 
 /// Asks the running task to call `schedule()` soon (Linux
@@ -273,10 +281,22 @@ pub fn sys_sched_yield() -> i64 {
     0
 }
 
+/// How many tasks each CPU has. Read without a lock, so it is a hint.
+fn loads() -> Load {
+    core::array::from_fn(|cpu| NR_QUEUED.of(cpu).load(Relaxed))
+}
+
 /// Queues a new task, with half a slice so it starts soon (Linux
-/// `wake_up_new_task`).
+/// `wake_up_new_task`), on the emptiest of the online CPUs that it may use
+/// (`select_task_rq`). It has never run, so no CPU is still saving its
+/// registers.
+///
+/// # Panics
+///
+/// If it may use no online CPU.
 pub fn wake_up_new_task(t: Arc<Task>) {
-    with_rq(|rq| {
+    let cpu = select_cpu_new(this_cpu(), t.allowed().and(online()), &loads());
+    with_rq_of(cpu, |rq| {
         rq.enqueue(t, true);
         rq.resched_if_idle();
     })

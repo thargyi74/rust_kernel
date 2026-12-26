@@ -155,6 +155,19 @@ pub(crate) fn pte_barrier() {
     unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
 }
 
+/// Every write before it comes before every write after it, for the other
+/// CPUs and for devices (Linux `smp_wmb`).
+pub(crate) fn smp_wmb() {
+    // SAFETY: a barrier only; it changes no memory and no register.
+    unsafe { asm!("dmb ishst", options(nostack, preserves_flags)) };
+}
+
+/// Every read before it comes before everything after it (Linux `smp_rmb`).
+pub(crate) fn smp_rmb() {
+    // SAFETY: a barrier only; it changes no memory and no register.
+    unsafe { asm!("dmb ishld", options(nostack, preserves_flags)) };
+}
+
 /// Orders the zeroing of a new page table before the store of the
 /// descriptor that links it in, so that a table walk never sees old bytes
 /// through the new descriptor (Linux `smp_wmb()` in `__pte_alloc_kernel`,

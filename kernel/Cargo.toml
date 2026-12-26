@@ -32,6 +32,10 @@ test-sched-locked = []
 test-smp = []
 # The same, but CPU 2 comes too late.
 test-smp-late = []
+# CPU 2 panics while the others print.
+test-smp-panic = []
+# CPUs 1 and 2 panic at the same time.
+test-smp-panic-two = []
 test-sea = ["foundation/test-hooks"]
 # PID 1 execs /init with argv[1] = "exit": init exits, and the kernel panics.
 test-init-exit = []

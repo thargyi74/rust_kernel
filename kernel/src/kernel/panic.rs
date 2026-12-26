@@ -3,6 +3,7 @@
 //! banner lines we print word for word.
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use foundation::smp::{online, stop_other_cpus, this_cpu};
 
 /// Set by the first panic, so a panic inside the handler (say, in a
 /// `Display` it prints) powers off instead of recursing until the stack
@@ -29,6 +30,15 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
         foundation::power::power_off();
     }
     PANICKING.store(true, Relaxed);
+    // As `panic_other_cpus_shutdown` (`panic.c:551`), but before the report,
+    // so that nothing gets in between and nothing comes after it.
+    if !online().without(this_cpu()).is_empty() {
+        crate::pr_emerg!("SMP: stopping secondary CPUs");
+        let left = stop_other_cpus();
+        if !left.is_empty() {
+            crate::pr_emerg!("SMP: failed to stop secondary CPUs {}", left);
+        }
+    }
     crate::pr_emerg!("Kernel panic - not syncing: {}", info.message());
     if let Some(location) = info.location() {
         crate::pr_emerg!("  at {}:{}", location.file(), location.line());

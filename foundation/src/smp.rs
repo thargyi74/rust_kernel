@@ -9,12 +9,13 @@
 //! and a wrong number is a panic, not a wild pointer.
 
 use crate::arch;
-use crate::irq::make_irq_stack;
+use crate::irq::{IrqError, enable_irq, make_irq_stack, request_irq, send_sgi};
 use crate::mm::{kernel_roots, mmu_enabled};
 use crate::power;
 use crate::task::{Thread, set_idle};
 use crate::time;
 use alloc::sync::Arc;
+use core::hint::spin_loop;
 use core::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -241,9 +242,93 @@ pub(crate) fn has_panic_claim() -> bool {
     PANIC_CPU.load(Relaxed) == this_cpu() as u32 + 1
 }
 
+/// Whether another CPU reports a fatal error (`panic_on_other_cpu`,
+/// `kernel/panic.c`). Then this one is about to be stopped.
+pub(crate) fn panic_on_other_cpu() -> bool {
+    PANIC_CPU.load(Relaxed) != 0 && !has_panic_claim()
+}
+
+/// What one CPU can tell another with an interrupt (Linux `enum
+/// ipi_msg_type`, `arch/arm64/include/asm/smp.h`). The value is the SGI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipi {
+    /// Look at what there is to do: it wakes an idle CPU.
+    Reschedule = 0,
+    /// Stop for good.
+    Stop = 1,
+}
+
+/// How many `Reschedule` interrupts each CPU has taken. Only that CPU's
+/// handler writes it.
+static RESCHEDULES: PerCpu<AtomicU64> = crate::per_cpu!(AtomicU64::new(0));
+
+/// How many `Reschedule` interrupts `cpu` has taken.
+pub fn reschedules(cpu: usize) -> u64 {
+    RESCHEDULES.of(cpu).load(Relaxed)
+}
+
+/// Installs the handlers, for all CPUs, and lets the boot CPU take these
+/// interrupts (Linux `set_smp_ipi_range`, `smp.c:1161`).
+pub(crate) fn init_ipis() -> Result<(), IrqError> {
+    request_irq(Ipi::Reschedule as u32, ipi_reschedule)?;
+    request_irq(Ipi::Stop as u32, ipi_stop)?;
+    enable_ipis()
+}
+
+/// Lets this CPU take the interrupts of other CPUs (Linux `ipi_setup`).
+pub(crate) fn enable_ipis() -> Result<(), IrqError> {
+    enable_irq(Ipi::Reschedule as u32)?;
+    enable_irq(Ipi::Stop as u32)
+}
+
+/// Nothing to do but count: the idle loop and the way back to user mode look
+/// at the flag that the sender has set (Linux `scheduler_ipi`).
+fn ipi_reschedule() {
+    let n = RESCHEDULES.this();
+    n.store(n.load(Relaxed) + 1, Relaxed);
+}
+
+/// It never returns, so the interrupt is never ended. This CPU takes no other
+/// one any more.
+fn ipi_stop() {
+    stop_this_cpu()
+}
+
+/// Sends `ipi` to `cpu` (Linux `smp_cross_call`), if that CPU is online. All
+/// that this CPU wrote before, `cpu` sees in the handler and after it. It
+/// takes no lock.
+pub fn send_ipi(cpu: usize, ipi: Ipi) {
+    if start_state(cpu) == CpuStart::Online {
+        send_sgi(cpu, ipi as u8);
+    }
+}
+
+/// Stops all other online CPUs, for the report of a fatal error
+/// (`smp_send_stop`, `arch/arm64/kernel/smp.c:1216-1319`). It waits for them,
+/// but at most one second by the counter, and returns those that have not
+/// stopped: they have interrupts masked, or worse. It takes no lock and
+/// prints nothing.
+pub fn stop_other_cpus() -> CpuMask {
+    let others = online().without(this_cpu());
+    for cpu in others.iter() {
+        send_ipi(cpu, Ipi::Stop);
+    }
+    let (start, second) = (arch::read_cntvct(), arch::read_cntfrq());
+    loop {
+        // Acquire: all that a stopped CPU wrote is there, too.
+        let running = |&cpu: &usize| !STOPPED.of(cpu).load(Acquire);
+        let left = others.iter().filter(running).fold(CpuMask::EMPTY, CpuMask::with);
+        if left.is_empty() || arch::read_cntvct().wrapping_sub(start) >= second {
+            return left;
+        }
+        spin_loop();
+    }
+}
+
 /// Stops this CPU for good, with interrupts masked (`local_cpu_stop`,
-/// `arch/arm64/kernel/smp.c`). It takes no lock and prints nothing.
-fn stop_this_cpu() -> ! {
+/// `arch/arm64/kernel/smp.c:895-925`). It takes no lock and prints nothing.
+/// What it holds, it keeps: a lock, or the console in the middle of a line.
+pub(crate) fn stop_this_cpu() -> ! {
     arch::local_irq_disable();
     // Release: whoever sees the CPU stopped also sees all that it wrote.
     STOPPED.this().store(true, Release);

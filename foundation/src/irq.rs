@@ -18,10 +18,10 @@ use crate::drivers::irqchip::gic::Gic;
 use crate::mm::MmuOn;
 use crate::mm::kstack::KernelStack;
 use crate::per_cpu;
-use crate::smp::{PerCpu, this_cpu};
+use crate::smp::{self, PerCpu, this_cpu};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use klib::drivers::irqchip::gic::{GicError, find_gicv2, intid, sgi_to_self};
+use klib::drivers::irqchip::gic::{GicError, find_gicv2, intid, sgi_to_mask, sgi_to_self};
 use klib::mm::addr::{PhysAddr, PhysRange, VirtAddr};
 
 /// The interrupt state that [`local_irq_save`] saved. It is neither `Clone`
@@ -61,6 +61,9 @@ pub fn irqs_disabled() -> bool {
 pub fn wait_for_interrupt() {
     arch::wfi()
 }
+
+/// The SGIs are the INTIDs below this one.
+const NR_SGIS: u32 = 16;
 
 /// INTIDs with a handler slot: the 16 SGIs, the 16 PPIs and the first 32
 /// SPIs. QEMU `virt` puts its timer at 27 and its UART at 33.
@@ -184,19 +187,20 @@ pub(crate) fn make_irq_stack(cpu: usize) -> Result<(), IrqError> {
 
 /// Allocates the boot CPU's IRQ stack, then sets up the GIC's distributor
 /// and this CPU's interface (Linux `init_IRQ` → `gic_of_init`). The devices
-/// interrupt this CPU. Every interrupt starts disabled.
+/// interrupt this CPU. Every interrupt starts disabled, except those that
+/// CPUs send each other.
 pub fn init(_mmu: &MmuOn) -> Result<(), IrqError> {
     let gic = gic(MAPPED).ok_or(IrqError::NotProbed)?;
     make_irq_stack(this_cpu())?;
     gic.dist_init(record_gic_mask(gic));
     gic.cpu_init();
     STATE.store(UP, Relaxed);
-    Ok(())
+    smp::init_ipis()
 }
 
 /// Sets up the CPU interface of another CPU than the boot CPU, on that CPU
 /// (Linux `gic_starting_cpu`, `irq-gic.c:850-854`). Its own interrupts, the
-/// SGIs and PPIs, start disabled.
+/// SGIs and PPIs, start disabled, except those from other CPUs.
 ///
 /// # Panics
 ///
@@ -205,6 +209,7 @@ pub(crate) fn init_secondary() {
     let Some(gic) = gic(UP) else { panic!("irq::init_secondary before irq::init") };
     record_gic_mask(gic);
     gic.cpu_init();
+    smp::enable_ipis().unwrap_or_else(|e| panic!("irq::init_secondary: {e:?}"));
 }
 
 /// Finds this CPU's bit and keeps it in [`GIC_MASK`]. A GIC with one CPU has
@@ -247,6 +252,14 @@ pub fn raise_sgi_self(sgi: u8) -> Result<(), IrqError> {
     let sgir = sgi_to_self(sgi).ok_or(IrqError::BadIrq(u32::from(sgi)))?;
     gic(UP).ok_or(IrqError::NotProbed)?.send_sgi(sgir);
     Ok(())
+}
+
+/// Sends software-generated interrupt `sgi` (0–15) to `cpu`. Nothing
+/// happens if there is no such SGI or if that CPU's interface is not set up.
+pub(crate) fn send_sgi(cpu: usize, sgi: u8) {
+    if let (Some(gic), Some(sgir)) = (gic(UP), sgi_to_mask(GIC_MASK.of(cpu).load(Relaxed), sgi)) {
+        gic.send_sgi(sgir);
+    }
 }
 
 /// How many interrupts were taken from user mode, on all CPUs.
@@ -319,6 +332,11 @@ fn handle_irq(from_user: bool) {
     loop {
         let iar = gic.ack();
         let Some(id) = intid(iar) else { break };
+        if id < NR_SGIS {
+            // What the sender wrote before comes with the interrupt
+            // (`irq-gic.c:351-358`). The barrier in `send_sgi` is its half.
+            arch::smp_rmb();
+        }
         match handler(id) {
             Some(h) => h(),
             // This cannot deadlock: if the interrupted code was writing to the
