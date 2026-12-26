@@ -14,6 +14,7 @@ use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
 use crate::kernel::fork::sys_clone;
 use crate::kernel::reboot::sys_reboot;
 use crate::kernel::sched::core::sys_sched_yield;
+use crate::kernel::signal::{sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_tkill};
 use crate::mm::mmap::{sys_brk, sys_mmap, sys_munmap};
 use crate::pr_info;
 use klib::syscall::{Syscall, decode};
@@ -37,6 +38,10 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Clone { flags, newsp, .. } => sys_clone(flags, newsp),
         Syscall::Wait4 { pid, wstatus, options, rusage } => sys_wait4(pid, wstatus, options, rusage),
         Syscall::Execve { filename, argv, envp } => sys_execve(filename, argv, envp),
+        Syscall::Kill { pid, sig } => sys_kill(pid, sig),
+        Syscall::Tkill { pid, sig } => sys_tkill(pid, sig),
+        Syscall::RtSigaction { sig, act, oact, size } => sys_rt_sigaction(sig, act, oact, size),
+        Syscall::RtSigprocmask { how, nset, oset, size } => sys_rt_sigprocmask(how, nset, oset, size),
         Syscall::SchedYield => sys_sched_yield(),
         Syscall::Reboot { magic1, magic2, cmd, arg } => sys_reboot(magic1, magic2, cmd, arg),
         Syscall::Getpid => sys_getpid(),

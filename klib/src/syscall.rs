@@ -6,8 +6,9 @@
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
 use crate::uapi::unistd::{
-    NR_BRK, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_MMAP, NR_MUNMAP,
-    NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_SCHED_YIELD, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
+    NR_BRK, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_KILL, NR_MMAP,
+    NR_MUNMAP, NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_SCHED_YIELD, NR_TKILL,
+    NR_UNLINKAT, NR_WAIT4, NR_WRITE,
 };
 
 /// A system call, with each argument in its C type.
@@ -58,6 +59,16 @@ pub enum Syscall {
     Wait4 { pid: i32, wstatus: u64, options: i32, rusage: u64 },
     /// `sched_yield(void)` (`kernel/sched/syscalls.c:1360`).
     SchedYield,
+    /// `kill(pid_t pid, int sig)` (`kernel/signal.c:4028`).
+    Kill { pid: i32, sig: i32 },
+    /// `tkill(pid_t pid, int sig)` (`kernel/signal.c:4258`).
+    Tkill { pid: i32, sig: i32 },
+    /// `rt_sigaction(int sig, const struct sigaction __user *act, struct
+    /// sigaction __user *oact, size_t sigsetsize)` (`kernel/signal.c:4698`).
+    RtSigaction { sig: i32, act: u64, oact: u64, size: u64 },
+    /// `rt_sigprocmask(int how, sigset_t __user *nset, sigset_t __user
+    /// *oset, size_t sigsetsize)` (`kernel/signal.c:3388`).
+    RtSigprocmask { how: i32, nset: u64, oset: u64, size: u64 },
     /// `reboot(int magic1, int magic2, unsigned int cmd, void __user
     /// *arg)` (`kernel/reboot.c:738`).
     Reboot { magic1: i32, magic2: i32, cmd: u32, arg: u64 },
@@ -100,6 +111,14 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_EXECVE => Syscall::Execve { filename: args[0], argv: args[1], envp: args[2] },
         NR_WAIT4 => Syscall::Wait4 { pid: args[0] as i32, wstatus: args[1], options: args[2] as i32, rusage: args[3] },
         NR_SCHED_YIELD => Syscall::SchedYield,
+        NR_KILL => Syscall::Kill { pid: args[0] as i32, sig: args[1] as i32 },
+        NR_TKILL => Syscall::Tkill { pid: args[0] as i32, sig: args[1] as i32 },
+        NR_RT_SIGACTION => {
+            Syscall::RtSigaction { sig: args[0] as i32, act: args[1], oact: args[2], size: args[3] }
+        }
+        NR_RT_SIGPROCMASK => {
+            Syscall::RtSigprocmask { how: args[0] as i32, nset: args[1], oset: args[2], size: args[3] }
+        }
         NR_REBOOT => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
         NR_GETPID => Syscall::Getpid,
         NR_GETPPID => Syscall::Getppid,
@@ -202,6 +221,23 @@ mod tests {
     #[test]
     fn decode_sched_yield() {
         assert_eq!(decode(124, [7; 6]), Syscall::SchedYield);
+    }
+
+    #[test]
+    fn decode_signal_calls() {
+        // `pid_t` and `int` keep the low 32 bits: 0x1_0000_0109 is 265, not 9.
+        const HIGH: u64 = 0x1_0000_0000;
+        assert_eq!(decode(129, [HIGH | 5, HIGH | 265, 9, 9, 9, 9]), Syscall::Kill { pid: 5, sig: 265 });
+        assert_eq!(decode(129, [u64::MAX, 0xffff_ffff, 9, 9, 9, 9]), Syscall::Kill { pid: -1, sig: -1 });
+        assert_eq!(decode(130, [HIGH | 5, 15, 9, 9, 9, 9]), Syscall::Tkill { pid: 5, sig: 15 });
+        assert_eq!(
+            decode(134, [HIGH | 17, 0x7f_0000_1000, 0x7f_0000_2000, HIGH | 8, 9, 9]),
+            Syscall::RtSigaction { sig: 17, act: 0x7f_0000_1000, oact: 0x7f_0000_2000, size: HIGH | 8 }
+        );
+        assert_eq!(
+            decode(135, [HIGH | 2, 0x7f_0000_1000, 0, 8, 9, 9]),
+            Syscall::RtSigprocmask { how: 2, nset: 0x7f_0000_1000, oset: 0, size: 8 }
+        );
     }
 
     #[test]

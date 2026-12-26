@@ -25,6 +25,7 @@ use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
 use klib::arch::aarch64::fpsimd::FpState;
+use klib::arch::aarch64::signal::user_pstate;
 
 /// Where a thread's kernel stack is.
 enum Stack {
@@ -311,6 +312,68 @@ pub fn start_thread(pc: u64, sp: u64) {
     unsafe { arch::start_thread(frame, pc, sp) };
     set_fp_state(&FpState::ZERO);
     current().user.store(true, Relaxed);
+}
+
+/// The registers of the running task's program, as they were when it entered
+/// the kernel (the user part of Linux's `struct pt_regs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserRegs {
+    pub regs: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,
+}
+
+/// The running task's user registers: what it goes on with when it returns
+/// to user mode.
+///
+/// # Panics
+///
+/// On the idle thread, as [`current_frame`].
+pub fn user_regs() -> UserRegs {
+    let frame = current_frame();
+    // SAFETY: `frame` is the running thread's own user frame, initialised
+    // when the thread was made or at its last entry from EL0. Nobody else
+    // writes it: the EL0 handlers hold it only as a raw pointer while a
+    // kernel hook runs. The reference ends with this function.
+    let r = unsafe { &*frame };
+    UserRegs { regs: r.regs, sp: r.sp, pc: r.pc, pstate: r.pstate }
+}
+
+/// The original `x0` of the system call that the running task is in or
+/// leaves, or `None` if it entered the kernel in another way, or if
+/// [`set_user_regs`] or [`start_thread`] has replaced its registers since
+/// (Linux `in_syscall`, `asm/ptrace.h`).
+///
+/// # Panics
+///
+/// On the idle thread, as [`current_frame`].
+pub fn interrupted_syscall() -> Option<u64> {
+    let frame = current_frame();
+    // SAFETY: as in `user_regs`.
+    let r = unsafe { &*frame };
+    (r.syscallno != arch::NO_SYSCALL).then_some(r.orig_x0)
+}
+
+/// Replaces the running task's user registers. Of `r.pstate` only the
+/// condition flags count, whatever the caller gives: the task always
+/// returns to 64-bit EL0 with nothing masked. The frame is no system call's
+/// any more, so no call is restarted a second time (Linux
+/// `forget_syscall`).
+///
+/// # Panics
+///
+/// On the idle thread, as [`current_frame`].
+pub fn set_user_regs(r: &UserRegs) {
+    let frame = current_frame();
+    // SAFETY: as in `user_regs`, and no other reference to the frame lives:
+    // `user_regs` and `interrupted_syscall` return copies.
+    let f = unsafe { &mut *frame };
+    f.regs = r.regs;
+    f.sp = r.sp;
+    f.pc = r.pc;
+    f.pstate = user_pstate(r.pstate);
+    f.syscallno = arch::NO_SYSCALL;
 }
 
 /// The running task's live FP/SIMD registers (Linux

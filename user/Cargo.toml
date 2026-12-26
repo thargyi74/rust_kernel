@@ -70,3 +70,8 @@ bench = false
 name = "vforktest"
 test = false
 bench = false
+
+[[bin]]
+name = "sigtest"
+test = false
+bench = false

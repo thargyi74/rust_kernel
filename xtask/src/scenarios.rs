@@ -194,6 +194,17 @@ pub const SCENARIOS: &[Scenario] = &[
                 "vforktest: other flag words give -EINVAL OK",
                 "init: vforktest[",
                 "] exited with code 0",
+                // Signals (M6 plan, Task 10).
+                "sigtest: a default signal kills a child OK",
+                "sigtest: kill checks its arguments OK",
+                "sigtest: ignored signals do nothing OK",
+                "sigtest: a blocked signal waits OK",
+                "sigtest: PID 1 survives SIGKILL OK",
+                "sigtest: vfork and SIGKILL OK",
+                "unhandled exception: User debug trap",
+                "sigtest: brk gives SIGTRAP OK",
+                "init: sigtest[",
+                "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
                 // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
                 // other process to have made progress since the one before.
@@ -227,6 +238,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "memtest: FAIL",
                 "pie: FAIL",
                 "vforktest: FAIL",
+                "sigtest: FAIL",
                 "user panic",
                 "init: FAIL",
                 "spin 1: FAIL",

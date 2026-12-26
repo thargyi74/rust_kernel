@@ -125,16 +125,6 @@ pub fn need_resched() -> bool {
     NEED_RESCHED.load(Relaxed)
 }
 
-/// The scheduler's part of the return to EL0 (`exit_to_user_mode_loop`,
-/// `kernel/entry/common.c:42-55`): while a reschedule is due, switch.
-/// Called with DAIF masked, so no tick can set `NEED_RESCHED` between the
-/// last check and the return; `schedule()` keeps the mask as it found it.
-pub fn exit_to_user_mode() {
-    while need_resched() {
-        schedule();
-    }
-}
-
 /// Calls `schedule()` if a reschedule is due (Linux `cond_resched`).
 pub fn cond_resched() {
     if need_resched() {

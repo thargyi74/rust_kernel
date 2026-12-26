@@ -67,7 +67,7 @@ pub fn handle_mm_fault(addr: u64, access: FaultAccess) -> bool {
     mm.map_page(addr & !(PAGE_SIZE - 1)).is_ok()
 }
 
-/// Whether `f`, which kills the running task, came from a lack of memory:
+/// Whether the running task's fault `f` came from a lack of memory:
 /// [`handle_mm_fault`] mapped no page although the area allows the access
 /// (Linux `VM_FAULT_OOM`).
 pub fn fault_was_oom(f: &UserFault) -> bool {

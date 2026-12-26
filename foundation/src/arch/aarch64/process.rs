@@ -73,8 +73,9 @@ global_asm!(
     // `ret_from_fork` (`entry.S:850-858`): a new thread's first code.
     // `schedule_tail` finishes the switch that got here. A kernel thread
     // (x19 != 0) runs `x19(x20, x21)`, the trampoline that calls its Rust
-    // function; then, or at once for a user thread, leave through
-    // `ret_to_user` with the frame at the top of the stack.
+    // function; then, or at once for a user thread, do the work before
+    // every return to EL0 (`asm_exit_to_user_mode`, `traps.rs`) and leave
+    // through `ret_to_user` with the frame at the top of the stack.
     ".global ret_from_fork",
     "ret_from_fork:",
     "    bl      schedule_tail",
@@ -82,7 +83,8 @@ global_asm!(
     "    mov     x0, x20",
     "    mov     x1, x21",
     "    blr     x19",
-    "1:  b       ret_to_user",
+    "1:  bl      asm_exit_to_user_mode",
+    "    b       ret_to_user",
 );
 
 unsafe extern "C" {

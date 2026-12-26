@@ -17,7 +17,8 @@ use core::panic::PanicInfo;
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
 /// `:213-214`, `:264-265`, `:309`; `dup3`, `unlinkat`, `openat`, `close`,
 /// `pipe2` and `read` at `:36`, `:48`, `:74-75`, `:77`, `:82`; `brk`,
-/// `munmap` and `mmap` at `:258-259`, `:267`).
+/// `munmap` and `mmap` at `:258-259`, `:267`; the signal calls at
+/// `:165-171`).
 const NR_DUP3: u64 = 24;
 const NR_UNLINKAT: u64 = 35;
 const NR_OPENAT: u64 = 56;
@@ -28,6 +29,10 @@ const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
 const NR_EXIT_GROUP: u64 = 94;
 const NR_SCHED_YIELD: u64 = 124;
+const NR_KILL: u64 = 129;
+const NR_TKILL: u64 = 130;
+const NR_RT_SIGACTION: u64 = 134;
+const NR_RT_SIGPROCMASK: u64 = 135;
 const NR_REBOOT: u64 = 142;
 const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
@@ -41,9 +46,12 @@ const NR_WAIT4: u64 = 260;
 /// Error numbers (`errno-base.h:6-36`, `errno.h:8`).
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
+pub const ESRCH: i64 = 3;
+pub const EINTR: i64 = 4;
 pub const EIO: i64 = 5;
 pub const ENOEXEC: i64 = 8;
 pub const EBADF: i64 = 9;
+pub const ECHILD: i64 = 10;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EACCES: i64 = 13;
@@ -107,6 +115,23 @@ pub fn message_byte(i: usize) -> u8 {
 /// The signal a child sends its parent at exit (`signal.h:28`); `fork` is
 /// `clone(SIGCHLD)`.
 pub const SIGCHLD: u64 = 17;
+/// More signals (`signal.h:11-46`). `SIGCHLD` is a `u64`, because it is also
+/// a `clone` flag word.
+pub const SIGTRAP: i32 = 5;
+pub const SIGKILL: i32 = 9;
+pub const SIGUSR1: i32 = 10;
+pub const SIGSEGV: i32 = 11;
+pub const SIGUSR2: i32 = 12;
+pub const SIGPIPE: i32 = 13;
+pub const SIGTERM: i32 = 15;
+pub const SIGTSTP: i32 = 20;
+/// The two handlers that are not addresses, and how `sigprocmask` changes
+/// the mask (`signal-defs.h:71-89`).
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+pub const SIG_BLOCK: i32 = 0;
+pub const SIG_UNBLOCK: i32 = 1;
+pub const SIG_SETMASK: i32 = 2;
 /// More `clone` flags (`uapi/linux/sched.h:11-17`), and the ones that
 /// `vfork` uses.
 pub const CLONE_VM: u64 = 0x100;
@@ -402,6 +427,46 @@ pub fn getpid() -> i64 {
 /// `getppid()`.
 pub fn getppid() -> i64 {
     syscall6(NR_GETPPID, [0; 6])
+}
+
+/// `kill(pid, sig)`: 0, or a negative errno.
+pub fn kill(pid: i32, sig: i32) -> i64 {
+    syscall3(NR_KILL, pid as u64, sig as u64, 0)
+}
+
+/// `tkill(pid, sig)`: 0, or a negative errno.
+pub fn tkill(pid: i32, sig: i32) -> i64 {
+    syscall3(NR_TKILL, pid as u64, sig as u64, 0)
+}
+
+/// The bit of signal `sig` in a signal set.
+pub const fn sigbit(sig: i32) -> u64 {
+    1 << (sig - 1)
+}
+
+/// `rt_sigaction` with the kernel's 32-byte `struct sigaction`: handler,
+/// flags, restorer and mask. 0, or a negative errno.
+pub fn sigaction_raw(sig: i32, action: &[u64; 4]) -> i64 {
+    syscall6(NR_RT_SIGACTION, [sig as u64, action.as_ptr() as u64, 0, 8, 0, 0])
+}
+
+/// What `sig` does now, as in [`sigaction_raw`]; all ones if the call fails.
+pub fn sigaction_get(sig: i32) -> [u64; 4] {
+    let mut action = [u64::MAX; 4];
+    syscall6(NR_RT_SIGACTION, [sig as u64, 0, action.as_mut_ptr() as u64, 8, 0, 0]);
+    action
+}
+
+/// `rt_sigprocmask(how, &set, NULL, 8)`: 0, or a negative errno.
+pub fn sigprocmask(how: i32, set: u64) -> i64 {
+    syscall6(NR_RT_SIGPROCMASK, [how as u64, (&raw const set) as u64, 0, 8, 0, 0])
+}
+
+/// The signals that are blocked now.
+pub fn blocked() -> u64 {
+    let mut old = u64::MAX;
+    syscall6(NR_RT_SIGPROCMASK, [0, 0, (&raw mut old) as u64, 8, 0, 0]);
+    old
 }
 
 /// `mmap(addr, len, prot, flags, -1, off)`: the address, or a negative
@@ -866,6 +931,14 @@ pub fn undefined_instruction() -> ! {
     // kernel kills the program, so control never comes back here, as
     // `noreturn` says. It touches no memory and no stack.
     unsafe { asm!("udf #0", options(noreturn, nomem, nostack)) }
+}
+
+/// Runs a `brk` instruction, for the signal test. The kernel sends
+/// `SIGTRAP`, which ends the program unless it has a handler.
+pub fn breakpoint() {
+    // SAFETY: `brk` raises an exception, which the kernel turns into a
+    // signal. It touches no memory, no register and no stack.
+    unsafe { asm!("brk #0", options(nomem, nostack, preserves_flags)) }
 }
 
 #[panic_handler]

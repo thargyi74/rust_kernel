@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! User mode's way into the kernel: the hooks through which the exception
 //! code calls the kernel proper (M4 plan, Decision 10), and the report of
-//! a fault that kills a process. Linux counterpart: `invoke_syscall`'s
+//! a program's fault. Linux counterpart: `invoke_syscall`'s
 //! table (`arch/arm64/kernel/syscall.c:38-55`), `handle_mm_fault`'s call
 //! from `do_page_fault` (`arch/arm64/mm/fault.c`), `arm64_force_sig_*`
 //! (`arch/arm64/kernel/traps.c`) and `exit_to_user_mode`
@@ -24,12 +24,13 @@ pub struct KernelHooks {
     /// copy: `true` if a page is mapped there now, and the access is tried
     /// again.
     pub page_fault: fn(u64, FaultAccess) -> bool,
-    /// A fault that kills the running process; never returns.
-    pub user_fault: fn(UserFault) -> !,
-    /// The last thing before every return to EL0 from an exception: it
-    /// may switch to another task (preemption, Decision 6). It is called
-    /// on the task's own stack, with all of DAIF masked, and returns with
-    /// DAIF masked.
+    /// A fault that sends the running process a signal. It returns if a
+    /// signal handler will run; otherwise the process ends in it.
+    pub user_fault: fn(UserFault),
+    /// The last thing before every return to EL0, from an exception or of a
+    /// new task: it may switch to another task (preemption, Decision 6), and
+    /// deliver signals. It is called on the task's own stack, with all of
+    /// DAIF masked, and returns with DAIF masked.
     pub exit_to_user: fn(),
 }
 
@@ -67,12 +68,13 @@ pub(crate) fn handle_page_fault(addr: u64, access: FaultAccess) -> bool {
     hooks().is_some_and(|h| (h.page_fault)(addr, access))
 }
 
-/// Kills the running process for `fault`.
+/// Tells the kernel about `fault`, which ends the running process unless it
+/// handles the signal.
 ///
 /// # Panics
 ///
 /// Without hooks: no process can run before them.
-pub(crate) fn kill_for(fault: UserFault) -> ! {
+pub(crate) fn user_fault(fault: UserFault) {
     match hooks() {
         Some(h) => (h.user_fault)(fault),
         None => panic!("a user fault before set_kernel_hooks: {fault}"),
@@ -87,7 +89,7 @@ pub(crate) fn exit_to_user() {
     }
 }
 
-/// A fault that killed a user program: the signal it gets, the registers
+/// A fault in a user program: the signal it gets, the registers
 /// that Linux's report prints, and (through `Display`) the text after
 /// `unhandled exception: ` (`arm64_show_signal`, `traps.c:252-254`).
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +118,9 @@ pub(crate) enum FaultKind {
     /// An undefined instruction (`do_el0_undef` → `force_signal_inject`,
     /// `traps.c:409-436`, `:455-474`), reported with no ESR.
     Undefined,
+    /// A `brk` instruction (`send_user_sigtrap`, `debug-monitors.c:160-172`),
+    /// reported without its ESR.
+    Breakpoint,
     /// Any other class (`bad_el0_sync`, `traps.c:889-898`).
     Bad { class: &'static str },
 }
@@ -127,6 +132,7 @@ impl fmt::Display for UserFault {
         match self.kind {
             FaultKind::Abort { class, name } => write!(f, "{class}, ESR 0x{:016x}, {name}", self.esr),
             FaultKind::Undefined => f.write_str("undefined instruction"),
+            FaultKind::Breakpoint => f.write_str("User debug trap"),
             FaultKind::Bad { class } => {
                 write!(f, "{class}, ESR 0x{:016x}, Bad EL0 synchronous exception", self.esr)
             }

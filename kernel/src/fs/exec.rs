@@ -86,6 +86,8 @@ fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -
     mm_release(&me);
     // The exec cannot fail any more (`exec.c:1201`).
     do_close_on_exec(&me);
+    // The handlers' code is gone (`flush_signal_handlers`, `exec.c:1303`).
+    me.signal.lock().exec();
     me.set_comm(kbasename(path));
     drop(me);
     start_thread(entry, sp);

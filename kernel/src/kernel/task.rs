@@ -12,7 +12,9 @@ use foundation::sync::SpinLock;
 use foundation::task::Thread;
 use klib::fs::fdtable::FdTable;
 use klib::sched::NICE_0_WEIGHT;
+use klib::process::INIT_PID;
 use klib::sched::fair::Entity;
+use klib::signal::SignalState;
 
 /// A process ID. 0 is the idle task.
 pub type Pid = u32;
@@ -74,6 +76,10 @@ pub struct Task {
     /// which sleeps until `mm_release` takes this (Linux `vfork_done`). A
     /// leaf lock.
     pub vfork_parent: SpinLock<Option<Weak<Task>>>,
+    /// The signals: what each one does, which are blocked and which wait
+    /// (Linux `sighand`, `pending`, `blocked` and `signal`). A leaf lock:
+    /// wake the task after the guard is gone, because that takes `RQ`.
+    pub signal: SpinLock<SignalState>,
 }
 
 /// `name` cut to 15 bytes and NUL-padded, as `strscpy` cuts it.
@@ -86,7 +92,8 @@ fn comm_bytes(name: &[u8]) -> [u8; TASK_COMM_LEN] {
 
 impl Task {
     /// A running, not yet queued task of nice 0, named `comm` (cut to 15
-    /// bytes, as `strscpy` cuts it), with no address space and no files.
+    /// bytes, as `strscpy` cuts it), with no address space and no files. Its signals
+    /// all have the default action; PID 1 is safe from those.
     pub fn new(pid: Pid, thread: Arc<Thread>, comm: &str) -> Task {
         Task {
             pid,
@@ -97,6 +104,7 @@ impl Task {
             mm: SpinLock::new(None),
             files: SpinLock::new(FdTable::new()),
             vfork_parent: SpinLock::new(None),
+            signal: SpinLock::new(SignalState::new(pid == INIT_PID)),
         }
     }
 

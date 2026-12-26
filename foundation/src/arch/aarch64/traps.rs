@@ -22,7 +22,7 @@ use klib::arch::aarch64::esr::{
 };
 use klib::mm::layout::TASK_SIZE;
 use klib::mm::vma::FaultAccess;
-use klib::uapi::signal::SIGILL;
+use klib::uapi::signal::{SIGILL, SIGTRAP};
 
 /// How deep we are in fatal exception paths. A fault while reporting (a
 /// broken console, say) enters again; without this it would recurse until
@@ -155,7 +155,8 @@ extern "C" fn el1h_64_irq_handler(_regs: &mut PtRegs) {
 /// A synchronous exception from user mode (`el0t_64_sync_handler`,
 /// `entry-common.c:771-837`). It returns to EL0 through `ret_to_user`,
 /// unless a hook ends the process; the exit-to-user hook runs last, with
-/// DAIF masked, and may switch tasks first (`exit_to_user_mode`).
+/// DAIF masked, and may switch tasks or deliver signals first
+/// (`exit_to_user_mode`).
 ///
 /// It is not a fatal path: a user fault ends only the process, so it does
 /// not call [`fatal_enter`]. It runs only while a process runs, after the
@@ -174,6 +175,8 @@ extern "C" fn el0t_64_sync_handler(regs: *mut PtRegs) {
         Exception::InstrAbort { far, .. } => el0_abort(regs, esr, far, true),
         // `el0_undef` → `do_el0_undef` (`traps.c:455-474`).
         Exception::Undefined => user_fault(regs, esr, SIGILL, FaultKind::Undefined, None),
+        // `el0_brk64` → `do_el0_brk64` (`debug-monitors.c:251-259`).
+        Exception::Breakpoint { .. } => user_fault(regs, esr, SIGTRAP, FaultKind::Breakpoint, None),
         // `el0_inv` → `bad_el0_sync` (`traps.c:889-898`).
         _ => user_fault(regs, esr, SIGILL, FaultKind::Bad { class: class_str(esr) }, None),
     }
@@ -196,8 +199,8 @@ unsafe fn frame<'a>(regs: *mut PtRegs) -> &'a mut PtRegs {
 /// `do_mem_abort` → `do_page_fault`, `fault.c:984-1001`, `:560-713`), with
 /// DAIF unmasked as in Linux (`DAIF_PROCCTX`). A translation fault asks
 /// the kernel for a page first; if one is mapped now, the instruction runs
-/// again. Otherwise, and for every other fault, the process is killed with
-/// the signal and the name that `fault_info` gives.
+/// again. Otherwise, and for every other fault, the process gets the signal
+/// that `fault_info` gives.
 fn el0_abort(regs: *mut PtRegs, esr: u64, far: u64, instr: bool) {
     let access = if instr {
         FaultAccess::Exec
@@ -238,17 +241,18 @@ fn el0_svc(regs: *mut PtRegs) {
     unsafe { frame(regs) }.regs[0] = ret as u64;
 }
 
-/// A fault that kills the process: hand it, with the registers that the
-/// report prints, to the kernel's hook, with DAIF unmasked as Linux's
-/// signal delivery has it. The process never comes back. For an abort,
-/// `abort` is the address, and the access if it was a translation fault.
+/// A fault that gives the process a signal: hand it, with the registers that
+/// the report prints, to the kernel's hook, with DAIF unmasked as in Linux.
+/// If the hook returns, a handler waits, and the exit-to-user hook starts
+/// it; DAIF is masked again for that. For an abort, `abort` is the address,
+/// and the access if it was a translation fault.
 fn user_fault(
     regs: *mut PtRegs,
     esr: u64,
     signal: u8,
     kind: FaultKind,
     abort: Option<(u64, Option<FaultAccess>)>,
-) -> ! {
+) {
     let fault = {
         // SAFETY: `regs` is this exception's frame, and no hook runs while
         // `r` lives.
@@ -257,7 +261,18 @@ fn user_fault(
         UserFault { signal, addr, access, pc: r.pc, lr: r.regs[30], sp: r.sp, esr, kind }
     };
     local_daif_restore_procctx();
-    crate::user::kill_for(fault)
+    crate::user::user_fault(fault);
+    local_daif_mask();
+}
+
+/// The way of a new task to EL0, from `ret_from_fork`
+/// (`asm_exit_to_user_mode`, `entry-common.c`): mask DAIF, then run the
+/// exit-to-user hook, as after every exception. A signal may already wait
+/// for the task.
+#[unsafe(no_mangle)]
+extern "C" fn asm_exit_to_user_mode() {
+    local_daif_mask();
+    crate::user::exit_to_user();
 }
 
 /// Unmasks all of DAIF (`local_daif_restore(DAIF_PROCCTX)`,

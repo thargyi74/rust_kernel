@@ -23,6 +23,14 @@ pub const NR_EXIT: u64 = 93;
 pub const NR_EXIT_GROUP: u64 = 94;
 /// `sched_yield()` (`syscall.tbl:159`).
 pub const NR_SCHED_YIELD: u64 = 124;
+/// `kill(pid, sig)` (`syscall.tbl:165`).
+pub const NR_KILL: u64 = 129;
+/// `tkill(pid, sig)` (`syscall.tbl:166`).
+pub const NR_TKILL: u64 = 130;
+/// `rt_sigaction(sig, act, oact, sigsetsize)` (`syscall.tbl:170`).
+pub const NR_RT_SIGACTION: u64 = 134;
+/// `rt_sigprocmask(how, nset, oset, sigsetsize)` (`syscall.tbl:171`).
+pub const NR_RT_SIGPROCMASK: u64 = 135;
 /// `reboot(magic1, magic2, cmd, arg)` (`syscall.tbl:179`).
 pub const NR_REBOOT: u64 = 142;
 /// `getpid()` (`syscall.tbl:213`).

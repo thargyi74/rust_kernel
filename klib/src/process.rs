@@ -104,6 +104,11 @@ impl<T> ProcessTree<T> {
         self.nodes.get(&pid).map(|n| &n.item)
     }
 
+    /// Every process, by PID, the zombies too (`for_each_process`).
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.nodes.values().map(|n| &n.item)
+    }
+
     pub fn parent(&self, pid: Pid) -> Option<Pid> {
         self.nodes.get(&pid).map(|n| n.parent)
     }
@@ -194,6 +199,15 @@ mod tests {
         assert_eq!(t.parent(5), Some(4));
         assert_eq!(t.parent(1), Some(0));
         assert_eq!(t.parent(9), None);
+    }
+
+    #[test]
+    fn iter_gives_every_process_zombies_too() {
+        let mut t = tree();
+        t.exit(2, 0).unwrap();
+        assert_eq!(t.iter().copied().collect::<Vec<_>>(), ["init", "a", "b", "c", "d"]);
+        t.reap(1, WaitFor::Pid(2)).unwrap();
+        assert_eq!(t.iter().copied().collect::<Vec<_>>(), ["init", "b", "c", "d"]);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 use crate::fs::file::dup_fd;
 use crate::kernel::pid::{TASKLIST, alloc_pid};
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_new_task, wake_up_process};
+use crate::kernel::signal::fatal_signal_pending;
 use crate::kernel::task::{Task, TaskState};
 use crate::mm::mmap::{current_mm, user_pages_available};
 use alloc::sync::Arc;
@@ -22,9 +23,13 @@ use klib::uapi::signal::SIGCHLD;
 const FORK: u64 = SIGCHLD as u64;
 /// The flags of `vfork`, and of musl's `posix_spawn`.
 const VFORK: u64 = CLONE_VM | CLONE_VFORK | FORK;
-/// The pages that every child takes from the kernel: its stack, and one for
-/// the small objects in the heap. A zombie keeps them until it is reaped.
-const CHILD_PAGES: usize = (THREAD_SIZE / PAGE_SIZE) as usize + 1;
+/// The pages of an `Arc<Task>`, with its two counts. It is larger than every
+/// slab class, so the heap takes whole pages, a power of two of them.
+const TASK_PAGES: usize = (size_of::<Task>() + 2 * size_of::<usize>()).div_ceil(PAGE_SIZE as usize).next_power_of_two();
+/// The pages that every child takes from the kernel: its stack, its `Task`,
+/// and one for the small objects in the heap. A zombie keeps them until it is
+/// reaped.
+const CHILD_PAGES: usize = (THREAD_SIZE / PAGE_SIZE) as usize + TASK_PAGES + 1;
 
 /// `clone(flags, newsp, ...)`, which is only `fork` (`flags` is `SIGCHLD`,
 /// and `newsp` 0) or `vfork` (`flags` is [`VFORK`]); anything else is
@@ -36,7 +41,8 @@ const CHILD_PAGES: usize = (THREAD_SIZE / PAGE_SIZE) as usize + 1;
 ///
 /// `fork` copies the address space. `vfork` shares it, puts the child's
 /// stack at `newsp` (if it is not 0), and returns in the parent only once
-/// the child has a new program or has ended.
+/// the child has a new program or has ended, or once a signal has killed the
+/// parent.
 pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     let vfork = flags == VFORK;
     if !vfork && (flags != FORK || newsp != 0) {
@@ -67,6 +73,9 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     // `copy_files` (`fork.c:1669`).
     let files = dup_fd(&me);
     *child.files.lock() = files;
+    // `copy_sighand` (`fork.c:1699`): a copy for `vfork` too.
+    let signal = me.signal.lock().fork_copy();
+    *child.signal.lock() = signal;
     if vfork {
         *child.vfork_parent.lock() = Some(Arc::downgrade(&me));
     }
@@ -82,13 +91,21 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
 }
 
 /// Sleeps until `child` has called [`mm_release`] (`fork.c:1445-1463`).
-/// Other wake-ups, such as another child's exit, only check again.
+/// Other wake-ups, such as another child's exit or a signal with a handler,
+/// only check again. A signal that will kill this task ends the wait at once
+/// (`TASK_KILLABLE`): it takes the link, so that nobody wakes a task that is
+/// gone. The memory lives as long as the child uses it.
 fn wait_for_vfork_done(child: &Task) {
     loop {
         // Before the check, so that a release after it still wakes us.
         set_current_state(TaskState::Interruptible);
         if child.vfork_parent.lock().is_none() {
             set_current_state(TaskState::Running);
+            return;
+        }
+        if fatal_signal_pending() {
+            set_current_state(TaskState::Running);
+            child.vfork_parent.lock().take();
             return;
         }
         schedule();

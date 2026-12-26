@@ -2,8 +2,9 @@
 //! Linux counterpart: `init/main.c`.
 
 use crate::drivers::firmware::psci::psci_dt_init;
+use crate::kernel::entry::exit_to_user_mode_loop;
 use crate::kernel::irq::irq_selftest;
-use crate::kernel::sched::core::{current, exit_to_user_mode, sched_init};
+use crate::kernel::sched::core::{current, sched_init};
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
 use crate::fs::exec::kernel_execve;
@@ -11,7 +12,7 @@ use crate::fs::open::filp_open;
 use crate::fs::selftest::path_walk_selftest;
 use crate::init::initramfs::populate_rootfs;
 use crate::kernel::sched::selftest::{context_switch_selftest, exit_wait_selftest, leak_selftest, sched_selftest};
-use crate::kernel::signal::user_fault_kill;
+use crate::kernel::signal::force_sig_fault;
 use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
@@ -162,8 +163,8 @@ pub fn start_kernel(info: BootInfo) -> ! {
     set_kernel_hooks(KernelHooks {
         syscall: invoke_syscall,
         page_fault: handle_mm_fault,
-        user_fault: user_fault_kill,
-        exit_to_user: exit_to_user_mode,
+        user_fault: force_sig_fault,
+        exit_to_user: exit_to_user_mode_loop,
     });
     rest_init()
 }
