@@ -1,0 +1,13 @@
+diff --git a/foundation/src/arch/aarch64/entry.rs b/foundation/src/arch/aarch64/entry.rs
+index 06de48b..a22ce22 100644
+--- a/foundation/src/arch/aarch64/entry.rs
++++ b/foundation/src/arch/aarch64/entry.rs
+@@ -184,7 +184,7 @@ global_asm!(
+     "    mrs     x0, tpidr_el1",
+     "    lsl     x0, x0, #{OVERFLOW_STACK_SHIFT}",
+     "    add     sp, sp, x0",
+-    "    add     sp, sp, #{OVERFLOW_STACK_PAGES}, lsl #12",
++    "    add     x0, sp, #{OVERFLOW_STACK_PAGES}, lsl #12",
+     "    b       __bad_stack",
+     "    .org    .Lventry_start\\@ + 128",
+     ".endm",

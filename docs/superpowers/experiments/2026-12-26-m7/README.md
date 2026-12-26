@@ -1,0 +1,12 @@
+# M7: experiments that break the kernel on purpose
+
+A test is only worth something if it fails when the kernel is wrong. Each patch here breaks one thing, and the test beside it must notice. They belong to the [M7 plan](../../plans/2026-12-26-m7-smp.md).
+
+Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-name.patch`), never in the repository, and never commit the result. Run `cargo xtask test` in each copy. The patches fit the commit that added them; later code may need new ones.
+
+| Part | Patch | What it breaks | What must happen |
+|---|---|---|---|
+| 1 | `01-lock-held-unnoticed` | `schedule()` does not look at the count of held locks | Scenario `sched-locked` fails: the panic is missing |
+| 1 | `02-one-overflow-stack-offset` | The overflow stack's size is not added, so CPU 0 reports from below its own stack | Scenario `stack-overflow` fails: `BUG: the stack report runs on the wrong stack` |
+
+**Result: not run yet.**

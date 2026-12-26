@@ -1,0 +1,13 @@
+diff --git a/kernel/src/kernel/sched/core.rs b/kernel/src/kernel/sched/core.rs
+index efbd483..d65bfda 100644
+--- a/kernel/src/kernel/sched/core.rs
++++ b/kernel/src/kernel/sched/core.rs
+@@ -188,7 +188,7 @@ pub fn cond_resched() {
+ /// word.
+ pub fn schedule() {
+     let held = locks_held();
+-    if held != 0 {
++    if held == u32::MAX {
+         let s = if held == 1 { "" } else { "s" };
+         panic!("BUG: scheduling while atomic: {held} spinlock{s} held");
+     }
