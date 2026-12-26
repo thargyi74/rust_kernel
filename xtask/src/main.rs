@@ -9,6 +9,7 @@ mod initramfs;
 mod policy;
 mod qemu;
 mod scenarios;
+mod script;
 
 use qemu::Exit;
 use std::path::{Path, PathBuf};
@@ -333,8 +334,24 @@ fn test() -> Result<(), String> {
     for s in scenarios::SCENARIOS {
         let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
         let image = build_image(&features)?;
-        let out = qemu::run_with_timeout(qemu_command(&image, s.machine, s.cmdline), s.timeout)
-            .map_err(|e| format!("scenario {}: cannot start QEMU: {e}", s.name))?;
+        let qemu = qemu_command(&image, s.machine, s.cmdline);
+        let out = if s.script.is_empty() {
+            qemu::run_with_timeout(qemu, s.timeout)
+        } else {
+            script::run_script(qemu, s.script, s.timeout)
+        }
+        .map_err(|e| format!("scenario {}: cannot start QEMU: {e}", s.name))?;
+        if let Some(step) = out.stuck_at {
+            return Err(format!(
+                "scenario {}: QEMU ended with {:?} while step {} of {} waited for {:?}\n--- the last lines ---\n{}",
+                s.name,
+                out.exit,
+                step + 1,
+                s.script.len(),
+                s.script[step].wait,
+                script::last_lines(&out.output, 40)
+            ));
+        }
         if out.exit != Exit::Exited(Some(0)) {
             return Err(format!(
                 "scenario {}: QEMU ended with {:?}, expected a clean power-off\n--- log ---\n{}",

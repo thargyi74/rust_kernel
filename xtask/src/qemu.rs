@@ -6,7 +6,7 @@
 //! printed so far is returned, because the last lines usually say what broke.
 
 use std::io::{self, Read};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,9 +25,12 @@ pub enum Exit {
 pub struct RunOutcome {
     pub output: String,
     pub exit: Exit,
+    /// The step of a script (`script::run_script`) that the run never got
+    /// past, counted from 0.
+    pub stuck_at: Option<usize>,
 }
 
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Runs `cmd` with stdin closed, capturing stdout and stderr, and kills it if
 /// it is still running after `timeout`.
@@ -38,23 +41,7 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> io::Result<RunOu
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let output = Arc::new(Mutex::new(String::new()));
-    let readers = [
-        spawn_reader(
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            &output,
-        ),
-        spawn_reader(
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            &output,
-        ),
-    ];
+    let (output, readers) = spawn_readers(&mut child);
 
     let deadline = Instant::now() + timeout;
     let exit = loop {
@@ -69,21 +56,32 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> io::Result<RunOu
         thread::sleep(POLL_INTERVAL);
     };
 
-    for reader in readers.into_iter().flatten() {
+    for reader in readers {
         let _ = reader.join();
     }
     let output = std::mem::take(&mut *output.lock().expect("reader thread panicked"));
-    Ok(RunOutcome { output, exit })
+    Ok(RunOutcome { output, exit, stuck_at: None })
+}
+
+/// Starts copying the child's stdout and stderr into one buffer, which grows
+/// while the child runs. Join the threads once it has ended.
+pub(crate) fn spawn_readers(child: &mut Child) -> (Arc<Mutex<String>>, Vec<thread::JoinHandle<()>>) {
+    let output = Arc::new(Mutex::new(String::new()));
+    let pipes = [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
+    let readers = pipes.into_iter().flatten().map(|pipe| spawn_reader(pipe, &output)).collect();
+    (output, readers)
 }
 
 /// Copies a pipe into the shared buffer chunk by chunk until EOF.
 fn spawn_reader(
-    pipe: Option<Box<dyn Read + Send>>,
+    mut pipe: Box<dyn Read + Send>,
     sink: &Arc<Mutex<String>>,
-) -> Option<thread::JoinHandle<()>> {
-    let mut pipe = pipe?;
+) -> thread::JoinHandle<()> {
     let sink = Arc::clone(sink);
-    Some(thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok(n) = pipe.read(&mut buf) {
             if n == 0 {
@@ -93,7 +91,7 @@ fn spawn_reader(
                 .expect("output buffer poisoned")
                 .push_str(&String::from_utf8_lossy(&buf[..n]));
         }
-    }))
+    })
 }
 
 #[cfg(test)]

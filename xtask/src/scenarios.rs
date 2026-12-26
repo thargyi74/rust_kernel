@@ -3,6 +3,7 @@
 //! kernel, captures the serial console and checks it.
 
 use crate::bootlog::Expect;
+use crate::script::Step;
 use std::time::Duration;
 
 pub struct Scenario {
@@ -13,6 +14,8 @@ pub struct Scenario {
     pub machine: &'static str,
     /// The kernel's boot command line (QEMU's `-append`); none if empty.
     pub cmdline: &'static str,
+    /// What to type, and when. With an empty script stdin is closed.
+    pub script: &'static [Step],
     pub expect: Expect,
     /// A run longer than this is a hang, and fails.
     pub timeout: Duration,
@@ -24,6 +27,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "rust_kernel: booting on aarch64",
@@ -284,6 +288,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-panic"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "rust_kernel: booting on aarch64",
@@ -300,6 +305,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         machine: "virt,virtualization=on",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "rust_kernel: CurrentEL = EL2",
@@ -316,6 +322,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-fault"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "Internal error: Oops - BRK: 00000000f2000123 [#1]",
@@ -334,6 +341,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-nested-fault"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &["psci: probing for conduit method from DT."],
             must_contain_anywhere: &[],
@@ -351,6 +359,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-unmapped"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "rust_kernel: MMU on",
@@ -374,6 +383,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-early-lock"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: SpinLock used before the MMU is on"],
             must_contain_anywhere: &[],
@@ -388,6 +398,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-recursive-panic"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: ", "rust_kernel: recursive panic, powering off"],
             must_contain_anywhere: &[],
@@ -402,6 +413,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-oom"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: memory allocation of 8 bytes failed"],
             must_contain_anywhere: &[],
@@ -417,6 +429,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-stack-overflow"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "rust_kernel: MMU on",
@@ -437,6 +450,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-kstack-overflow"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "Insufficient stack space to handle exception!",
@@ -455,6 +469,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-init-exit"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &["Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000300"],
             must_contain_anywhere: &[],
@@ -472,6 +487,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-switch-in-irq"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "rust_kernel: context switch self-test OK",
@@ -490,6 +506,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &["test-sea"],
         machine: "virt",
         cmdline: "",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "psci: probing for conduit method from DT.",
@@ -508,6 +525,7 @@ pub const SCENARIOS: &[Scenario] = &[
         features: &[],
         machine: "virt",
         cmdline: "rdinit=/pie user_reserve_pages=8192 nonsense -- one \"two words\"",
+        script: &[],
         expect: Expect {
             must_contain: &[
                 "Kernel command line: rdinit=/pie user_reserve_pages=8192 nonsense",
