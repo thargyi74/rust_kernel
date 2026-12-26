@@ -56,30 +56,38 @@ const fn wait(wait: &'static str) -> Step {
     Step { wait, send: b"" }
 }
 
+/// The calls that busybox makes and our kernel does not have (M6 plan,
+/// Decision 15). `cat` tries `sendfile` first, and then reads and writes. `ls`
+/// and `poweroff` ask for the time, which musl does with `clock_gettime` and
+/// then `gettimeofday`; the scripts show no time. `poweroff` wants to tell a
+/// log service about the end, through a `socket`, and goes on without it.
+const BUSYBOX_UNKNOWN: &[&str] = &["sendfile", "clock_gettime", "gettimeofday", "socket"];
+
 /// The scenario `busybox`. Quotes split a word in each line that is typed, so
 /// its echo is never taken for the answer. The prompt is the directory, then
-/// ` # `. Enter sends `\r`, as a keyboard does.
+/// ` # `; the shell writes `~` for `/`, because `HOME` is `/`. Enter sends `\r`,
+/// as a keyboard does.
 const BUSYBOX_SCRIPT: &[Step] = &[
-    Step { wait: "/ # ", send: b"echo he''llo\r" },
+    Step { wait: "~ # ", send: b"echo he''llo\r" },
     wait("hello"),
-    Step { wait: "/ # ", send: b"ls /; echo \"ls=$?\"\r" },
+    Step { wait: "~ # ", send: b"ls /; echo \"ls=$?\"\r" },
     wait("etc"),
     wait("pipetest"),
     wait("ls=0"),
-    Step { wait: "/ # ", send: b"cat /etc/link-a -\r" },
+    Step { wait: "~ # ", send: b"cat /etc/link-a -\r" },
     // Now `cat` runs, so the terminal is in line mode.
     Step { wait: "linked", send: b"typed line\r" },
     // The echo, and then the line from `cat`.
     wait("typed line"),
     Step { wait: "typed line", send: b"\x04" },
-    Step { wait: "/ # ", send: b"false; echo \"st=$?\"\r" },
+    Step { wait: "~ # ", send: b"false; echo \"st=$?\"\r" },
     wait("st=1"),
-    Step { wait: "/ # ", send: b"echo \"n=$(ls / | grep et''c | wc -l)\"\r" },
+    Step { wait: "~ # ", send: b"echo \"n=$(ls / | grep et''c | wc -l)\"\r" },
     wait("n=1"),
-    Step { wait: "/ # ", send: b"echo da''ta > /tmp/f; echo mo''re >> /tmp/f; cat /tmp/f\r" },
+    Step { wait: "~ # ", send: b"echo da''ta > /tmp/f; echo mo''re >> /tmp/f; cat /tmp/f\r" },
     wait("data"),
     wait("more"),
-    Step { wait: "/ # ", send: b"cd /e''tc; pwd; /bin/busybox uname -m\r" },
+    Step { wait: "~ # ", send: b"cd /e''tc; pwd; /bin/busybox uname -m\r" },
     wait("/etc"),
     wait("aarch64"),
     Step { wait: "/etc # ", send: b"(sleep 1; echo sl''ept) & wait; echo \"w=$?\"\r" },
@@ -92,19 +100,19 @@ const BUSYBOX_SCRIPT: &[Step] = &[
 /// something before the key is typed: a key that comes earlier reaches the
 /// shell, which is still in raw mode.
 const CTRL_C_SCRIPT: &[Step] = &[
-    Step { wait: "/ # ", send: b"cat /etc/link-a -\r" },
+    Step { wait: "~ # ", send: b"cat /etc/link-a -\r" },
     Step { wait: "linked", send: b"half\x03" },
     wait("half^C"),
-    Step { wait: "/ # ", send: b"echo \"st=$?\"\r" },
+    Step { wait: "~ # ", send: b"echo \"st=$?\"\r" },
     wait("st=130"),
-    Step { wait: "/ # ", send: b"sh -c 'echo g\"\"o; exec sleep 100'\r" },
+    Step { wait: "~ # ", send: b"sh -c 'echo g\"\"o; exec sleep 100'\r" },
     Step { wait: "go", send: b"\x1c" },
     wait("^\\"),
-    Step { wait: "/ # ", send: b"echo \"st=$?\"\r" },
+    Step { wait: "~ # ", send: b"echo \"st=$?\"\r" },
     wait("st=131"),
-    Step { wait: "/ # ", send: b"ls / | cat > /dev/null; echo \"p=$?\"\r" },
+    Step { wait: "~ # ", send: b"ls / | cat > /dev/null; echo \"p=$?\"\r" },
     wait("p=0"),
-    Step { wait: "/ # ", send: b"poweroff -f\r" },
+    Step { wait: "~ # ", send: b"poweroff -f\r" },
 ];
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -726,8 +734,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["Kernel panic", "Out of memory", "unhandled exception", "panicked"],
         },
-        // `cat` tries `sendfile` first, and then reads and writes.
-        allowed_unknown: Some(&["sendfile"]),
+        allowed_unknown: Some(BUSYBOX_UNKNOWN),
         timeout: Duration::from_secs(120),
     },
     Scenario {
@@ -756,7 +763,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "panicked",
             ],
         },
-        allowed_unknown: Some(&["sendfile"]),
+        allowed_unknown: Some(BUSYBOX_UNKNOWN),
         timeout: Duration::from_secs(120),
     },
 ];

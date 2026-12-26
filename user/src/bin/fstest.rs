@@ -399,8 +399,9 @@ fn file_information() -> Result<(), u8> {
     check(console.mode == 0o020_600 && console.rdev == 0x501, 18)?;
     let tmp = stat(b"/tmp\0").map_err(|_| 18)?;
     check(tmp.mode == 0o041_777 && tmp.nlink == 2, 18)?;
-    // `/`, its `.`, and the `..` of `/dev`, `/etc` and `/tmp`.
-    check(stat(b"/\0").is_ok_and(|root| root.mode == 0o040_755 && root.nlink == 5), 18)?;
+    // `/`, its `.`, and the `..` of `/dev`, `/etc` and `/tmp`; and of `/bin`.
+    let links = 5 + u32::from(has_bin());
+    check(stat(b"/\0").is_ok_and(|root| root.mode == 0o040_755 && root.nlink == links), 18)?;
     let flags = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
     check(sys::fstatat(AT_FDCWD, MESSAGE, flags) == Ok(message), 18)?;
     check(stat(b"/nope\0") == Err(-ENOENT) && stat(b"\0") == Err(-ENOENT), 18)?;
@@ -429,8 +430,17 @@ fn file_information() -> Result<(), u8> {
     Ok(())
 }
 
-/// What `/` holds (`xtask/src/initramfs.rs`), after `.` and `..`.
-const ROOT_NAMES: [&[u8]; 21] = [
+/// Whether this is the image with busybox, which has a `/bin`.
+fn has_bin() -> bool {
+    stat(b"/bin\0").is_ok()
+}
+
+/// Where `bin` is in `ROOT_NAMES`.
+const BIN: usize = 21;
+
+/// What `/` holds (`xtask/src/initramfs.rs`), after `.` and `..`. The last one
+/// is there only in the image with busybox.
+const ROOT_NAMES: [&[u8]; BIN + 1] = [
     b".",
     b"..",
     b"dev",
@@ -452,6 +462,7 @@ const ROOT_NAMES: [&[u8]; 21] = [
     b"sigtest",
     b"ttytest",
     b"junk",
+    b"bin",
 ];
 
 /// One record of `getdents64`.
@@ -507,13 +518,14 @@ fn directory_lists() -> Result<(), u8> {
             let i = ROOT_NAMES.iter().position(|&name| name == entry.name).ok_or(20)?;
             check(!seen[i], 20)?;
             seen[i] = true;
-            // The first five are directories (`DT_DIR`), the others files
-            // (`DT_REG`). The root is its own parent.
-            check(entry.kind == if i < 5 { 4 } else { 8 }, 20)?;
+            // The first five and `bin` are directories (`DT_DIR`), the others
+            // files (`DT_REG`). The root is its own parent.
+            check(entry.kind == if i < 5 || i == BIN { 4 } else { 8 }, 20)?;
             check((entry.ino == root.ino) == (i < 2), 20)?;
         }
     }
-    check(seen.iter().all(|&s| s) && sys::getdents64(3, &mut buf) == 0, 20)?;
+    check(seen[..BIN].iter().all(|&s| s) && seen[BIN] == has_bin(), 20)?;
+    check(sys::getdents64(3, &mut buf) == 0, 20)?;
     check(sys::close(3) == 0 && open(MESSAGE, O_RDONLY) == 3, 20)?;
     check(sys::getdents64(3, &mut buf) == -ENOTDIR && sys::close(3) == 0, 20)?;
     check(sys::getdents64(3, &mut buf) == -EBADF, 20)?;
