@@ -1,0 +1,12 @@
+--- a/foundation/src/smp.rs
++++ b/foundation/src/smp.rs
+@@ -219,6 +219,9 @@
+ /// and a compare-and-exchange is unreliable on the Device memory that it
+ /// sees.
+ pub fn claim_panic() {
++    if PANIC_CPU.load(Relaxed) == 0 {
++        return;
++    }
+     let me = this_cpu() as u32 + 1;
+     let owner = if mmu_enabled() {
+         // The claim protects no data, so no ordering is needed.

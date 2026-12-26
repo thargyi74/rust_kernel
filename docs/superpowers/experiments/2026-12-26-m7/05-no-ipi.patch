@@ -1,0 +1,11 @@
+--- a/foundation/src/smp.rs
++++ b/foundation/src/smp.rs
+@@ -298,7 +298,7 @@
+ /// that this CPU wrote before, `cpu` sees in the handler and after it. It
+ /// takes no lock.
+ pub fn send_ipi(cpu: usize, ipi: Ipi) {
+-    if start_state(cpu) == CpuStart::Online {
++    if start_state(cpu) == CpuStart::Offline {
+         send_sgi(cpu, ipi as u8);
+     }
+ }

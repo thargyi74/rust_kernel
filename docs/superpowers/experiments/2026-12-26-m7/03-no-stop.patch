@@ -1,0 +1,11 @@
+--- a/foundation/src/smp.rs
++++ b/foundation/src/smp.rs
+@@ -311,7 +311,7 @@
+ pub fn stop_other_cpus() -> CpuMask {
+     let others = online().without(this_cpu());
+     for cpu in others.iter() {
+-        send_ipi(cpu, Ipi::Stop);
++        send_ipi(cpu, Ipi::Reschedule);
+     }
+     let (start, second) = (arch::read_cntvct(), arch::read_cntfrq());
+     loop {
