@@ -9,7 +9,7 @@
 ## Files read
 
 - `arch/arm64/kernel/head.S:355-406`: the first instructions of a second CPU
-- `arch/arm64/kernel/smp.c:113-262`, `:682-820`, `:994-1056`, `:1182`, `:1216-1300`: starting a CPU, finding the CPUs, interrupts between CPUs, stopping them all
+- `arch/arm64/kernel/smp.c:113-276`, `:682-820`, `:994-1056`, `:1182`, `:1216-1300`: starting a CPU, finding the CPUs, interrupts between CPUs, stopping them all
 - `arch/arm64/kernel/psci.c:25-46`, `drivers/firmware/psci/psci.c:217-232`: the firmware call that turns a CPU on
 - `kernel/smp.c:1116-1134`, `init/main.c:1658-1668`: when in the boot this happens
 - `include/linux/percpu-defs.h`, `mm/percpu.c:3312-3330`, `arch/arm64/include/asm/{percpu.h,current.h}`: per-CPU data

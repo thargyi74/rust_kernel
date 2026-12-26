@@ -19,8 +19,8 @@ mod sys;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, EAGAIN, EBADF, ECHO, EFAULT, EINTR, EINVAL, EIO, ENOTTY, EPERM, ESRCH, F_GETFL, F_SETFL, ICANON, ISIG,
-    Line, O_NONBLOCK, O_RDONLY, POLLIN, POLLOUT, PollFd, SIG_BLOCK, SIG_DFL, SIGCHLD, SIGHUP, SIGINT, SIGTTOU, TCGETS,
-    TCSETS, TCSETSF, TIOCSCTTY, TIOCSPGRP, TIOCSTI, nanosleep, ppoll, tcgetpgrp, tcsetpgrp,
+    Line, O_NONBLOCK, O_RDONLY, POLLIN, POLLOUT, PollFd, SIG_BLOCK, SIG_DFL, SIGCHLD, SIGHUP, SIGINT, SIGKILL,
+    SIGTTOU, TCGETS, TCSETS, TCSETSF, TIOCSCTTY, TIOCSPGRP, TIOCSTI, nanosleep, ppoll, tcgetpgrp, tcsetpgrp, WNOHANG,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -295,7 +295,13 @@ fn job_control(normal: &[u8; 36]) -> Result<(), u8> {
     check(tcsetpgrp(0, NO_PID) == -ESRCH && tcsetpgrp(0, 0) == -ESRCH && tcsetpgrp(0, -1) == -EINVAL, 11)?;
     check(sys::ioctl_raw(0, TIOCSPGRP, UNMAPPED) == -EFAULT, 11)?;
 
-    // Ctrl-C ends the group in front, and not this process.
+    // Ctrl-C ends the group in front, and nobody else. This process proves
+    // nothing, because no signal ends PID 1; so there is another one in its
+    // group.
+    let bystander = spawn(|| {
+        sys::spin_ms(LONG_MS);
+        1
+    });
     let child = spawn(|| {
         while tcgetpgrp(0) != Ok(sys::getpid()) {
             sys::sched_yield();
@@ -306,6 +312,10 @@ fn job_control(normal: &[u8; 36]) -> Result<(), u8> {
     });
     check(sys::setpgid(child, 0) == 0 && tcsetpgrp(0, child) == 0, 11)?;
     check(status_of(child) == SIGINT, 11)?;
+    // Time to end, if the signal went to it too.
+    sys::spin_ms(CHILD_MS);
+    check(sys::wait4(bystander, &mut status, WNOHANG) == 0, 11)?;
+    check(sys::kill(bystander, SIGKILL) == 0 && status_of(bystander) == SIGKILL, 11)?;
     // Now this process is behind. To come back it must block SIGTTOU, or
     // ignore it, as a shell does.
     check(tcsetpgrp(0, me as i32) == -ENOTTY && sys::tcsets(0, TCSETS, normal) == -EIO, 11)?;

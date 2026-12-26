@@ -188,9 +188,14 @@ impl<T> ProcessTree<T> {
     /// - `-EPERM`: the child is in another session, the process leads its
     ///   session, or the caller's session has no group `pgid`.
     pub fn setpgid(&mut self, caller: Pid, pid: i32, pgid: i32) -> Result<(), i64> {
-        let pgid = Pid::try_from(pgid).map_err(|_| -EINVAL)?;
+        // First what 0 means, and then the sign, as Linux does it: a negative
+        // `pid` with a `pgid` of 0 is a negative group.
+        let pgid = match (pid, pgid) {
+            (0, 0) => caller,
+            (pid, 0) => Pid::try_from(pid).map_err(|_| -EINVAL)?,
+            (_, pgid) => Pid::try_from(pgid).map_err(|_| -EINVAL)?,
+        };
         let pid = if pid == 0 { caller } else { Pid::try_from(pid).map_err(|_| -ESRCH)? };
-        let pgid = if pgid == 0 { pid } else { pgid };
         let session = self.sid(caller).ok_or(-ESRCH)?;
         let n = self.nodes.get(&pid).ok_or(-ESRCH)?;
         if n.parent == caller {
@@ -479,7 +484,8 @@ mod tests {
         assert_eq!((t.setpgid(4, 5, 4), t.pgid(5)), (Ok(()), Some(4)), "into a group that exists");
         assert_eq!((t.setpgid(4, 5, 1), t.pgid(5)), (Ok(()), Some(1)), "and into the first one");
         assert_eq!(t.setpgid(4, 0, -1), Err(-EINVAL), "a negative group");
-        assert_eq!(t.setpgid(4, -5, 0), Err(-ESRCH), "a negative PID");
+        assert_eq!(t.setpgid(4, -5, 0), Err(-EINVAL), "the group would be negative");
+        assert_eq!(t.setpgid(4, -5, 4), Err(-ESRCH), "a negative PID");
         assert_eq!(t.setpgid(4, 42, 0), Err(-ESRCH), "nobody");
         assert_eq!(t.setpgid(4, 2, 0), Err(-ESRCH), "a brother");
         assert_eq!(t.setpgid(1, 5, 0), Err(-ESRCH), "a grandchild");

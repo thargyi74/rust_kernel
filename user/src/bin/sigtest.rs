@@ -309,6 +309,10 @@ fn killed_asleep() -> Result<(), u8> {
             };
             1
         });
+        // Here too, as a shell does it: the child may start late.
+        if call == 3 {
+            sys::setpgid(child, 0);
+        }
         sys::spin_ms(HELPER_MS);
         let target = if call == 3 { -child } else { child };
         check(child > 0 && kill(target, SIGKILL) == 0 && status_of(child) == SIGKILL, 21)?;
