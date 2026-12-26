@@ -5,6 +5,7 @@
 
 use super::core::{cond_resched, current, current_runtime_ns};
 use super::kernel_thread;
+use crate::drivers::tty::tty_io::nr_tty_waiters;
 use crate::fs::file_table::nr_files;
 use crate::fs::pipe::nr_pipes;
 use crate::fs::ramfs::scratch_usage;
@@ -12,6 +13,7 @@ use crate::kernel::exit::{do_exit, kernel_wait};
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::task::Pid;
 use crate::kernel::umh::call_usermodehelper;
+use crate::mm::mmap::nr_address_spaces;
 use crate::pr_info;
 use crate::time::tick_common::jiffies;
 use crate::time::timer::nr_sleepers;
@@ -183,7 +185,12 @@ struct Live {
     pipes: usize,
     scratch_inodes: usize,
     scratch_bytes: usize,
+    /// The process tree, zombies too.
+    tasks: usize,
+    address_spaces: usize,
+    /// Who sleeps with a time limit, and who waits for a key.
     sleepers: usize,
+    tty_waiters: usize,
 }
 
 impl Live {
@@ -195,17 +202,22 @@ impl Live {
             pipes: nr_pipes(),
             scratch_inodes,
             scratch_bytes,
+            tasks: TASKLIST.lock().len(),
+            address_spaces: nr_address_spaces(),
             sleepers: nr_sleepers(),
+            tty_waiters: nr_tty_waiters(),
         }
     }
 }
 
-/// From PID 1 (M4 plan, Review Focus 4; M5 plan, Decision 12): runs the
+/// From PID 1 (M4 plan, Review Focus 4; M5 plan, Decision 12; M6 plan,
+/// Task 23): runs the
 /// test programs once to warm up (the heap and the kernel-stack tables keep
 /// pages they have taken), records the live counts, runs them `LEAK_RUNS`
 /// more times, and checks that nothing changed: fork, exec, exit and wait
 /// give back every kernel stack, page table, user page and `Task`, and the
-/// file calls every open file, pipe and scratch file.
+/// file calls every open file, pipe and scratch file. So do `vfork`, `munmap`,
+/// and a signal that ends a process while it sleeps inside a call.
 pub fn leak_selftest() {
     leak_run();
     let before = Live::now();
@@ -217,19 +229,22 @@ pub fn leak_selftest() {
         panic!("leak self-test: before {LEAK_RUNS} runs {before:?}, after them {after:?}");
     }
     pr_info!(
-        "rust_kernel: leak self-test OK ({} runs of forktest, fstest and pipetest; pages, files, pipes and scratch unchanged): {} pages free",
+        "rust_kernel: leak self-test OK ({} runs of forktest, fstest, pipetest, vforktest, memtest and sigtest; pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged): {} pages free",
         LEAK_RUNS,
         after.pages
     );
 }
 
-/// Runs each program as a child, which must exit 0, then reaps the orphan
-/// that `forktest` leaves to `init` (and any other) until none is left.
+/// Runs each program as a child, which must exit 0, then reaps the orphans
+/// that `forktest` and `sigtest` leave to `init` until none is left.
 fn leak_run() {
-    const PROGRAMS: [(&[u8], &[&[u8]]); 3] = [
+    const PROGRAMS: [(&[u8], &[&[u8]]); 6] = [
         (b"/forktest", &[b"forktest", b"quiet"]),
         (b"/fstest", &[b"fstest", b"quiet"]),
         (b"/pipetest", &[b"pipetest", b"quiet"]),
+        (b"/vforktest", &[b"vforktest", b"quiet"]),
+        (b"/memtest", &[b"memtest", b"quiet"]),
+        (b"/sigtest", &[b"sigtest", b"quiet"]),
     ];
     for (path, argv) in PROGRAMS {
         match call_usermodehelper(path, argv) {

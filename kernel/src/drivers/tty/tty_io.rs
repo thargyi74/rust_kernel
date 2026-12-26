@@ -70,6 +70,11 @@ pub fn with_tty<R>(f: impl FnOnce(&mut Tty) -> R) -> Result<R, i64> {
     TTY.lock().as_mut().map(f).ok_or(-EIO)
 }
 
+/// How many tasks wait for a key.
+pub fn nr_tty_waiters() -> usize {
+    with_tty(|tty| tty.read_wait.len()).unwrap_or(0)
+}
+
 /// Makes the terminal and turns on the UART's input. Needs the heap and the
 /// interrupt controller.
 ///

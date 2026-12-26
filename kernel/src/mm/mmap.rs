@@ -40,6 +40,20 @@ pub struct AddressSpace {
     brk: u64,
 }
 
+/// How many `AddressSpace`s exist. A leaf lock.
+static NR_ADDRESS_SPACES: SpinLock<usize> = SpinLock::new(0);
+
+/// How many address spaces exist in the whole system.
+pub fn nr_address_spaces() -> usize {
+    *NR_ADDRESS_SPACES.lock()
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        *NR_ADDRESS_SPACES.lock() -= 1;
+    }
+}
+
 /// The running task's address space; `None` for a kernel thread.
 pub fn current_mm() -> Option<SharedMm> {
     current().mm.lock().clone()
@@ -71,7 +85,13 @@ impl AddressSpace {
     /// An empty address space: no areas, nothing mapped (Linux `mm_alloc`).
     pub fn new() -> Result<Self, i64> {
         let pt = UserPageTable::new().map_err(map_errno)?;
-        Ok(AddressSpace { pt, vmas: VmaSet::default(), brk_start: 0, brk: 0 })
+        Ok(AddressSpace::counted(pt, VmaSet::default(), 0, 0))
+    }
+
+    /// The one place that makes an address space, so that each is counted.
+    fn counted(pt: UserPageTable, vmas: VmaSet, brk_start: u64, brk: u64) -> Self {
+        *NR_ADDRESS_SPACES.lock() += 1;
+        AddressSpace { pt, vmas, brk_start, brk }
     }
 
     /// Adds an area; `-EINVAL` if it is misaligned, empty, past
@@ -210,7 +230,7 @@ impl AddressSpace {
             return Err(-ENOMEM);
         }
         let pt = self.pt.duplicate().map_err(map_errno)?;
-        Ok(AddressSpace { pt, vmas: self.vmas.clone(), brk_start: self.brk_start, brk: self.brk })
+        Ok(AddressSpace::counted(pt, self.vmas.clone(), self.brk_start, self.brk))
     }
 
     /// Loads this space's table into `TTBR0` (Linux `switch_mm`).

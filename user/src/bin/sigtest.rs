@@ -2,7 +2,7 @@
 //! Signals (M6 plan, Tasks 10-12 and 21): `kill`, the mask, the default
 //! actions, handlers and the way back from them, interrupted and restarted
 //! calls, `SIGCHLD`, `SIGPIPE` and `rt_sigsuspend`; then process groups and
-//! sessions. Each step prints
+//! sessions, and processes that are killed in their sleep. Each step prints
 //! `sigtest: <what> OK`, or `sigtest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures; with
 //! `argv[1] == "after-exec"` it checks what step 10 left to it. Linux
@@ -245,7 +245,8 @@ fn run() -> Result<(), u8> {
     handling()?;
     interrupting()?;
     children()?;
-    groups()
+    groups()?;
+    killed_asleep()
 }
 
 /// A child that only waits for a signal.
@@ -286,6 +287,34 @@ fn groups() -> Result<(), u8> {
 
     check(passes(leader_rules) && passes(child_rules), 20)?;
     ok(b"setsid and setpgid errors");
+    Ok(())
+}
+
+/// Step 21: `SIGKILL` ends a process that sleeps inside a call. The leak
+/// self-test checks that nothing of it is left in a queue.
+fn killed_asleep() -> Result<(), u8> {
+    let (from, to) = pipe(0).ok_or(21)?;
+    for call in 0..4 {
+        let child = spawn(|| {
+            match call {
+                0 => sys::read(from, &mut [0; 1]),
+                // The terminal.
+                1 => sys::read(0, &mut [0; 1]),
+                2 => sys::nanosleep(LONG_MS as i64 / 1000, 0, &mut [0; 2]),
+                _ => {
+                    // The signal must end its child too.
+                    sys::setpgid(0, 0);
+                    i64::from(status_of(victim()))
+                }
+            };
+            1
+        });
+        sys::spin_ms(HELPER_MS);
+        let target = if call == 3 { -child } else { child };
+        check(child > 0 && kill(target, SIGKILL) == 0 && status_of(child) == SIGKILL, 21)?;
+    }
+    check(sys::close(from) == 0 && sys::close(to) == 0, 21)?;
+    ok(b"SIGKILL ends a process that sleeps");
     Ok(())
 }
 

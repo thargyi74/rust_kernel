@@ -150,7 +150,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
                 // Five runs of each after a warm-up leave every live count as
                 // it was.
-                "rust_kernel: leak self-test OK (5 runs of forktest, fstest and pipetest; pages, files, pipes and scratch unchanged)",
+                "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, memtest and sigtest; \
+                 pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged)",
                 "rust_kernel: scheduler self-test OK (sched-a ",
                 // PID 1 execs /init, which runs each program as its child.
                 // The PIDs are not pinned: the leak test uses a number of
@@ -321,6 +322,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "sigtest: ignored SIGCHLD leaves no zombie OK",
                 "sigtest: groups OK",
                 "sigtest: setsid and setpgid errors OK",
+                "sigtest: SIGKILL ends a process that sleeps OK",
                 "init: sigtest[",
                 "] exited with code 0",
                 // Two spinning processes interleave under preemption, each

@@ -79,6 +79,16 @@ impl WaitQueue {
         self.waiters.retain(|w| !is(w, t));
     }
 
+    /// How many tasks are in it.
+    pub fn len(&self) -> usize {
+        self.waiters.len()
+    }
+
+    /// Whether nobody is in it.
+    pub fn is_empty(&self) -> bool {
+        self.waiters.is_empty()
+    }
+
     /// Empties the queue, and returns who was in it, for [`wake_all`].
     pub fn take(&mut self) -> Vec<Weak<Task>> {
         core::mem::take(&mut self.waiters)
