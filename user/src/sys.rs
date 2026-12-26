@@ -13,12 +13,13 @@
 use core::arch::{asm, global_asm};
 use core::ffi::CStr;
 use core::panic::PanicInfo;
+use core::sync::atomic::AtomicU32;
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
 /// `:213-214`, `:264-265`, `:309`; `dup3`, `unlinkat`, `openat`, `close`,
 /// `pipe2` and `read` at `:36`, `:48`, `:74-75`, `:77`, `:82`; `brk`,
 /// `munmap` and `mmap` at `:258-259`, `:267`; the signal calls at
-/// `:165-171`).
+/// `:165-176`).
 const NR_DUP3: u64 = 24;
 const NR_UNLINKAT: u64 = 35;
 const NR_OPENAT: u64 = 56;
@@ -29,12 +30,13 @@ const NR_WRITE: u64 = 64;
 const NR_EXIT: u64 = 93;
 const NR_EXIT_GROUP: u64 = 94;
 const NR_SCHED_YIELD: u64 = 124;
-const NR_KILL: u64 = 129;
+pub const NR_KILL: u64 = 129;
 const NR_TKILL: u64 = 130;
 const NR_RT_SIGACTION: u64 = 134;
 const NR_RT_SIGPROCMASK: u64 = 135;
+const NR_RT_SIGRETURN: u64 = 139;
 const NR_REBOOT: u64 = 142;
-const NR_GETPID: u64 = 172;
+pub const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
 const NR_BRK: u64 = 214;
 const NR_MUNMAP: u64 = 215;
@@ -132,6 +134,12 @@ pub const SIG_IGN: u64 = 1;
 pub const SIG_BLOCK: i32 = 0;
 pub const SIG_UNBLOCK: i32 = 1;
 pub const SIG_SETMASK: i32 = 2;
+/// `sa_flags` (`signal-defs.h:30-65`; `SA_RESTORER`: `asm/signal.h:21`).
+pub const SA_SIGINFO: u64 = 4;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESETHAND: u64 = 0x8000_0000;
 /// More `clone` flags (`uapi/linux/sched.h:11-17`), and the ones that
 /// `vfork` uses.
 pub const CLONE_VM: u64 = 0x100;
@@ -186,6 +194,20 @@ global_asm!(
     "4: b {start}",
     ".popsection",
     start = sym start,
+);
+
+// Where a signal handler returns to (musl's `__restore_rt`): `rt_sigreturn`,
+// with `sp` at the frame, as the handler got it.
+global_asm!(
+    ".pushsection .text.__restore_rt, \"ax\"",
+    ".global __restore_rt",
+    ".type __restore_rt, %function",
+    "__restore_rt:",
+    "mov x8, #{nr}",
+    "svc #0",
+    "udf #0",
+    ".popsection",
+    nr = const NR_RT_SIGRETURN,
 );
 
 extern "C" fn start(sp: *const u64) -> ! {
@@ -450,6 +472,65 @@ pub fn sigaction_raw(sig: i32, action: &[u64; 4]) -> i64 {
     syscall6(NR_RT_SIGACTION, [sig as u64, action.as_ptr() as u64, 0, 8, 0, 0])
 }
 
+/// A signal handler: the signal, and with `SA_SIGINFO` the addresses of its
+/// `siginfo_t`, which starts the signal frame, and of its `ucontext` (else 0).
+pub type Handler = extern "C" fn(i32, u64, u64);
+
+/// `sigaction` as the C library makes it: `handler` is a [`Handler`]'s
+/// address, `SIG_DFL` or `SIG_IGN`, and a handler returns through our
+/// `__restore_rt`.
+pub fn sigaction(sig: i32, handler: u64, flags: u64, mask: u64) -> i64 {
+    sigaction_raw(sig, &[handler, flags | SA_RESTORER, __restore_rt as *const () as u64, mask])
+}
+
+/// The address of `f`, for [`sigaction`].
+pub fn handler(f: Handler) -> u64 {
+    f as *const () as u64
+}
+
+/// `rt_sigreturn` with the stack pointer at `frame`, which may be a bad one.
+pub fn sigreturn_to(frame: u64) -> ! {
+    // SAFETY: the kernel replaces every register from the frame, or ends the
+    // program, so nothing after the `svc` runs with this `sp`, as `noreturn`
+    // says.
+    unsafe {
+        asm!("mov sp, x9", "svc #0", "udf #0", in("x8") NR_RT_SIGRETURN, in("x9") frame, options(noreturn));
+    }
+}
+
+/// `kill(pid, sig)` with the stack pointer at `sp`, which may be a bad one.
+/// The signal must end the program.
+pub fn kill_with_stack(sp: u64, pid: i32, sig: i32) -> ! {
+    // SAFETY: nothing after the `svc` uses the stack: if the program still
+    // runs, `udf` ends it, as `noreturn` says.
+    unsafe {
+        asm!(
+            "mov sp, x9",
+            "svc #0",
+            "udf #0",
+            in("x8") NR_KILL,
+            in("x0") pid as u64,
+            in("x1") sig as u64,
+            in("x9") sp,
+            options(noreturn),
+        );
+    }
+}
+
+/// Writes `v` at `addr`, inside a signal frame.
+pub fn poke_u32(addr: u64, v: u32) {
+    // SAFETY: callers pass a 4-byte aligned address in the signal frame of
+    // the handler that runs. The kernel wrote the frame below the
+    // interrupted stack, so it is mapped and holds no Rust object.
+    unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+}
+
+/// Writes `v` at `addr`, inside a signal frame.
+pub fn poke_u64(addr: u64, v: u64) {
+    // SAFETY: as in `poke_u32`, for an 8-byte aligned address.
+    unsafe { core::ptr::write_volatile(addr as *mut u64, v) }
+}
+
 /// What `sig` does now, as in [`sigaction_raw`]; all ones if the call fails.
 pub fn sigaction_get(sig: i32) -> [u64; 4] {
     let mut action = [u64::MAX; 4];
@@ -541,7 +622,7 @@ pub fn spin_ms(ms: u64) {
 }
 
 /// Reads the `i32` at `addr`, which the kernel wrote (a `wait4` status
-/// outside every Rust object).
+/// outside every Rust object, or a field of a signal frame).
 pub fn peek_i32(addr: u64) -> i32 {
     // SAFETY: callers pass only an address the kernel has just written
     // through a successful system call, so it is mapped and readable, and
@@ -684,6 +765,8 @@ unsafe extern "C" {
     static __user_end: u8;
     /// The first instruction; only its address is used.
     fn _start();
+    /// Where a signal handler returns to; only its address is used.
+    fn __restore_rt();
 }
 
 /// The address where `_start` is now.
@@ -796,6 +879,121 @@ pub fn check_registers(id: u64, rounds: u64) -> u64 {
         );
     }
     mismatches
+}
+
+/// The signal test's register check: gives every register its own value, makes
+/// the system call `nr(a0, a1)`, and then waits until `flag` is not 0 or `ms`
+/// milliseconds are over. Returns whether every register still has its value:
+/// `x1`-`x30`, the condition flags, and the FP/SIMD registers. A handler that
+/// interrupts this program anywhere in between must not change one of them.
+/// Not checked: `x0`, the call's result, and `x11`, which the wait uses.
+pub fn check_all_registers_across(nr: u64, a0: u64, a1: u64, flag: &AtomicU32, ms: u64) -> bool {
+    let mut before = [0u64; 31];
+    for (i, v) in before.iter_mut().enumerate() {
+        *v = 0x5151_0000_0000_0000 | (i as u64 * 0x0101_0101);
+    }
+    (before[0], before[1], before[8]) = (a0, a1, nr);
+    (before[12], before[13]) = (flag.as_ptr() as u64, read_cntvct() + read_cntfrq() * ms / 1000);
+    let mut after = [0u64; 32];
+    fp_fill(9);
+    // SAFETY: the block saves x18-x30 and the address of `after` below `sp`
+    // (128 bytes, so `sp` stays 16-byte aligned) and restores them and `sp`
+    // before it ends; every other register it writes is an operand. It reads
+    // `before` and `flag`, and writes `after` and its own stack space: all of
+    // them live, and the asm is not `nomem`. The kernel writes a signal frame
+    // only below `sp`. The flags are clobbered (no `preserves_flags`), and it
+    // uses the stack (no `nostack`).
+    unsafe {
+        asm!(
+            "sub sp, sp, #128",
+            "stp x18, x19, [sp, #0]",
+            "stp x20, x21, [sp, #16]",
+            "stp x22, x23, [sp, #32]",
+            "stp x24, x25, [sp, #48]",
+            "stp x26, x27, [sp, #64]",
+            "stp x28, x29, [sp, #80]",
+            "stp x30, x10, [sp, #96]",
+            // N and C set, Z and V clear.
+            "mov x0, #0xa0000000",
+            "msr nzcv, x0",
+            "ldp x0, x1, [x9, #0]",
+            "ldp x2, x3, [x9, #16]",
+            "ldp x4, x5, [x9, #32]",
+            "ldp x6, x7, [x9, #48]",
+            "ldp x10, x11, [x9, #80]",
+            "ldp x12, x13, [x9, #96]",
+            "ldp x14, x15, [x9, #112]",
+            "ldp x16, x17, [x9, #128]",
+            "ldp x18, x19, [x9, #144]",
+            "ldp x20, x21, [x9, #160]",
+            "ldp x22, x23, [x9, #176]",
+            "ldp x24, x25, [x9, #192]",
+            "ldp x26, x27, [x9, #208]",
+            "ldp x28, x29, [x9, #224]",
+            "ldr x30, [x9, #240]",
+            "ldp x8, x9, [x9, #64]",
+            "svc #0",
+            // None of these changes the condition flags.
+            "2:",
+            "ldr w11, [x12]",
+            "cbnz w11, 3f",
+            "mrs x11, cntvct_el0",
+            "sub x11, x11, x13",
+            "tbnz x11, #63, 2b",
+            "3:",
+            "str x0, [sp, #112]",
+            "ldr x0, [sp, #104]",
+            "str x1, [x0, #8]",
+            "stp x2, x3, [x0, #16]",
+            "stp x4, x5, [x0, #32]",
+            "stp x6, x7, [x0, #48]",
+            "stp x8, x9, [x0, #64]",
+            "stp x10, x11, [x0, #80]",
+            "stp x12, x13, [x0, #96]",
+            "stp x14, x15, [x0, #112]",
+            "stp x16, x17, [x0, #128]",
+            "stp x18, x19, [x0, #144]",
+            "stp x20, x21, [x0, #160]",
+            "stp x22, x23, [x0, #176]",
+            "stp x24, x25, [x0, #192]",
+            "stp x26, x27, [x0, #208]",
+            "stp x28, x29, [x0, #224]",
+            "str x30, [x0, #240]",
+            "mrs x1, nzcv",
+            "str x1, [x0, #248]",
+            "ldr x1, [sp, #112]",
+            "str x1, [x0]",
+            "ldp x18, x19, [sp, #0]",
+            "ldp x20, x21, [sp, #16]",
+            "ldp x22, x23, [sp, #32]",
+            "ldp x24, x25, [sp, #48]",
+            "ldp x26, x27, [sp, #64]",
+            "ldp x28, x29, [sp, #80]",
+            "ldr x30, [sp, #96]",
+            "add sp, sp, #128",
+            inout("x9") before.as_ptr() => _,
+            inout("x10") after.as_mut_ptr() => _,
+            out("x0") _,
+            out("x1") _,
+            out("x2") _,
+            out("x3") _,
+            out("x4") _,
+            out("x5") _,
+            out("x6") _,
+            out("x7") _,
+            out("x8") _,
+            out("x11") _,
+            out("x12") _,
+            out("x13") _,
+            out("x14") _,
+            out("x15") _,
+            out("x16") _,
+            out("x17") _,
+        );
+    }
+    let fp = fp_check(9);
+    let same = (1..31).all(|i| i == 11 || after[i] == before[i]);
+    fp && same && after[31] == 0xa000_0000
 }
 
 /// The FP/SIMD registers as `fp_fill` loads them and `fp_check` stores them:
@@ -916,12 +1114,14 @@ pub fn fp_check_for(seed: u64, ms: u64) -> bool {
 }
 
 /// Reads 8 bytes at `addr`, for the user-fault test and to look at the
-/// program's own ELF header.
+/// program's own ELF header or at a signal frame.
 pub fn read_u64(addr: u64) -> u64 {
     // SAFETY: callers pass an address they may not read (the kernel image),
     // so the load faults, the kernel kills the program, and this function
     // never returns; or an 8-byte aligned one in the program's ELF header or
-    // program headers, which are mapped read-only and hold no Rust object.
+    // program headers, which are mapped read-only and hold no Rust object,
+    // or in the signal frame of the handler that runs, which holds none
+    // either.
     unsafe { core::ptr::read_volatile(addr as *const u64) }
 }
 

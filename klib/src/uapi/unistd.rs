@@ -31,6 +31,8 @@ pub const NR_TKILL: u64 = 130;
 pub const NR_RT_SIGACTION: u64 = 134;
 /// `rt_sigprocmask(how, nset, oset, sigsetsize)` (`syscall.tbl:171`).
 pub const NR_RT_SIGPROCMASK: u64 = 135;
+/// `rt_sigreturn()` (`syscall.tbl:176`).
+pub const NR_RT_SIGRETURN: u64 = 139;
 /// `reboot(magic1, magic2, cmd, arg)` (`syscall.tbl:179`).
 pub const NR_REBOOT: u64 = 142;
 /// `getpid()` (`syscall.tbl:213`).

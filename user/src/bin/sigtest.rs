@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Signals (M6 plan, Tasks 10-12): `kill`, the mask, the default actions.
-//! Each step prints `sigtest: <what> OK`, or `sigtest: FAIL step N` and
-//! returns N. With `argv[1] == "quiet"` it prints only failures. Linux
-//! counterpart: none (`tools/testing/selftests/signal` has similar checks).
+//! Signals (M6 plan, Tasks 10-12): `kill`, the mask, the default actions,
+//! handlers and the way back from them. Each step prints
+//! `sigtest: <what> OK`, or `sigtest: FAIL step N` and returns N. With
+//! `argv[1] == "quiet"` it prints only failures; with
+//! `argv[1] == "after-exec"` it checks what step 10 left to it. Linux
+//! counterpart: none (`tools/testing/selftests/signal` and
+//! `.../arm64/signal` have similar checks).
+//!
+//! The handlers only touch `static` atomics and their own signal frame, and
+//! make system calls.
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
@@ -11,10 +17,11 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use sys::{
-    EAGAIN, EINVAL, ESRCH, Line, O_NONBLOCK, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_UNBLOCK, SIGCHLD, SIGKILL, SIGTERM,
-    SIGTRAP, SIGTSTP, SIGUSR1, kill, sigbit,
+    EAGAIN, EINVAL, ESRCH, Handler, Line, MAP_ANONYMOUS, MAP_PRIVATE, NR_GETPID, NR_KILL, O_NONBLOCK, PROT_READ,
+    SA_NODEFER, SA_RESETHAND, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_UNBLOCK, SIGCHLD, SIGKILL, SIGSEGV, SIGTERM,
+    SIGTRAP, SIGTSTP, SIGUSR1, SIGUSR2, handler, kill, sigaction, sigbit,
 };
 
 /// How long a child runs that a signal must end: so long that the test sees
@@ -24,9 +31,46 @@ const LONG_MS: u64 = 5_000;
 const ORPHAN_MS: u64 = 60;
 /// No process has this PID.
 const NO_PID: i32 = 30_000;
+/// How long a helper waits, so that the other process is surely where the
+/// step wants it: many ticks of 4 ms.
+const HELPER_MS: u64 = 20;
+/// Past the program and far below the stack: no area holds it.
+const UNMAPPED: u64 = 0x50_0000;
+const PAGE: u64 = 4096;
+
+// Offsets in the signal frame (`klib/src/arch/aarch64/signal.rs`).
+const SI_CODE: u64 = 8;
+/// `si_pid`, or `si_addr` for a fault.
+const SI_FIELDS: u64 = 16;
+const UCONTEXT: u64 = 128;
+const SIGMASK: u64 = 168;
+const FAULT_ADDRESS: u64 = 304;
+const PC: u64 = 568;
+const PSTATE: u64 = 576;
+const RECORDS: u64 = 592;
+const FRAME_SIZE: u64 = 4688;
+const FPSIMD_MAGIC: u32 = 0x4650_8001;
+const FPSIMD_SIZE: u64 = 0x210;
+const ESR_MAGIC: u32 = 0x4553_5201;
+const ESR_SIZE: u64 = 0x10;
 
 /// Whether to print the OK lines.
 static LOUD: AtomicBool = AtomicBool::new(true);
+/// How many handlers have started.
+static COUNT: AtomicU32 = AtomicU32::new(0);
+/// `COUNT` when the first handler ended.
+static DURING: AtomicU32 = AtomicU32::new(0);
+/// The signal that `send_again` sends.
+static AGAIN: AtomicI32 = AtomicI32::new(0);
+/// Whether `look` saw what it should.
+static SEEN: AtomicBool = AtomicBool::new(false);
+/// The PID that `look` expects.
+static SENDER: AtomicI32 = AtomicI32::new(0);
+/// How `forge` changes its frame.
+static CASE: AtomicU32 = AtomicU32::new(0);
+/// The address and the `si_code` that `see_fault` expects.
+static FAULT: AtomicU64 = AtomicU64::new(0);
+static FAULT_CODE: AtomicI32 = AtomicI32::new(0);
 
 fn ok(what: &[u8]) {
     if LOUD.load(Relaxed) {
@@ -39,8 +83,13 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 }
 
 fn main(args: &sys::Args) -> i32 {
-    if args.arg(1) == Some(b"quiet") {
-        LOUD.store(false, Relaxed);
+    match args.arg(1) {
+        Some(b"after-exec") => {
+            let reset = sys::sigaction_get(SIGUSR1)[0] == SIG_DFL;
+            return i32::from(!(reset && sys::sigaction_get(SIGUSR2)[0] == SIG_IGN));
+        }
+        Some(b"quiet") => LOUD.store(false, Relaxed),
+        _ => {}
     }
     match run() {
         Ok(()) => 0,
@@ -111,8 +160,197 @@ extern "C" fn outlive_the_parent(out: u64) -> ! {
     sys::exit(0)
 }
 
+/// Counts this handler, and returns the new count.
+fn count() -> u32 {
+    let n = COUNT.load(Relaxed) + 1;
+    COUNT.store(n, Relaxed);
+    n
+}
+
+extern "C" fn just_count(_: i32, _: u64, _: u64) {
+    count();
+}
+
+/// For `SIGUSR1` with `SA_SIGINFO`: looks at the details, and makes every
+/// FP/SIMD register dirty.
+extern "C" fn look(sig: i32, info: u64, context: u64) {
+    let details = sig == SIGUSR1 && sys::peek_i32(info) == SIGUSR1 && sys::peek_i32(info + SI_CODE) == 0;
+    let sender = sys::peek_i32(info + SI_FIELDS) == SENDER.load(Relaxed);
+    SEEN.store(details && sender && context == info + UCONTEXT, Relaxed);
+    sys::fp_fill(8);
+    count();
+}
+
+/// Changes its own frame as `CASE` says. 0-7 make it a bad one.
+extern "C" fn forge(_: i32, frame: u64, _: u64) {
+    // The records start with the FP one; the rest is zeros.
+    let second = frame + RECORDS + FPSIMD_SIZE;
+    match CASE.load(Relaxed) {
+        // EL1h, 32-bit EL0, and interrupts masked.
+        0 => sys::poke_u64(frame + PSTATE, 0x5),
+        1 => sys::poke_u64(frame + PSTATE, 0x10),
+        2 => sys::poke_u64(frame + PSTATE, 0x80),
+        3 => sys::poke_u32(frame + RECORDS + 4, 0x200),
+        4 => {
+            sys::poke_u32(second, FPSIMD_MAGIC);
+            sys::poke_u32(second + 4, FPSIMD_SIZE as u32);
+        }
+        // Good records up to the last byte, and none that ends the list.
+        5 => {
+            let mut at = second;
+            while at < frame + FRAME_SIZE {
+                sys::poke_u32(at, ESR_MAGIC);
+                sys::poke_u32(at + 4, ESR_SIZE as u32);
+                at += ESR_SIZE;
+            }
+        }
+        6 => sys::sigreturn_to(frame + 8),
+        7 => sys::sigreturn_to(UNMAPPED),
+        8 => sys::poke_u64(frame + PC, exit_42 as *const () as u64),
+        _ => sys::poke_u64(frame + SIGMASK, u64::MAX),
+    }
+}
+
+/// Where the good forged frame goes on.
+extern "C" fn exit_42() -> ! {
+    sys::exit(42)
+}
+
+/// The first one sends `AGAIN` to itself, and notes how many handlers have
+/// started when it ends.
+extern "C" fn send_again(_: i32, _: u64, _: u64) {
+    if count() == 1 {
+        kill(me(), AGAIN.load(Relaxed));
+        DURING.store(COUNT.load(Relaxed), Relaxed);
+    }
+}
+
+/// Ends the program: with 0 if the fault is the expected one.
+extern "C" fn see_fault(sig: i32, info: u64, _: u64) {
+    let addr = FAULT.load(Relaxed);
+    let code = sys::peek_i32(info + SI_CODE) == FAULT_CODE.load(Relaxed);
+    let good = sys::read_u64(info + SI_FIELDS) == addr && sys::read_u64(info + FAULT_ADDRESS) == addr;
+    sys::exit(i32::from(!(sig == SIGSEGV && code && good)))
+}
+
 fn run() -> Result<(), u8> {
-    sending()
+    sending()?;
+    handling()
+}
+
+/// Installs `f` for `sig`. In a test this cannot fail; if it does, the
+/// signal's default action ends the child with the wrong status.
+fn on(sig: i32, f: Handler, flags: u64, mask: u64) {
+    sigaction(sig, handler(f), flags, mask);
+}
+
+/// The status of a child whose handler forges its frame as `case` says.
+fn forged(case: u32) -> i32 {
+    status_of(spawn(|| {
+        CASE.store(case, Relaxed);
+        on(SIGUSR1, forge, SA_SIGINFO, 0);
+        kill(me(), SIGUSR1);
+        // Only case 9 comes back here. All signals are blocked now, but
+        // nobody can block this one.
+        if case == 9 && sys::blocked() & sigbit(SIGTERM) != 0 {
+            kill(me(), SIGKILL);
+        }
+        1
+    }))
+}
+
+/// In a child: `SIGUSR1` runs `send_again` with `flags` and `mask`, and that
+/// sends `again`, which counts too. Whether `during` handlers had started
+/// when the first one ended, and 2 in the end.
+fn nests(again: i32, flags: u64, mask: u64, during: u32) -> bool {
+    passes(|| {
+        AGAIN.store(again, Relaxed);
+        on(SIGUSR2, just_count, 0, 0);
+        on(SIGUSR1, send_again, flags, mask);
+        kill(me(), SIGUSR1);
+        DURING.load(Relaxed) == during && COUNT.load(Relaxed) == 2 && sys::blocked() == 0
+    })
+}
+
+/// Whether a child that writes to `addr` gets `SIGSEGV` with `code`.
+fn faults(addr: u64, code: i32) -> bool {
+    status_of(spawn(|| {
+        FAULT.store(addr, Relaxed);
+        FAULT_CODE.store(code, Relaxed);
+        on(SIGSEGV, see_fault, SA_SIGINFO, 0);
+        sys::fill(addr, 1, 1, 1);
+        2
+    })) == 0
+}
+
+/// Steps 8-10: handlers, and `rt_sigreturn`.
+fn handling() -> Result<(), u8> {
+    let checked = passes(|| {
+        SENDER.store(me(), Relaxed);
+        on(SIGUSR1, look, SA_SIGINFO, 0);
+        let same = sys::check_all_registers_across(NR_KILL, me() as u64, SIGUSR1 as u64, &COUNT, LONG_MS);
+        same && SEEN.load(Relaxed) && COUNT.load(Relaxed) == 1
+    });
+    check(checked, 8)?;
+    // The same from an interrupt: the signal comes while the child waits.
+    SENDER.store(me(), Relaxed);
+    let (from, to) = pipe(0).ok_or(8)?;
+    let child = spawn(|| {
+        on(SIGUSR1, look, SA_SIGINFO, 0);
+        sys::write(to, b"r");
+        let same = sys::check_all_registers_across(NR_GETPID, 0, 0, &COUNT, LONG_MS);
+        i32::from(!(same && SEEN.load(Relaxed) && COUNT.load(Relaxed) == 1))
+    });
+    sys::close(to);
+    check(read_byte(from) == Some(b'r'), 8)?;
+    sys::close(from);
+    sys::spin_ms(HELPER_MS);
+    check(kill(child, SIGUSR1) == 0 && status_of(child) == 0, 8)?;
+    ok(b"a handler runs, and every register comes back");
+
+    for case in 0..8 {
+        check(forged(case) == SIGSEGV, 9)?;
+    }
+    check(forged(8) == 42 << 8, 9)?;
+    ok(b"a forged frame gives SIGSEGV");
+
+    // While a handler runs, its own signal waits, and so does `sa_mask`.
+    check(nests(SIGUSR1, 0, 0, 1) && nests(SIGUSR2, 0, sigbit(SIGUSR2), 1), 10)?;
+    check(nests(SIGUSR1, SA_NODEFER, 0, 2) && nests(SIGUSR2, 0, 0, 2), 10)?;
+    let once = spawn(|| {
+        on(SIGUSR1, just_count, SA_RESETHAND, 0);
+        kill(me(), SIGUSR1);
+        if COUNT.load(Relaxed) == 1 {
+            kill(me(), SIGUSR1);
+        }
+        1
+    });
+    check(status_of(once) == SIGUSR1, 10)?;
+    check(sys::sigaction_raw(SIGUSR1, &[handler(just_count), 0, 0, 0]) == -EINVAL, 10)?;
+    check(forged(9) == SIGKILL, 10)?;
+
+    const MAPERR: i32 = 1;
+    const ACCERR: i32 = 2;
+    let page = sys::mmap(0, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+    check(page > 0 && faults(UNMAPPED, MAPERR) && faults(page as u64, ACCERR), 10)?;
+    sys::munmap(page as u64, PAGE);
+    // No room for the frame: not even a `SIGSEGV` handler can help.
+    let lost = spawn(|| {
+        on(SIGUSR1, just_count, 0, 0);
+        on(SIGSEGV, just_count, 0, 0);
+        sys::kill_with_stack(UNMAPPED, me(), SIGUSR1)
+    });
+    check(status_of(lost) == SIGSEGV, 10)?;
+    let after_exec = spawn(|| {
+        on(SIGUSR1, just_count, 0, 0);
+        sigaction(SIGUSR2, SIG_IGN, 0, 0);
+        let argv = [c"sigtest".as_ptr() as u64, c"after-exec".as_ptr() as u64, 0];
+        sys::execve(c"/sigtest".as_ptr() as u64, argv.as_ptr() as u64, (&raw const argv[2]) as u64);
+        1
+    });
+    check(status_of(after_exec) == 0, 10)?;
+    ok(b"flags and masks");
+    Ok(())
 }
 
 /// Steps 1-7: sending, the mask and the default actions.

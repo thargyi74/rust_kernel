@@ -203,6 +203,10 @@ pub const SCENARIOS: &[Scenario] = &[
                 "sigtest: vfork and SIGKILL OK",
                 "unhandled exception: User debug trap",
                 "sigtest: brk gives SIGTRAP OK",
+                // Handlers and rt_sigreturn (Task 11; Review Focus 1).
+                "sigtest: a handler runs, and every register comes back OK",
+                "sigtest: a forged frame gives SIGSEGV OK",
+                "sigtest: flags and masks OK",
                 "init: sigtest[",
                 "] exited with code 0",
                 // Two spinning processes interleave under preemption, each
@@ -221,8 +225,9 @@ pub const SCENARIOS: &[Scenario] = &[
             ],
             // forktest's orphan is reaped by `init` whenever it exits: before
             // or after forktest itself. spin 1 started first, so it may end
-            // (and be reaped) before or after spin 2's last round.
-            must_contain_anywhere: &["init: reaped orphan [", "spin 1: done"],
+            // (and be reaped) before or after spin 2's last round. The kernel
+            // prints one line for each forged frame of sigtest.
+            must_contain_anywhere: &["init: reaped orphan [", "spin 1: done", "]: bad frame in rt_sigreturn: pc="],
             must_not_contain: &[
                 "Kernel panic",
                 "wrong address",

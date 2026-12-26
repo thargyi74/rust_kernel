@@ -7,8 +7,8 @@
 
 use crate::uapi::unistd::{
     NR_BRK, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_KILL, NR_MMAP,
-    NR_MUNMAP, NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_SCHED_YIELD, NR_TKILL,
-    NR_UNLINKAT, NR_WAIT4, NR_WRITE,
+    NR_MUNMAP, NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN,
+    NR_SCHED_YIELD, NR_TKILL, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
 };
 
 /// A system call, with each argument in its C type.
@@ -69,6 +69,9 @@ pub enum Syscall {
     /// `rt_sigprocmask(int how, sigset_t __user *nset, sigset_t __user
     /// *oset, size_t sigsetsize)` (`kernel/signal.c:3388`).
     RtSigprocmask { how: i32, nset: u64, oset: u64, size: u64 },
+    /// `rt_sigreturn(void)` (`arch/arm64/kernel/signal.c:1132`). Its argument is
+    /// the frame at the user stack pointer.
+    RtSigreturn,
     /// `reboot(int magic1, int magic2, unsigned int cmd, void __user
     /// *arg)` (`kernel/reboot.c:738`).
     Reboot { magic1: i32, magic2: i32, cmd: u32, arg: u64 },
@@ -119,6 +122,7 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_RT_SIGPROCMASK => {
             Syscall::RtSigprocmask { how: args[0] as i32, nset: args[1], oset: args[2], size: args[3] }
         }
+        NR_RT_SIGRETURN => Syscall::RtSigreturn,
         NR_REBOOT => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
         NR_GETPID => Syscall::Getpid,
         NR_GETPPID => Syscall::Getppid,
@@ -238,6 +242,7 @@ mod tests {
             decode(135, [HIGH | 2, 0x7f_0000_1000, 0, 8, 9, 9]),
             Syscall::RtSigprocmask { how: 2, nset: 0x7f_0000_1000, oset: 0, size: 8 }
         );
+        assert_eq!(decode(139, [5; 6]), Syscall::RtSigreturn);
     }
 
     #[test]
