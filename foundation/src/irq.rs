@@ -17,6 +17,8 @@ use crate::console::Console;
 use crate::drivers::irqchip::gic::Gic;
 use crate::mm::MmuOn;
 use crate::mm::kstack::KernelStack;
+use crate::per_cpu;
+use crate::smp::PerCpu;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::drivers::irqchip::gic::{GicError, find_gicv2, intid, sgi_to_self};
@@ -100,15 +102,15 @@ static GICC_VIRT: AtomicUsize = AtomicUsize::new(0);
 /// [`request_irq`] writes them.
 static HANDLERS: [AtomicUsize; NR_IRQS as usize] = [const { AtomicUsize::new(0) }; NR_IRQS as usize];
 
-/// Interrupts taken from user mode. One writer, the IRQ path, which runs
-/// with interrupts masked: a load and a store.
-static IRQS_FROM_USER: AtomicU64 = AtomicU64::new(0);
+/// Interrupts that each CPU took from user mode. One writer, that CPU's IRQ
+/// path, which runs with interrupts masked: a load and a store.
+static IRQS_FROM_USER: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 
-/// The IRQ stack's bottom and top (Linux: the per-CPU `irq_stack_ptr`),
-/// both 0 until [`init`]. Written once, before interrupts can arrive, and
-/// read without a lock.
-static IRQ_STACK_BOTTOM: AtomicU64 = AtomicU64::new(0);
-static IRQ_STACK_TOP: AtomicU64 = AtomicU64::new(0);
+/// Each CPU's IRQ stack, bottom and top (Linux: the per-CPU
+/// `irq_stack_ptr`), both 0 until [`init`]. Written once, before that CPU
+/// can take interrupts, and read without a lock.
+static IRQ_STACK_BOTTOM: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
+static IRQ_STACK_TOP: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 
 /// Finds the GICv2 in the boot device tree and remembers its ranges, for
 /// `paging_init` to map. It takes a [`BootFdt`] because the ranges become
@@ -170,8 +172,8 @@ fn gic(state: u8) -> Option<Gic> {
 pub fn init(_mmu: &MmuOn) -> Result<(), IrqError> {
     let gic = gic(MAPPED).ok_or(IrqError::NotProbed)?;
     let stack = KernelStack::new().ok_or(IrqError::NoIrqStack)?;
-    IRQ_STACK_BOTTOM.store(stack.bottom(), Relaxed);
-    IRQ_STACK_TOP.store(stack.top(), Relaxed);
+    IRQ_STACK_BOTTOM.this().store(stack.bottom(), Relaxed);
+    IRQ_STACK_TOP.this().store(stack.top(), Relaxed);
     // The IRQ stack is never freed, as in Linux.
     core::mem::forget(stack);
     gic.dist_init();
@@ -185,7 +187,7 @@ pub fn init(_mmu: &MmuOn) -> Result<(), IrqError> {
 /// store are enough.
 ///
 /// The handler runs in interrupt context, with interrupts masked, on the
-/// one IRQ stack. It must not take a `SpinLock` (the code it interrupted
+/// CPU's IRQ stack. It must not take a `SpinLock` (the code it interrupted
 /// may hold it), allocate, unmask interrupts, or switch threads
 /// (`schedule()`, `task::switch_to`; `switch_to` panics there).
 pub fn request_irq(intid: u32, handler: fn()) -> Result<(), IrqError> {
@@ -213,14 +215,14 @@ pub fn raise_sgi_self(sgi: u8) -> Result<(), IrqError> {
     Ok(())
 }
 
-/// How many interrupts were taken from user mode.
+/// How many interrupts were taken from user mode, on all CPUs.
 pub fn irqs_from_user() -> u64 {
-    IRQS_FROM_USER.load(Relaxed)
+    IRQS_FROM_USER.iter().map(|n| n.load(Relaxed)).sum()
 }
 
-/// The IRQ stack as `(bottom, top)`; `(0, 0)` before [`init`].
+/// This CPU's IRQ stack as `(bottom, top)`; `(0, 0)` before [`init`].
 pub fn irq_stack() -> (u64, u64) {
-    (IRQ_STACK_BOTTOM.load(Relaxed), IRQ_STACK_TOP.load(Relaxed))
+    (IRQ_STACK_BOTTOM.this().load(Relaxed), IRQ_STACK_TOP.this().load(Relaxed))
 }
 
 /// The current stack pointer, so a test can tell which stack it runs on.
@@ -238,11 +240,11 @@ pub(crate) fn do_interrupt_handler(from_user: bool) {
         handle_irq(from_user);
         return;
     }
-    // SAFETY: `top` is the top of the IRQ stack, a `KernelStack` that
+    // SAFETY: `top` is the top of this CPU's IRQ stack, a `KernelStack` that
     // `init` made and never frees: mapped, `THREAD_SIZE` long,
-    // `THREAD_ALIGN` aligned, and used by nothing else, because this runs
-    // only from the IRQ vectors with all of DAIF masked (no nesting), and
-    // `sp` is not on it.
+    // `THREAD_ALIGN` aligned, and used by nothing else: no other CPU uses
+    // it, and this CPU does only here, from the IRQ vectors, with all of
+    // DAIF masked (no nesting) and `sp` not on it.
     unsafe { arch::call_on_irq_stack(u64::from(from_user), irq_on_stack, top) }
 }
 
@@ -273,7 +275,8 @@ fn handler(intid: u32) -> Option<fn()> {
 /// nothing, so it cannot wait on the code it interrupted.
 fn handle_irq(from_user: bool) {
     if from_user {
-        IRQS_FROM_USER.store(IRQS_FROM_USER.load(Relaxed) + 1, Relaxed);
+        let n = IRQS_FROM_USER.this();
+        n.store(n.load(Relaxed) + 1, Relaxed);
     }
     let Some(gic) = gic(UP) else {
         // The CPU interface is off until `init`, so this cannot happen.

@@ -12,9 +12,15 @@
 //! flushes this CPU's TLB (M4 plan, Decision 8).
 
 use crate::arch;
+use crate::irq::{local_irq_restore, local_irq_save};
 use crate::mm::kernel_pt::kernel_slot_entry;
 use crate::mm::{alloc_pages, free_page_at, kernel_roots};
-use crate::sync::SpinLock;
+use crate::per_cpu;
+use crate::smp::PerCpu;
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{Relaxed, Release},
+};
 use klib::arch::aarch64::pgtable::{
     ENTRIES, Table, TableMemory, map, page_addr, table_addr, table_descriptor, translate, user_executable,
     with_page_addr,
@@ -26,10 +32,12 @@ use klib::mm::map::{Access, Attrs, MapError, Mapping, MemType};
 /// What one entry of a level-2 table covers: 2 MiB.
 const L2_ENTRY_SIZE: u64 = PAGE_SIZE * ENTRIES as u64;
 
-/// The root loaded in `TTBR0`: a user table's `L0`, or `None` for the
-/// kernel's own low table. Taken with IRQs masked, so a switch and a drop
-/// never interleave on this CPU.
-static LOADED: SpinLock<Option<PhysAddr>> = SpinLock::new(None);
+/// The root loaded in each CPU's `TTBR0`: the address of a user table's
+/// `L0`, or 0 for the kernel's own low table. Only its own CPU writes it,
+/// with IRQs masked, so a switch and a drop never interleave there. The
+/// store is `Release`, after the switch and its TLB flush: a CPU that reads
+/// the new value with `Acquire` knows that the old table is out of use.
+static LOADED: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserMapError {
@@ -302,18 +310,20 @@ impl UserPageTable {
 
     /// Loads this table into `TTBR0` (Linux `cpu_switch_mm`).
     pub fn activate(&self) {
-        let mut loaded = LOADED.lock_irqsave();
+        let flags = local_irq_save();
+        let (loaded, l0) = (LOADED.this(), self.l0.as_u64());
         // Already loaded: its TLB entries are its own (Linux's
         // `switch_mm_irqs_off` does nothing when `prev == next`).
-        if *loaded == Some(self.l0) {
-            return;
+        if loaded.load(Relaxed) != l0 {
+            // SAFETY: `l0` is a complete table whose `L1[1]` is the kernel's
+            // own slot entry, so the kernel's low mappings are unchanged.
+            // `Drop` loads the kernel table first if this one is still
+            // loaded here, so it is never freed while loaded: user tables
+            // are loaded on CPU 0 only.
+            unsafe { arch::switch_ttbr0(l0) };
+            loaded.store(l0, Release);
         }
-        // SAFETY: `l0` is a complete table whose `L1[1]` is the kernel's own
-        // slot entry, so the kernel's low mappings are unchanged. `Drop`
-        // loads the kernel table first if this one is still loaded, so it is
-        // never freed while loaded. One CPU until M7.
-        unsafe { arch::switch_ttbr0(self.l0.as_u64()) };
-        *loaded = Some(self.l0);
+        local_irq_restore(flags);
     }
 
     /// Frees every page and table this table owns (Linux `free_pgtables`
@@ -338,28 +348,31 @@ impl UserPageTable {
 /// Loads the kernel's own low table into `TTBR0`: kernel threads and idle
 /// run on it (M4 plan, Decision 8).
 pub fn activate_kernel_table() {
-    let mut loaded = LOADED.lock_irqsave();
-    if loaded.is_some() {
-        load_kernel_table(&mut loaded);
+    let flags = local_irq_save();
+    if LOADED.this().load(Relaxed) != 0 {
+        load_kernel_table();
     }
+    local_irq_restore(flags);
 }
 
-fn load_kernel_table(loaded: &mut Option<PhysAddr>) {
+/// The caller has masked IRQs.
+fn load_kernel_table() {
     // SAFETY: the kernel's own low table, made by `paging_init`, lives as
     // long as the kernel and maps the kernel slot.
     unsafe { arch::switch_ttbr0(kernel_roots().low.as_u64()) };
-    *loaded = None;
+    LOADED.this().store(0, Release);
 }
 
 impl Drop for UserPageTable {
     fn drop(&mut self) {
-        // IRQs stay masked until the table is off `TTBR0`. M7 must revisit
-        // this, when a table can be loaded on another CPU.
-        let mut loaded = LOADED.lock_irqsave();
-        if *loaded == Some(self.l0) {
-            load_kernel_table(&mut loaded);
+        // IRQs stay masked until the table is off this CPU's `TTBR0`. No
+        // other CPU loads a user table yet. Before one does, this must look
+        // at every CPU's `LOADED` (M7 plan, Task 11).
+        let flags = local_irq_save();
+        if LOADED.this().load(Relaxed) == self.l0.as_u64() {
+            load_kernel_table();
         }
-        drop(loaded);
+        local_irq_restore(flags);
         // Not loaded, and its TLB entries went with the last `TTBR0`
         // change (`tlbi vmalle1`), so the pages may go.
         self.free_all();

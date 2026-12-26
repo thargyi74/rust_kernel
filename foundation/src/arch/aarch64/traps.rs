@@ -11,7 +11,9 @@
 
 use super::entry::{PtRegs, overflow_stack_range};
 use crate::console::Console;
+use crate::per_cpu;
 use crate::power;
+use crate::smp::{PerCpu, this_cpu};
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
@@ -24,10 +26,11 @@ use klib::mm::layout::TASK_SIZE;
 use klib::mm::vma::FaultAccess;
 use klib::uapi::signal::{SIGILL, SIGTRAP};
 
-/// How deep we are in fatal exception paths. A fault while reporting (a
-/// broken console, say) enters again; without this it would recurse until
-/// the stack ran out. Plain load and store only: this runs with the MMU off.
-static FATAL: AtomicU8 = AtomicU8::new(0);
+/// How deep each CPU is in fatal exception paths. A fault while reporting
+/// (a broken console, say) enters again; without this it would recurse
+/// until the stack ran out. Plain load and store only: this runs with the
+/// MMU off.
+static FATAL: PerCpu<AtomicU8> = per_cpu!(AtomicU8::new(0));
 
 /// Linux's `die_counter` (`traps.c:178`): the `[#n]` of `Internal error`.
 static DIE_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -36,10 +39,11 @@ static DIE_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// second entry powers off at once, and the third (powering off faulted)
 /// halts. It prints nothing: the report that failed may be the console.
 pub(crate) fn fatal_enter() {
-    match FATAL.load(Relaxed) {
-        0 => FATAL.store(1, Relaxed),
+    let fatal = FATAL.this();
+    match fatal.load(Relaxed) {
+        0 => fatal.store(1, Relaxed),
         1 => {
-            FATAL.store(2, Relaxed);
+            fatal.store(2, Relaxed);
             power::power_off()
         }
         _ => super::halt(),
@@ -102,7 +106,7 @@ fn die_kernel_fault(msg: &str, far: u64, esr: u64, regs: &PtRegs) -> ! {
 /// passed [`fatal_enter`].
 fn panic_unhandled(desc: &str, regs: &PtRegs, esr: u64) -> ! {
     let class = class_str(esr);
-    let _ = writeln!(Console, "Unhandled {desc} exception on CPU0, ESR 0x{esr:016x} -- {class}");
+    let _ = writeln!(Console, "Unhandled {desc} exception on CPU{}, ESR 0x{esr:016x} -- {class}", this_cpu());
     show_regs(regs);
     panic!("Unhandled exception")
 }
@@ -332,8 +336,8 @@ extern "C" fn unhandled_handler(regs: &mut PtRegs, vector: u64) -> ! {
 }
 
 /// The kernel `sp` ran into the guard page (`handle_bad_stack` →
-/// `panic_bad_stack`, `traps.c:903-929`). Reached from `__bad_stack`, on the
-/// overflow stack. The task stack is the running thread's, or the boot
+/// `panic_bad_stack`, `traps.c:903-929`). Reached from `__bad_stack`, on this
+/// CPU's overflow stack. The task stack is the running thread's, or the boot
 /// stack before `task::init_idle`; the IRQ stack is `[0..0]` before
 /// `irq::init`.
 #[unsafe(no_mangle)]
@@ -345,6 +349,7 @@ extern "C" fn handle_bad_stack(regs: &mut PtRegs) -> ! {
         (s.start().as_u64(), s.end().as_u64())
     });
     let (ovf_start, ovf_end) = overflow_stack_range();
+    let on_overflow_stack = (ovf_start..ovf_end).contains(&super::current_sp());
     let _ = writeln!(Console, "Insufficient stack space to handle exception!");
     let _ = writeln!(Console, "ESR: 0x{esr:016x} -- {}", class_str(esr));
     let _ = writeln!(Console, "FAR: 0x{far:016x}");
@@ -353,5 +358,10 @@ extern "C" fn handle_bad_stack(regs: &mut PtRegs) -> ! {
     let _ = writeln!(Console, "IRQ stack:      [0x{irq_start:016x}..0x{irq_end:016x}]");
     let _ = writeln!(Console, "Overflow stack: [0x{ovf_start:016x}..0x{ovf_end:016x}]");
     show_regs(regs);
+    // `kernel_ventry` picks the stack by hand. A wrong sum would write over
+    // other data and look right.
+    if !on_overflow_stack {
+        panic!("BUG: the stack report runs on the wrong stack");
+    }
     panic!("kernel stack overflow")
 }

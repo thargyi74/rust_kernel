@@ -18,6 +18,7 @@ mod drivers;
 pub mod irq;
 pub mod mm;
 pub mod power;
+pub mod smp;
 pub mod sync;
 pub mod task;
 pub mod time;

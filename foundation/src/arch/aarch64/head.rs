@@ -24,6 +24,9 @@ global_asm!(
     "    .long   0x644d5241",    // magic: \"ARM\\x64\"
     "    .long   0",             // res5: no PE/COFF header
     "primary_entry:",
+    // This is CPU 0 (`foundation::smp`). First of all, because an exception
+    // or a panic asks for the number.
+    "    msr     tpidr_el1, xzr",
     // Keep the DTB pointer in a callee-saved register until Rust runs.
     "    mov     x19, x0",
     // Let EL0 and EL1 use the FP/SIMD registers: `CPACR_EL1.FPEN = 0b11`

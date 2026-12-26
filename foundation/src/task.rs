@@ -14,12 +14,14 @@
 //! [`CURRENT`] holds one strong count of it, made by `Arc::into_raw`. A
 //! switch moves that count into [`LAST`] and puts `next`'s in `CURRENT`;
 //! the thread that runs next drops `LAST`, once the switch has saved the
-//! old thread's registers. Both statics use plain loads and stores: only
-//! `switch_to` and `schedule_tail` write them, with IRQs masked, on the one
-//! CPU (until M7).
+//! old thread's registers. Each CPU has its own two, and only its own
+//! `switch_to` and `schedule_tail` write them, with IRQs masked, so plain
+//! loads and stores are enough.
 
 use crate::arch::{self, CpuContext, PtRegs};
 use crate::mm::kstack::KernelStack;
+use crate::per_cpu;
+use crate::smp::PerCpu;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::ptr;
@@ -93,10 +95,11 @@ impl Thread {
     }
 }
 
-/// The running thread; null before [`init_idle`].
-static CURRENT: AtomicPtr<Thread> = AtomicPtr::new(ptr::null_mut());
-/// The thread that just switched away, until the next thread drops it.
-static LAST: AtomicPtr<Thread> = AtomicPtr::new(ptr::null_mut());
+/// The thread that each CPU runs; null before [`init_idle`].
+static CURRENT: PerCpu<AtomicPtr<Thread>> = per_cpu!(AtomicPtr::new(ptr::null_mut()));
+/// The thread that just switched away on each CPU, until the next thread
+/// drops it.
+static LAST: PerCpu<AtomicPtr<Thread>> = per_cpu!(AtomicPtr::new(ptr::null_mut()));
 
 /// Makes the boot code a [`Thread`] on the boot stack, and the current one
 /// (Linux `init_idle(current, ...)` from `sched_init`). Needs the heap.
@@ -105,11 +108,11 @@ static LAST: AtomicPtr<Thread> = AtomicPtr::new(ptr::null_mut());
 ///
 /// On a second call.
 pub fn init_idle() {
-    if !CURRENT.load(Relaxed).is_null() {
+    if !CURRENT.this().load(Relaxed).is_null() {
         panic!("init_idle called twice");
     }
     let idle = Arc::new(Thread::new(Stack::Boot, CpuContext::zero()));
-    CURRENT.store(Arc::into_raw(idle).cast_mut(), Relaxed);
+    CURRENT.this().store(Arc::into_raw(idle).cast_mut(), Relaxed);
 }
 
 /// The running thread.
@@ -118,7 +121,7 @@ pub fn init_idle() {
 ///
 /// Before [`init_idle`].
 pub fn current() -> Arc<Thread> {
-    let p = CURRENT.load(Relaxed);
+    let p = CURRENT.this().load(Relaxed);
     if p.is_null() {
         panic!("task::current before init_idle");
     }
@@ -197,7 +200,7 @@ pub fn switch_to(next: Arc<Thread>) {
     if !arch::irqs_disabled() {
         panic!("switch_to with IRQs on");
     }
-    // Every interrupt handler runs on the one IRQ stack. A thread stopped
+    // Every interrupt handler runs on its CPU's IRQ stack. A thread stopped
     // there would leave its frames for the next interrupt to overwrite.
     // Before `irq::init` the range is empty, and handlers run on the
     // thread's own stack; `init_idle` comes later, so no switch is
@@ -206,14 +209,14 @@ pub fn switch_to(next: Arc<Thread>) {
     if (irq_bottom..irq_top).contains(&arch::current_sp()) {
         panic!("BUG: scheduling while atomic: switch_to from an interrupt handler");
     }
-    let prev = CURRENT.load(Relaxed);
+    let prev = CURRENT.this().load(Relaxed);
     if prev.is_null() {
         panic!("switch_to before init_idle");
     }
     if ptr::eq(prev, Arc::as_ptr(&next)) {
         return;
     }
-    if !LAST.load(Relaxed).is_null() {
+    if !LAST.this().load(Relaxed).is_null() {
         panic!("switch_to: the last switch was never finished");
     }
     let next = Arc::into_raw(next);
@@ -233,8 +236,8 @@ pub fn switch_to(next: Arc<Thread>) {
         unsafe { arch::fpsimd_load_state(next_t.fp.get()) };
     }
     prev_t.tls.store(arch::tls_thread_switch(next_t.tls.load(Relaxed)), Relaxed);
-    LAST.store(prev, Relaxed);
-    CURRENT.store(next.cast_mut(), Relaxed);
+    LAST.this().store(prev, Relaxed);
+    CURRENT.this().store(next.cast_mut(), Relaxed);
     // SAFETY: IRQs are masked (checked above), on the one CPU. `prev` is the
     // running thread, so only this switch writes its context, and nothing
     // reads it until a switch loads it again. Its saved `sp` lies on its own
@@ -249,10 +252,12 @@ pub fn switch_to(next: Arc<Thread>) {
 
 /// Drops the thread that switched away to get here (Linux
 /// `finish_task_switch` → `put_task_struct_rcu_user`). Its registers are
-/// saved by now, so its stack may go with it.
+/// saved by now, so its stack may go with it. The slot is this CPU's now,
+/// which need not be the CPU where this thread once stopped.
 fn finish_task_switch() {
-    let last = LAST.load(Relaxed);
-    LAST.store(ptr::null_mut(), Relaxed);
+    let slot = LAST.this();
+    let last = slot.load(Relaxed);
+    slot.store(ptr::null_mut(), Relaxed);
     if !last.is_null() {
         // SAFETY: `last` is the count that `CURRENT` held for the thread
         // that switched away; `switch_to` moved it here, unchanged.
@@ -279,7 +284,7 @@ extern "C" fn schedule_tail() {
 /// On the idle thread, whose boot stack has no user frame, and before
 /// [`init_idle`].
 pub(crate) fn current_frame() -> *mut PtRegs {
-    let p = CURRENT.load(Relaxed);
+    let p = CURRENT.this().load(Relaxed);
     if p.is_null() {
         panic!("task::current_frame before init_idle");
     }
@@ -410,7 +415,7 @@ pub fn set_user_tls(v: u64) {
 /// [`init_idle`], for the bad-stack report. It takes no lock and changes
 /// no count, so it is safe on the overflow stack.
 pub(crate) fn current_stack_range_unlocked() -> Option<(u64, u64)> {
-    let p = CURRENT.load(Relaxed);
+    let p = CURRENT.this().load(Relaxed);
     if p.is_null() {
         return None;
     }

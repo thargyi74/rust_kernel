@@ -12,8 +12,10 @@
 //! only through `ret_to_user`: from an EL0 exception, or from
 //! `ret_from_fork` with the frame that `start_thread` wrote.
 
+use super::this_cpu;
 use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
+use klib::cpumask::NR_CPUS;
 
 /// The saved registers (Linux `struct pt_regs`, `ptrace.h:154-170`, cut down
 /// to what M3 uses). The assembly gets its offsets from `offset_of!`, as
@@ -56,8 +58,13 @@ pub(crate) const NO_SYSCALL: u64 = u64::MAX;
 /// `sp` is 0.
 const STACK_SHIFT: u32 = klib::mm::layout::THREAD_SHIFT;
 
-/// The size of the stack that reports a stack overflow.
-const OVERFLOW_STACK_SIZE: usize = 16 * 1024;
+/// The size of the stack that reports a stack overflow, as a power of two.
+/// Each CPU has one.
+const OVERFLOW_STACK_SHIFT: usize = 14;
+const OVERFLOW_STACK_SIZE: usize = 1 << OVERFLOW_STACK_SHIFT;
+
+// `add sp, sp, #N, lsl #12` in `kernel_ventry` can add only whole 4 KiB.
+const _: () = assert!(OVERFLOW_STACK_SIZE.is_multiple_of(1 << 12));
 
 // `sp` must stay 16-byte aligned after `sub sp, sp, #PT_REGS_SIZE`
 // (`ptrace.h:173`).
@@ -152,10 +159,12 @@ global_asm!(
     // spare register: `x0` and `sp` briefly hold each other's sum. Bit
     // STACK_SHIFT of a valid kernel `sp` is 0 (kernel.ld aligns the stack to
     // twice its size). If it is 1, `sp` has run into the guard below the
-    // stack: stash `sp` and `x0` in two EL0 registers we do not use yet,
-    // switch to the overflow stack and report. Linux's "already on the
-    // overflow stack" check is left out: `handle_bad_stack` never returns,
-    // and `FATAL` bounds any re-entry.
+    // stack: stash `sp` and `x0` in two EL0 registers (the program that
+    // used them never runs again), switch to this CPU's overflow stack and
+    // report. Only `x0` and `sp` are free, so `sp` does part of the sum:
+    // the stack of CPU n ends at `overflow_stack + (n + 1) * SIZE`. Linux's
+    // "already on the overflow stack" check is left out: `handle_bad_stack`
+    // never returns, and `FATAL` bounds any re-entry.
     ".macro kernel_ventry el, ht, regsize, label",
     "    .balign 128",
     ".Lventry_start\\@:",
@@ -169,9 +178,13 @@ global_asm!(
     "0:  msr     tpidr_el0, x0",            // the sp, minus the frame
     "    sub     x0, sp, x0",
     "    msr     tpidrro_el0, x0",          // the original x0
-    "    adrp    x0, overflow_stack_top",
-    "    add     x0, x0, :lo12:overflow_stack_top",
+    "    adrp    x0, overflow_stack",
+    "    add     x0, x0, :lo12:overflow_stack",
     "    mov     sp, x0",
+    "    mrs     x0, tpidr_el1",
+    "    lsl     x0, x0, #{OVERFLOW_STACK_SHIFT}",
+    "    add     sp, sp, x0",
+    "    add     sp, sp, #{OVERFLOW_STACK_PAGES}, lsl #12",
     "    b       __bad_stack",
     "    .org    .Lventry_start\\@ + 128",
     ".endm",
@@ -276,15 +289,14 @@ global_asm!(
     "    ldp     x29, x30, [sp], #16",
     "    ret",
     //
-    // The overflow stack, in .bss (Linux: `overflow_stack`, 4 KiB,
-    // `memory.h:142`; our debug-build panic path needs more).
+    // The overflow stacks, one after the other by CPU number, in .bss
+    // (Linux: the per-CPU `overflow_stack`, 4 KiB, `memory.h:142`; our
+    // debug-build panic path needs more).
     ".section .bss.overflow_stack, \"aw\", %nobits",
     ".balign 16",
     ".global overflow_stack",
     "overflow_stack:",
-    "    .space {OVERFLOW_STACK_SIZE}",
-    ".global overflow_stack_top",
-    "overflow_stack_top:",
+    "    .space {OVERFLOW_STACK_SIZE} * {NR_CPUS}",
     ".text",
     PT_REGS_SIZE = const size_of::<PtRegs>(),
     S_LR = const offset_of!(PtRegs, regs) + 30 * 8,
@@ -292,7 +304,10 @@ global_asm!(
     S_PC = const offset_of!(PtRegs, pc),
     S_SYSCALLNO = const offset_of!(PtRegs, syscallno),
     STACK_SHIFT = const STACK_SHIFT,
+    OVERFLOW_STACK_SHIFT = const OVERFLOW_STACK_SHIFT,
     OVERFLOW_STACK_SIZE = const OVERFLOW_STACK_SIZE,
+    OVERFLOW_STACK_PAGES = const OVERFLOW_STACK_SIZE >> 12,
+    NR_CPUS = const NR_CPUS,
 );
 
 // `stp x30, x21, [sp, #S_LR]` stores `sp` right after `regs[30]`, and
@@ -305,15 +320,15 @@ unsafe extern "C" {
     fn __call_on_irq_stack(arg: u64, f: extern "C" fn(u64), stack_top: u64);
     /// The table above.
     static vectors: u8;
-    /// The overflow stack above: its lowest byte and one past its top.
+    /// The overflow stacks above: the lowest byte of CPU 0's.
     static overflow_stack: u8;
-    static overflow_stack_top: u8;
 }
 
-/// Where the overflow stack lies, for the bad-stack report.
+/// Where this CPU's overflow stack lies, for the bad-stack report.
 pub(crate) fn overflow_stack_range() -> (u64, u64) {
     // Taking the address of an extern static is safe; we never read through it.
-    ((&raw const overflow_stack) as u64, (&raw const overflow_stack_top) as u64)
+    let bottom = (&raw const overflow_stack) as u64 + (this_cpu() * OVERFLOW_STACK_SIZE) as u64;
+    (bottom, bottom + OVERFLOW_STACK_SIZE as u64)
 }
 
 /// Runs `f(arg)` on the stack whose top is `stack_top`, then returns to

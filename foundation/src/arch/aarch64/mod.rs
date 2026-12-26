@@ -51,6 +51,17 @@ pub fn read_id_aa64mmfr1() -> u64 {
     v
 }
 
+/// This CPU's number, from `TPIDR_EL1`: `primary_entry` put 0 there. User
+/// mode can neither read nor write the register.
+pub(crate) fn this_cpu() -> usize {
+    let cpu: usize;
+    // SAFETY: reading TPIDR_EL1 has no side effects and touches no memory.
+    // The asm is not `pure`, so the compiler reads the register again each
+    // time: after a thread switch the answer may be another one.
+    unsafe { asm!("mrs {}, tpidr_el1", out(reg) cpu, options(nomem, nostack, preserves_flags)) };
+    cpu
+}
+
 /// Stops this CPU for good: waits for events forever (Linux: `cpu_park_loop`).
 pub(crate) fn halt() -> ! {
     loop {

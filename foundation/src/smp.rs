@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Several CPUs: which one runs this code, and data that each CPU has for
+//! itself. Linux counterpart: `include/linux/smp.h` (`smp_processor_id`),
+//! `include/linux/percpu-defs.h` and `kernel/smp.c`.
+//!
+//! Linux keeps the address of a CPU's data in `TPIDR_EL1`. We keep the
+//! CPU's number there, and [`PerCpu`] is an ordinary array: no `unsafe`,
+//! and a wrong number is a panic, not a wild pointer.
+
+use crate::arch;
+use klib::cpumask::CpuMask;
+pub use klib::cpumask::NR_CPUS;
+
+/// The number of the CPU that runs this code (`smp_processor_id`): 0 is
+/// the boot CPU.
+///
+/// A thread changes its CPU only inside `task::switch_to`: the kernel is
+/// not preempted. So the number holds until the caller switches threads,
+/// and code that does must ask again.
+pub fn this_cpu() -> usize {
+    arch::this_cpu()
+}
+
+/// The CPUs that run. Only the boot CPU, until the others are started.
+pub fn online() -> CpuMask {
+    CpuMask::of(0)
+}
+
+/// One CPU's value, alone in its cache line (Linux
+/// `____cacheline_aligned`): a store by one CPU does not slow the others.
+#[repr(align(64))]
+pub struct CacheAligned<T>(T);
+
+impl<T> CacheAligned<T> {
+    pub const fn new(value: T) -> Self {
+        CacheAligned(value)
+    }
+}
+
+/// A `T` for each CPU (Linux `DEFINE_PER_CPU`). Make one with
+/// [`per_cpu!`](crate::per_cpu).
+///
+/// Every CPU may read every entry, so `T` must be `Sync`, as in any
+/// `static`. Usually it is an atomic that only its own CPU writes, with
+/// interrupts masked if a handler writes it too. Then plain loads and
+/// stores are enough.
+pub struct PerCpu<T>([CacheAligned<T>; NR_CPUS]);
+
+impl<T> PerCpu<T> {
+    pub const fn new(all: [CacheAligned<T>; NR_CPUS]) -> Self {
+        PerCpu(all)
+    }
+
+    /// This CPU's entry (`this_cpu_ptr`). It works with the MMU off.
+    pub fn this(&self) -> &T {
+        self.of(this_cpu())
+    }
+
+    /// The entry of `cpu` (`per_cpu_ptr`).
+    ///
+    /// # Panics
+    ///
+    /// If there is no such CPU number.
+    pub fn of(&self, cpu: usize) -> &T {
+        &self.0[cpu].0
+    }
+
+    /// Every CPU's entry, from CPU 0 up, whether the CPU runs or not.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().map(|entry| &entry.0)
+    }
+}
+
+/// `per_cpu!(value)`: a [`PerCpu`](crate::smp::PerCpu) that starts with
+/// the constant `value` on every CPU.
+#[macro_export]
+macro_rules! per_cpu {
+    ($value:expr) => {
+        $crate::smp::PerCpu::new([const { $crate::smp::CacheAligned::new($value) }; $crate::smp::NR_CPUS])
+    };
+}
