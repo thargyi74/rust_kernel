@@ -288,25 +288,35 @@ impl SignalState {
     /// `fatal_signal_pending`, which only looks for `SIGKILL`, because there
     /// `complete_signal` turns every deadly signal into one).
     pub fn fatal_pending(&self) -> bool {
+        self.fatal().is_some()
+    }
+
+    /// The lowest waiting signal that will end the process.
+    fn fatal(&self) -> Option<u8> {
         let mut open = self.pending.minus(self.blocked);
         while let Some(sig) = open.first() {
             if self.actions[sig as usize - 1].handler == SIG_DFL && !self.dropped(sig) {
-                return true;
+                return Some(sig);
             }
             open.del(sig);
         }
-        false
+        None
     }
 
     /// Take the next signal (`get_signal` and `next_signal`,
-    /// `kernel/signal.c:2876-3123`, `:185-229`): one that a fault sent
-    /// first, then the lowest number. The ones without effect are forgotten
-    /// on the way.
+    /// `kernel/signal.c:2876-3123`, `:185-229`): one that ends the process
+    /// first, then one that a fault sent, then the lowest number. The ones
+    /// without effect are forgotten on the way.
+    ///
+    /// The deadly one must come first: a `vfork` parent stops waiting because
+    /// of it (`fatal_pending`), and a handler that ran before it could block
+    /// it. In Linux `complete_signal` makes it a `SIGKILL` for this
+    /// (`:1006-1031`).
     pub fn take(&mut self) -> Taken {
         loop {
             let open = self.pending.minus(self.blocked);
             let synchronous = SigSet(open.0 & SigSet::SYNCHRONOUS.0);
-            let Some(sig) = synchronous.first().or(open.first()) else { return Taken::None };
+            let Some(sig) = self.fatal().or(synchronous.first()).or(open.first()) else { return Taken::None };
             self.pending.del(sig);
             if self.dropped(sig) {
                 continue;
@@ -548,6 +558,21 @@ mod tests {
             order.push(info.signo);
         }
         assert_eq!(order, [5, 11, 31, 10, 15, 64]);
+    }
+
+    #[test]
+    fn a_deadly_signal_comes_before_every_handler() {
+        // The handler of SIGINT would block SIGTERM, and the process would
+        // live on after `fatal_pending` said that it dies.
+        let mut s = SignalState::new(false);
+        let blocks_all = SigAction { mask: SigSet::ALL, ..h(0) };
+        s.action(SIGINT, Some(blocks_all)).unwrap();
+        s.action(SIGSEGV, Some(blocks_all)).unwrap();
+        for sig in [SIGINT, SIGSEGV, SIGTERM] {
+            assert!(s.send(from(sig, 5)));
+        }
+        assert!(s.fatal_pending());
+        assert_eq!(s.take(), Taken::Kill(from(SIGTERM, 5)));
     }
 
     #[test]

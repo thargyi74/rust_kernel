@@ -244,7 +244,8 @@ mod tests {
         assert_eq!(t.zombie_status(2), Some(0x300));
         assert_eq!(t.reap_self(2), Some("a"));
         // Gone: nobody can reap it a second time.
-        assert_eq!((t.get(2), t.reap_self(2)), (None, None));
+        assert_eq!(t.get(2), None);
+        assert_eq!(t.reap_self(2), None);
         assert_eq!(t.reap(1, WaitFor::Pid(2)).err(), Some(WaitError::NoChild));
     }
 
