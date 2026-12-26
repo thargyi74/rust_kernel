@@ -581,6 +581,9 @@ pub fn wake_up_process(t: &Arc<Task>) -> bool {
     loop {
         // It moves, so it is awake already, and its mover queues it.
         let Some(cpu) = t.cpu() else { return false };
+        if cfg!(feature = "test-smp") {
+            smp_selftest::in_wake(t);
+        }
         match with_rq_of(cpu, |rq| rq.try_to_wake_up(t)) {
             WakeUp::Elsewhere => {}
             WakeUp::Awake => return false,

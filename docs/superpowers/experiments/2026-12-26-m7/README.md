@@ -19,7 +19,7 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 3 | `08-no-pull` | An idle CPU takes no task from another one | `cargo xtask scenario smp` fails: `balance self-test: only CPUs 0 have run a task` |
 | 3 | `09-mutex-open` | The mutex never makes anybody wait | `cargo xtask scenario smp` fails: `two threads had the lock at once` |
 | 3 | `10-pull-during-switch` | An idle CPU may take a task while the last CPU still saves its registers | `cargo xtask scenario smp` fails in the forced wake-up test: `moves to CPU 1, but still runs on another one` |
-| 3 | `11-no-cpu-recheck` | A wake-up does not look again, under the lock, whether the task still belongs to that CPU. A short wait before the lock makes the race more likely | `cargo xtask scenario smp --times 20` fails in the pass with pairs that move, most likely with `enqueue of PID ..., which is already queued`. The pass with pairs that stay cannot see it |
+| 3 | `11-no-cpu-recheck` | A wake-up does not look again, under the lock, whether the task still belongs to that CPU | `cargo xtask scenario smp` fails in the forced wake-up test: `enqueue of PID ..., which is already queued` |
 
 The numbers 06 to 08 are used twice, because the M7 plan had fixed the names for Part 3 before Part 2 needed more patches. Always use the full name.
 
@@ -39,3 +39,12 @@ With patch 02 the report writes over whatever lies below the overflow stacks in 
 - Patch 06: a timeout. The last line of the log is the message that never ends.
 - Patch 07: failed in run 1 of 20; `Kernel panic - not syncing` comes right after a dot.
 - Patch 08: failed in run 1 of 20; seven lines of other CPUs are inside the report, the last one cut off.
+
+**Result for Part 3, first round (2026-12-27, commit `7aa0d84`, on the test PC, each patch once): five of six were noticed.**
+- Patch 06: `another CPU still uses the next thread`.
+- Patch 07: failed in run 1 of 20; `pair 1 stands still at turn 159`.
+- Patch 08: `only CPUs 0 have run a task, with loads [9, 0, 0, 0, 0, 0, 0, 0]`.
+- Patch 09: `two threads had the lock at once`; 19,480 turns were counted, not 20,000.
+- Patch 10: `PID 18 moves to CPU 1, but still runs on another one`. The CPU that panicked held the lock of a run queue, so three others waited for it with interrupts masked and could not be stopped. The report came all the same.
+- **Patch 11 was not noticed: `smp` passed 20 of 20 times.** In that form it also waited a little before the lock, to make the race more likely. By chance the race is too rare, and most of the time it does no harm that can be seen. The forced wake-up test has a third race for it since then, and the patch has no wait any more.
+- The pairs that move found 06 and 10, before the forced test had its turn. The forced test comes first now, so it must notice 06, 10 and 11 by itself. **This second round is still open.**

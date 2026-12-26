@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Scheduler self-tests for several CPUs, for the scenarios `smp` and
-//! `smp-8`. Linux counterpart: none exactly; the two forced races are the
+//! `smp-8`. Linux counterpart: none exactly; the forced races are the
 //! ones that `try_to_wake_up` (`kernel/sched/core.c:4274`) explains in its
 //! comments.
 //!
-//! A race that comes once in many boots is no test. So [`in_switch`] and
-//! [`in_move`] hold a CPU in the middle of a switch and of a move, until
-//! another CPU has done what must not go wrong there. Every wait has a limit
-//! by the hardware counter, and nobody waits with a run queue locked.
+//! A race that comes once in many boots is no test. So [`in_switch`],
+//! [`in_move`] and [`in_wake`] hold a CPU in the middle of a switch, of a move
+//! and of a wake-up, until another CPU has done what must not go wrong there.
+//! Every wait has a limit by the hardware counter, and nobody waits with a run
+//! queue locked.
 
 use super::core::{
     cond_resched, current, current_runtime_ns, loads, moves_left, schedule, set_cpus_allowed_current,
@@ -46,7 +47,9 @@ pub fn smp_sched_selftest() {
     assert!(online().count() >= 4, "smp scheduler self-test: it needs four CPUs, online: {}", online());
     lock_selftest();
     wake_selftest();
+    // Before the pairs that move: they may meet the same races by chance.
     forced_wake_selftest();
+    moving_wake_selftest();
     balance_selftest();
     mutex_selftest();
 }
@@ -171,21 +174,22 @@ fn cpu_of_player(i: usize) -> usize {
     (i / 2 + i % 2) % 4
 }
 
-/// In the second pass, each thread moves itself after so many turns.
+/// A thread that may move does it itself, too, after so many turns.
 const MOVE_EVERY: u32 = 100;
 /// How often each thread woke up on another CPU than it fell asleep on. One
 /// writer each.
 static WOKE_ELSEWHERE: [AtomicU32; 2 * PAIRS] = [const { AtomicU32::new(0) }; 2 * PAIRS];
 
-/// Four pairs of threads. They pass a turn back and forth; who has no turn
-/// sleeps. One lost wake-up, and the pair stands still for good.
-///
-/// In the first pass each thread is held on one CPU, and the two of a pair on
-/// different ones. In the second one all may run anywhere: wake-ups, idle CPUs
-/// that take work, and threads that move themselves meet by chance.
+/// Four pairs of threads, each thread held on one CPU, and the two of a pair
+/// on different ones.
 fn wake_selftest() {
     wake_pass(false);
     pr_info!("rust_kernel: wake-up self-test OK ({} pairs, {} turns)", PAIRS, turns_had());
+}
+
+/// The same pairs, but all may run anywhere: wake-ups, idle CPUs that take
+/// work, and threads that move themselves meet by chance.
+fn moving_wake_selftest() {
     wake_pass(true);
     let elsewhere: u32 = WOKE_ELSEWHERE.iter().map(|n| n.load(Relaxed)).sum();
     assert!(elsewhere > 0, "wake-up self-test: no thread ever woke up on another CPU");
@@ -201,6 +205,8 @@ fn turns_had() -> u32 {
     HAD.iter().map(|had| had.load(Relaxed)).sum()
 }
 
+/// The threads of each pair pass a turn back and forth; who has no turn
+/// sleeps. One lost wake-up, and the pair stands still for good.
 fn wake_pass(moves: bool) {
     for n in TURN.iter().chain(&HAD) {
         n.store(0, Relaxed);
@@ -286,13 +292,13 @@ fn play(i: usize, moves: bool) -> ! {
     do_exit(0)
 }
 
-// --- Two races, forced ---
+// --- Three races, forced ---
 
 const FORCED_ROUNDS: u32 = 100;
 const FORCED_TEST: &str = "forced wake-up self-test";
 
 /// The steps of a round. [`STEP`] holds `STEPS * round` plus one of them.
-const STEPS: u32 = 8;
+const STEPS: u32 = 16;
 /// The sleeper is about to sleep: hold CPU 0 in the switch away from it.
 const ARM_SWITCH: u32 = 1;
 /// CPU 0 stands in that switch.
@@ -305,6 +311,15 @@ const ARM_MOVE: u32 = 4;
 const IN_MOVE: u32 = 5;
 /// CPU 3 has tried to wake it, too.
 const SECOND_WAKE: u32 = 6;
+/// The sleeper runs on CPU 0: hold the CPU that wakes it.
+const ARM_WAKE: u32 = 7;
+/// CPU 2 has read that the sleeper belongs to CPU 0, and not locked its queue
+/// yet.
+const IN_WAKE: u32 = 8;
+/// The sleeper belongs to CPU 1 now, and is about to sleep there.
+const MOVED: u32 = 9;
+/// CPU 2 has woken it.
+const WOKEN_THERE: u32 = 10;
 
 static STEP: AtomicU32 = AtomicU32::new(0);
 /// What the sleeper waits for: the step at which it went to sleep.
@@ -313,9 +328,10 @@ static SLEEPER: SpinLock<Option<Arc<Task>>> = SpinLock::new(None);
 /// Its PID; 0 while there is none.
 static SLEEPER_PID: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
-/// How often CPU 2 and CPU 3 have checked their race. One writer each.
+/// How often each race was checked. One writer each.
 static IN_SWITCH_SEEN: AtomicU32 = AtomicU32::new(0);
 static IN_MOVE_SEEN: AtomicU32 = AtomicU32::new(0);
+static IN_WAKE_SEEN: AtomicU32 = AtomicU32::new(0);
 
 /// The sleeper may run on CPUs 0 and 1. CPU 0 always has a busy task, so CPU
 /// 1, which is idle, is the better place for it.
@@ -328,6 +344,10 @@ static IN_MOVE_SEEN: AtomicU32 = AtomicU32::new(0);
 /// - **Two wake-ups during a move.** The sleeper is fully asleep, and CPU 2
 ///   wakes it, for CPU 1. In the middle of the move CPU 3 wakes it again.
 ///   That must do nothing: the task may be queued only once.
+/// - **A wake-up with an old CPU number.** CPU 2 reads that the sleeper belongs
+///   to CPU 0. Before it has that queue's lock, the sleeper goes to CPU 1 and
+///   says there that it will sleep. CPU 2 must see under the lock that the
+///   number is old, and look again: the task is queued on CPU 1.
 fn forced_wake_selftest() {
     start(CpuMask::of(0), busy, 0, "wake-busy");
     start(CpuMask::of(2), waker, 0, "wake-first");
@@ -337,10 +357,16 @@ fn forced_wake_selftest() {
     SLEEPER_PID.store(0, Relaxed);
     let task = SLEEPER.lock().take();
     drop(task);
-    let (switches, moves) = (IN_SWITCH_SEEN.load(Relaxed), IN_MOVE_SEEN.load(Relaxed));
-    assert_eq!((switches, moves), (FORCED_ROUNDS, FORCED_ROUNDS), "{FORCED_TEST}: races that were seen");
+    let [switches, moves, olds] = [&IN_SWITCH_SEEN, &IN_MOVE_SEEN, &IN_WAKE_SEEN].map(|seen| seen.load(Relaxed));
+    assert_eq!([switches, moves, olds], [FORCED_ROUNDS; 3], "{FORCED_TEST}: races that were seen");
     assert_eq!(moves_left(), 0, "{FORCED_TEST}: tasks that never arrived");
-    pr_info!("rust_kernel: {} OK ({} during a switch, {} during a move)", FORCED_TEST, switches, moves);
+    pr_info!(
+        "rust_kernel: {} OK ({} during a switch, {} during a move, {} with an old CPU number)",
+        FORCED_TEST,
+        switches,
+        moves,
+        olds
+    );
 }
 
 /// Keeps CPU 0 from being idle.
@@ -360,6 +386,8 @@ fn sleeper(_: usize) {
         go_to_cpu_0();
         sleep_once(STEPS * round + ARM_MOVE);
         assert_eq!(this_cpu(), 1, "{FORCED_TEST}: round {round}: the CPU after the move");
+        go_to_cpu_0();
+        move_during_wake(STEPS * round);
     }
     STOP.store(true, Release);
     do_exit(0)
@@ -389,12 +417,26 @@ fn sleep_once(step: u32) {
     assert_eq!(slept, 1, "{FORCED_TEST}: how often the sleeper ran for one wake-up, step {step}");
 }
 
+/// The sleeper's part of the third race. It does not sleep in the end: the
+/// wake-up comes while it is still queued.
+fn move_during_wake(step: u32) {
+    STEP.store(step + ARM_WAKE, Release);
+    wait_for(&STEP, step + IN_WAKE, FORCED_TEST);
+    set_cpus_allowed_current(CpuMask::of(1));
+    set_cpus_allowed_current(CpuMask::of(0).with(1));
+    set_current_state(TaskState::Interruptible);
+    STEP.store(step + MOVED, Release);
+    wait_for(&STEP, step + WOKEN_THERE, FORCED_TEST);
+    let state = current().state();
+    assert_eq!(state, TaskState::Running, "{FORCED_TEST}: step {step}: the state after the wake-up");
+}
+
 fn sleeping_task() -> Arc<Task> {
     let task = SLEEPER.lock().clone();
     task.unwrap_or_else(|| panic!("{FORCED_TEST}: no sleeper"))
 }
 
-/// On CPU 2: the first wake-up of both races.
+/// On CPU 2: the first wake-up of each race.
 fn waker(_: usize) {
     for round in 0..FORCED_ROUNDS {
         let step = STEPS * round;
@@ -431,6 +473,13 @@ fn waker(_: usize) {
         // A tick would wake CPU 1 too, but later.
         let interrupted = Deadline::after_ms(LIMIT_MS).wait_until(|| reschedules(1) > interrupts);
         assert!(interrupted, "{FORCED_TEST}: round {round}: CPU 1 got a task, but no interrupt");
+
+        wait_for(&STEP, step + ARM_WAKE, FORCED_TEST);
+        assert!(wake_up_process(&task), "{FORCED_TEST}: round {round}: the wake-up with an old number did nothing");
+        assert_eq!(task.cpu(), Some(1), "{FORCED_TEST}: round {round}: the CPU after that wake-up");
+        assert_eq!(times_queued(&task), 1, "{FORCED_TEST}: round {round}: in how many queues it is");
+        count(&IN_WAKE_SEEN);
+        STEP.store(step + WOKEN_THERE, Release);
     }
     do_exit(0)
 }
@@ -477,6 +526,15 @@ pub fn in_move(task: &Arc<Task>) {
     let Some(step) = armed(task, ARM_MOVE) else { return };
     STEP.store(step + IN_MOVE, Release);
     wait_for(&STEP, step + SECOND_WAKE, FORCED_TEST);
+}
+
+/// From `wake_up_process`, which has read the CPU of `task` and will lock its
+/// queue next. No run queue is locked.
+pub fn in_wake(task: &Arc<Task>) {
+    let Some(step) = armed(task, ARM_WAKE) else { return };
+    assert_eq!(task.cpu(), Some(0), "{FORCED_TEST}: the CPU before the move");
+    STEP.store(step + IN_WAKE, Release);
+    wait_for(&STEP, step + MOVED, FORCED_TEST);
 }
 
 // --- Idle CPUs that take work ---
