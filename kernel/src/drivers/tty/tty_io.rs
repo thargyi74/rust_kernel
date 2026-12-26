@@ -130,7 +130,7 @@ fn receive(key: u8) {
     let readers = with_tty(|tty| {
         // The signal of a Ctrl-C has nobody to go to yet: there are no
         // process groups before Task 22 of the M6 plan.
-        let _signal = tty.ldisc.receive(key, &mut |bytes| console::write_bytes(bytes));
+        let _signal = tty.ldisc.receive(key, &mut console::write_bytes);
         tty.take_readers()
     });
     wake_all(readers.unwrap_or_default());

@@ -19,7 +19,7 @@ const UTS_NAME: [&str; 6] = ["Linux", "(none)", "7.3.0", "#1 rust_kernel", "aarc
 /// `uname(name)` (`newuname`, `sys.c:1351-1366`).
 pub fn sys_uname(name: u64) -> i64 {
     let mut b = [0; 6 * NEW_UTS_LEN];
-    for (field, text) in b.chunks_exact_mut(NEW_UTS_LEN).zip(UTS_NAME) {
+    for (field, text) in b.as_chunks_mut::<NEW_UTS_LEN>().0.iter_mut().zip(UTS_NAME) {
         field[..text.len()].copy_from_slice(text.as_bytes());
     }
     if copy_to_user(UserPtr(name), &b).is_ok() { 0 } else { -EFAULT }
