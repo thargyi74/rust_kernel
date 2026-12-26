@@ -11,6 +11,9 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 2 | `03-no-stop` | A panic sends the other CPUs a wake-up in place of the stop. It still waits for them to stop | `cargo xtask scenario smp-panic` fails: `SMP: failed to stop secondary CPUs 0-1,3` |
 | 2 | `04-no-panic-claim` | No CPU ever becomes the one that reports a fatal error | `cargo xtask scenario smp-panic-two` fails. Two CPUs report, so there is a second banner, a `recursive panic`, a CPU that did not stop, or a timeout |
 | 2 | `05-no-ipi` | No CPU gets an interrupt from another one | `cargo xtask scenario smp` fails: `smp self-test: CPU 1 took 0 of 100 interrupts` |
+| 2 | `06-wait-for-stopped-owner` | The report waits for the console for an hour, not for 100 ms | `cargo xtask scenario smp-panic-console` fails with a timeout, and the log has no report |
+| 2 | `07-report-in-open-line` | After the stop, the report goes on in the line that the stopped CPU has left open (the code of `555c49e`) | `cargo xtask scenario smp-panic-console --times 20` fails: the first line of the report comes right after a dot |
+| 2 | `08-late-stop` | The first line of the report comes before the stop, and the other CPUs still begin new messages until then | `cargo xtask scenario smp-panic --times 20` fails: a line with `works` is inside the report |
 
 From Part 2 on, run the scenario that the table names, not all of them: `cargo xtask test` stops at the first one that fails, and with patch 04 that may be `smp-panic`.
 

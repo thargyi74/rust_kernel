@@ -84,9 +84,9 @@ impl Turn {
     ///   out all the same, on a new line. The other one keeps its turn;
     ///   nobody takes it away.
     ///
-    /// While another CPU reports a fatal error, no new message begins, so the
-    /// report waits for one message at most. This CPU is stopped here: by the
-    /// interrupt, or by itself if it has interrupts masked.
+    /// While another CPU reports a fatal error, no new message begins, but for
+    /// one of a CPU that has looked just before. This CPU is stopped here: by
+    /// the interrupt, or by itself if it has interrupts masked.
     fn wait() -> Turn {
         if !mmu_enabled() {
             return Turn { owned: false };
@@ -127,6 +127,19 @@ impl Drop for Turn {
         if self.owned {
             OWNER.store(0, Release);
         }
+    }
+}
+
+/// For the report of a fatal error, after the other CPUs were stopped: if one
+/// of them was in the middle of a message, its turn never ends. The report
+/// does not wait for it any more, and goes on with a new line. Does nothing on
+/// a CPU that does not report a fatal error.
+pub fn end_message_of_stopped_cpu() {
+    // Acquire: what the stopped CPU wrote to the UART comes first.
+    let owner = OWNER.load(Acquire);
+    if has_panic_claim() && owner != 0 && owner != this_cpu() as u32 + 1 {
+        EMERGENCY.store(true, Relaxed);
+        end_line();
     }
 }
 

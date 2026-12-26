@@ -782,7 +782,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // CPU 2 panics while the others print without a pause. They must stop
-        // first, so nothing comes after the report.
+        // first, so nothing comes into the report or after it.
         name: "smp-panic",
         features: &["test-smp-panic"],
         archive: Archive::Default,
@@ -804,7 +804,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "\n---[ end Kernel panic - not syncing: ",
             ],
             must_not_contain: &["SMP: failed to stop", "reboot: Power down"],
-            must_not_contain_after: Some(("---[ end Kernel panic", &["works", "recursive"])),
+            must_not_contain_after: Some(("Kernel panic - not syncing: ", &["works", "recursive"])),
         },
         allowed_unknown: None,
         timeout: Duration::from_secs(20),
@@ -832,7 +832,34 @@ pub const SCENARIOS: &[Scenario] = &[
                 "\n---[ end Kernel panic - not syncing: ",
             ],
             must_not_contain: &["SMP: failed to stop", "recursive", "reboot: Power down"],
-            must_not_contain_after: Some(("---[ end Kernel panic", &["works"])),
+            must_not_contain_after: Some(("Kernel panic - not syncing: ", &["works"])),
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(20),
+    },
+    Scenario {
+        // CPU 1 is inside a message that never ends when CPU 2 panics. The
+        // report must not wait for it, and must start on a new line. The dots
+        // of CPU 1 may fall into "SMP: stopping secondary CPUs", so that line
+        // is not asked for.
+        name: "smp-panic-console",
+        features: &["test-smp-panic-console"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "smp: Brought up 1 node, 4 CPUs",
+                "smp-panic: CPU 1 never ends this line .",
+                "\nKernel panic - not syncing: smp-panic: CPU 2 gives up\n",
+                "\n---[ end Kernel panic - not syncing: smp-panic: CPU 2 gives up ]---\n",
+            ],
+            must_contain_anywhere: &[],
+            once: &["Kernel panic - not syncing: smp-panic: CPU 2 gives up\n"],
+            must_not_contain: &["SMP: failed to stop", "recursive", "reboot: Power down"],
+            must_not_contain_after: Some(("Kernel panic - not syncing: ", &["works", ".."])),
         },
         allowed_unknown: None,
         timeout: Duration::from_secs(20),

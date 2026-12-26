@@ -189,9 +189,9 @@ pub mod late {
     }
 }
 
-/// The scenarios `smp-panic` and `smp-panic-two`: a panic while the other CPUs
-/// print, or panic too.
-#[cfg(any(feature = "test-smp-panic", feature = "test-smp-panic-two"))]
+/// The scenarios `smp-panic`, `smp-panic-two` and `smp-panic-console`: a panic
+/// while the other CPUs print, panic too, or never end a message.
+#[cfg(any(feature = "test-smp-panic", feature = "test-smp-panic-two", feature = "test-smp-panic-console"))]
 pub mod panics {
     use super::{Deadline, this_cpu};
     use crate::kernel::sched::kernel_thread_on;
@@ -215,18 +215,49 @@ pub mod panics {
         Deadline::after_ms(MEET_LIMIT_MS).wait_until(|| cpus.iter().all(|cpu| READY.of(cpu).load(Acquire)));
     }
 
+    /// Waits for 0.1 ms.
+    fn pause() {
+        Deadline(super::sched_clock() + 100_000).wait_until(|| false);
+    }
+
     /// Prints for ever. The short pause lets the other CPUs print, too: the
     /// console's turn goes to whoever comes first.
     fn work(_: usize) {
         loop {
             pr_info!("smp-panic: CPU {} works", this_cpu());
             READY.this().store(true, Release);
-            Deadline(super::sched_clock() + 100_000).wait_until(|| false);
+            pause();
         }
     }
 
+    /// Prints dots and never comes back, so the message that it is a part of
+    /// never ends. Interrupts are masked for 5 ms at a time: so this CPU
+    /// stops a little late, and prints on after the panic has asked it to.
+    #[cfg(feature = "test-smp-panic-console")]
+    struct Endless;
+
+    #[cfg(feature = "test-smp-panic-console")]
+    impl core::fmt::Display for Endless {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            READY.this().store(true, Release);
+            loop {
+                let flags = foundation::irq::local_irq_save();
+                for _ in 0..50 {
+                    let _ = f.write_str(".");
+                    pause();
+                }
+                foundation::irq::local_irq_restore(flags);
+            }
+        }
+    }
+
+    #[cfg(feature = "test-smp-panic-console")]
+    fn keep_console(_: usize) {
+        pr_info!("smp-panic: CPU {} never ends this line {}", this_cpu(), Endless);
+    }
+
     /// Panics once the CPUs of the mask `others` are ready.
-    #[cfg(feature = "test-smp-panic")]
+    #[cfg(any(feature = "test-smp-panic", feature = "test-smp-panic-console"))]
     fn give_up(others: usize) {
         wait_for_cpus(CpuMask::from_bits(others as u64));
         panic!("smp-panic: CPU {} gives up", this_cpu());
@@ -259,6 +290,11 @@ pub mod panics {
             let all = CpuMask::of(0).with(1).with(2).with(3).bits() as usize;
             start(1, give_up_together, all);
             start(2, give_up_together, all);
+        }
+        #[cfg(feature = "test-smp-panic-console")]
+        {
+            start(1, keep_console, 0);
+            start(2, give_up, CpuMask::of(1).bits() as usize);
         }
         start(3, work, 0);
         work(0);

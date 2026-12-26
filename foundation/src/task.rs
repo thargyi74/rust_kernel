@@ -123,7 +123,8 @@ pub fn init_idle() {
 
 /// The idle thread of a CPU that is about to start (Linux `fork_idle`): a
 /// kernel stack, and no saved registers, because `foundation::smp::cpu_up`
-/// starts the CPU on it. `None` if no kernel stack is left.
+/// starts the CPU on it. It is only for `cpu_up`: [`switch_to`] must not get
+/// it before that CPU has run it. `None` if no kernel stack is left.
 pub fn idle_thread() -> Option<Arc<Thread>> {
     Some(Arc::new(Thread::new(Stack::Idle(KernelStack::new()?), CpuContext::zero())))
 }
@@ -282,7 +283,10 @@ pub fn switch_to(next: Arc<Thread>) {
     // other thread runs on it. `next` is not running (it is not `prev`), so
     // its context was saved by an earlier switch or made by `kernel_thread`,
     // and its stack stays mapped while its `Thread` lives, which `CURRENT`
-    // now ensures.
+    // now ensures. This crate does not check yet that `next` does not run on
+    // another CPU, and is no idle thread that has never run (its registers
+    // are all 0): the scheduler ensures it, with one queue for each task and
+    // idle threads in none. M7's Task 7 adds the check (`on_cpu`).
     unsafe { arch::cpu_switch_to(prev_t.context.get(), next_t.context.get()) };
     finish_task_switch();
 }

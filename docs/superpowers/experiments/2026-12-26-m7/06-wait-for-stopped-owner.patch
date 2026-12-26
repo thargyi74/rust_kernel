@@ -1,0 +1,19 @@
+--- a/foundation/src/console.rs
++++ b/foundation/src/console.rs
+@@ -111,7 +111,7 @@
+                 if EMERGENCY.load(Relaxed) {
+                     return Turn { owned: false };
+                 }
+-                if now.wrapping_sub(start) >= arch::read_cntfrq() / 10 {
++                if now.wrapping_sub(start) >= arch::read_cntfrq() * 3600 {
+                     EMERGENCY.store(true, Relaxed);
+                     end_line();
+                     return Turn { owned: false };
+@@ -138,7 +138,6 @@
+     // Acquire: what the stopped CPU wrote to the UART comes first.
+     let owner = OWNER.load(Acquire);
+     if has_panic_claim() && owner != 0 && owner != this_cpu() as u32 + 1 {
+-        EMERGENCY.store(true, Relaxed);
+         end_line();
+     }
+ }

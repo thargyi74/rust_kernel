@@ -268,7 +268,7 @@ pub fn reschedules(cpu: usize) -> u64 {
 }
 
 /// Installs the handlers, for all CPUs, and lets the boot CPU take these
-/// interrupts (Linux `set_smp_ipi_range`, `smp.c:1161`).
+/// interrupts (Linux `set_smp_ipi_range_percpu`, `smp.c:1161-1182`).
 pub(crate) fn init_ipis() -> Result<(), IrqError> {
     request_irq(Ipi::Reschedule as u32, ipi_reschedule)?;
     request_irq(Ipi::Stop as u32, ipi_stop)?;
@@ -325,7 +325,7 @@ pub fn stop_other_cpus() -> CpuMask {
     }
 }
 
-/// Stops this CPU for good, with interrupts masked (`local_cpu_stop`,
+/// Stops this CPU for good, with interrupts masked (`arm64_nmi_cpu_stop`,
 /// `arch/arm64/kernel/smp.c:895-925`). It takes no lock and prints nothing.
 /// What it holds, it keeps: a lock, or the console in the middle of a line.
 pub(crate) fn stop_this_cpu() -> ! {

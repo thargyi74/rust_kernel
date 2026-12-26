@@ -1,0 +1,28 @@
+--- a/foundation/src/console.rs
++++ b/foundation/src/console.rs
+@@ -97,7 +97,7 @@
+             if OWNER.load(Relaxed) == me {
+                 return Turn { owned: false };
+             }
+-            if panic_on_other_cpu() {
++            if panic_on_other_cpu() && irqs_disabled() {
+                 if irqs_disabled() {
+                     stop_this_cpu();
+                 }
+--- a/kernel/src/kernel/panic.rs
++++ b/kernel/src/kernel/panic.rs
+@@ -34,13 +34,13 @@
+     // so that nothing gets in between and nothing comes after it.
+     if !online().without(this_cpu()).is_empty() {
+         crate::pr_emerg!("SMP: stopping secondary CPUs");
++        crate::pr_emerg!("Kernel panic - not syncing: {}", info.message());
+         let left = stop_other_cpus();
+         foundation::console::end_message_of_stopped_cpu();
+         if !left.is_empty() {
+             crate::pr_emerg!("SMP: failed to stop secondary CPUs {}", left);
+         }
+     }
+-    crate::pr_emerg!("Kernel panic - not syncing: {}", info.message());
+     if let Some(location) = info.location() {
+         crate::pr_emerg!("  at {}:{}", location.file(), location.line());
+     }

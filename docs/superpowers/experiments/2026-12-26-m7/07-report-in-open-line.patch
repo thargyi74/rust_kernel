@@ -1,0 +1,10 @@
+--- a/foundation/src/console.rs
++++ b/foundation/src/console.rs
+@@ -139,7 +139,6 @@
+     let owner = OWNER.load(Acquire);
+     if has_panic_claim() && owner != 0 && owner != this_cpu() as u32 + 1 {
+         EMERGENCY.store(true, Relaxed);
+-        end_line();
+     }
+ }
+ 

@@ -35,6 +35,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     if !online().without(this_cpu()).is_empty() {
         crate::pr_emerg!("SMP: stopping secondary CPUs");
         let left = stop_other_cpus();
+        foundation::console::end_message_of_stopped_cpu();
         if !left.is_empty() {
             crate::pr_emerg!("SMP: failed to stop secondary CPUs {}", left);
         }

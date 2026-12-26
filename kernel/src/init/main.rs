@@ -231,7 +231,7 @@ fn kernel_init(_: usize) {
     }
     #[cfg(feature = "test-smp-late")]
     crate::kernel::smp::late::check();
-    #[cfg(any(feature = "test-smp-panic", feature = "test-smp-panic-two"))]
+    #[cfg(any(feature = "test-smp-panic", feature = "test-smp-panic-two", feature = "test-smp-panic-console"))]
     crate::kernel::smp::panics::run();
     if cfg!(any(feature = "test-smp", feature = "test-smp-late")) {
         crate::kernel::reboot::kernel_power_off();
