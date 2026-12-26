@@ -4,6 +4,7 @@
 //! (`include/linux/sched.h:835`), cut down.
 
 use crate::fs::file_table::File;
+use crate::fs::inode::Inode;
 use crate::mm::mmap::SharedMm;
 use alloc::sync::{Arc, Weak};
 use core::fmt;
@@ -72,6 +73,9 @@ pub struct Task {
     /// The file descriptors (Linux `files`). A leaf lock; a file that
     /// leaves the table is dropped after the guard.
     pub files: SpinLock<FdTable<Arc<File>>>,
+    /// The working directory; `None` is the root (Linux `fs->pwd`). A leaf
+    /// lock; the old directory is dropped after the guard.
+    pub cwd: SpinLock<Option<Arc<Inode>>>,
     /// For a `vfork` child that still uses its parent's memory: the parent,
     /// which sleeps until `mm_release` takes this (Linux `vfork_done`). A
     /// leaf lock.
@@ -103,6 +107,7 @@ impl Task {
             comm: SpinLock::new(comm_bytes(comm.as_bytes())),
             mm: SpinLock::new(None),
             files: SpinLock::new(FdTable::new()),
+            cwd: SpinLock::new(None),
             vfork_parent: SpinLock::new(None),
             signal: SpinLock::new(SignalState::new(pid == INIT_PID)),
         }

@@ -4,12 +4,15 @@
 //! (`kernel/sys_ni.c:20-23`) for numbers with no call. A `match` on the
 //! decoded call has no empty slots, so it needs no bounds check.
 
+use crate::fs::dcache::sys_getcwd;
 use crate::fs::exec::sys_execve;
 use crate::fs::file::sys_dup3;
 use crate::fs::namei::sys_unlinkat;
-use crate::fs::open::{sys_close, sys_openat};
+use crate::fs::open::{sys_chdir, sys_close, sys_openat};
 use crate::fs::pipe::sys_pipe2;
 use crate::fs::read_write::{sys_read, sys_write};
+use crate::fs::readdir::sys_getdents64;
+use crate::fs::stat::{sys_fstat, sys_newfstatat};
 use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
 use crate::kernel::fork::sys_clone;
 use crate::kernel::reboot::sys_reboot;
@@ -31,6 +34,11 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Dup3 { oldfd, newfd, flags } => sys_dup3(oldfd, newfd, flags),
         Syscall::Unlinkat { dfd, pathname, flag } => sys_unlinkat(dfd, pathname, flag),
         Syscall::Close { fd } => sys_close(fd),
+        Syscall::Newfstatat { dfd, filename, statbuf, flag } => sys_newfstatat(dfd, filename, statbuf, flag),
+        Syscall::Fstat { fd, statbuf } => sys_fstat(fd, statbuf),
+        Syscall::Getdents64 { fd, dirent, count } => sys_getdents64(fd, dirent, count),
+        Syscall::Chdir { filename } => sys_chdir(filename),
+        Syscall::Getcwd { buf, size } => sys_getcwd(buf, size),
         Syscall::Pipe2 { fildes, flags } => sys_pipe2(fildes, flags),
         Syscall::Write { fd, buf, count } => sys_write(fd, buf, count),
         Syscall::Exit { code } | Syscall::ExitGroup { code } => sys_exit(code),

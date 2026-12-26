@@ -69,6 +69,9 @@ pub fn do_exit(status: u32) -> ! {
     // Before the parent hears of the exit (`exit.c:981`): the fds must not
     // stay open for as long as the task is a zombie.
     exit_files(&current());
+    // `exit_fs` (`exit.c:982`).
+    let cwd = current().cwd.lock().take();
+    drop(cwd);
     check_stack_usage();
     // Dropped here, after the `TASKLIST` guard.
     drop(exit_notify(pid, status));

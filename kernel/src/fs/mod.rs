@@ -4,6 +4,7 @@
 
 pub mod binfmt_elf;
 pub mod char_dev;
+pub mod dcache;
 pub mod exec;
 pub mod file;
 pub mod file_table;
@@ -13,4 +14,6 @@ pub mod open;
 pub mod pipe;
 pub mod ramfs;
 pub mod read_write;
+pub mod readdir;
 pub mod selftest;
+pub mod stat;

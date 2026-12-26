@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Files from user space: `openat`, `read`, `close` and `dup3`, the errors
 //! Linux gives for them, what `fork` and `execve` do with fds, and scratch
-//! files in `/tmp` with `unlinkat` (M5 plan, Tasks 8-10). Each step prints
+//! files in `/tmp` with `unlinkat` (M5 plan, Tasks 8-10); `newfstatat`,
+//! `getdents64`, `chdir` and `getcwd` (M6 plan, Task 13). Each step prints
 //! `fstest: <what> OK`, or `fstest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures. It must start with only
 //! fds 0-2 open. Linux counterpart: none (`tools/testing/selftests` has
@@ -16,9 +17,9 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, AT_REMOVEDIR, EACCES, EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT,
-    ENOEXEC, ENOSPC, ENOTDIR, Line, MESSAGE_LEN, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY,
-    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, message_byte,
+    AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EBADF, EEXIST, EFAULT, EFBIG,
+    EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOSPC, ENOTDIR, ERANGE, Line, MESSAGE_LEN, O_CLOEXEC,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Stat, message_byte,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -85,7 +86,10 @@ fn run() -> Result<(), u8> {
     fd_numbers()?;
     fork_and_exec()?;
     scratch_files()?;
-    scratch_limits()
+    scratch_limits()?;
+    file_information()?;
+    directory_lists()?;
+    working_directory()
 }
 
 /// Steps 1-4. They leave fd 3 inside the message and fd 4 at its end.
@@ -371,5 +375,184 @@ fn scratch_limits() -> Result<(), u8> {
         check(sys::close(fd) == 0, 17)?;
     }
     ok(b"/tmp limits give -ENOSPC and -EFBIG");
+    Ok(())
+}
+
+/// `newfstatat(path, 0)` from the working directory.
+fn stat(path: &[u8]) -> Result<Stat, i64> {
+    sys::fstatat(AT_FDCWD, path, 0)
+}
+
+/// Steps 18 and 19. They end with only fds 0-2 open and nothing in `/tmp`.
+fn file_information() -> Result<(), u8> {
+    let message = stat(MESSAGE).map_err(|_| 18)?;
+    check(message.mode == 0o100_644 && message.nlink == 1 && message.rdev == 0, 18)?;
+    check(message.size == MESSAGE_LEN as i64 && message.blocks == 24, 18)?;
+    let console = stat(b"/dev/console\0").map_err(|_| 18)?;
+    check(console.mode == 0o020_600 && console.rdev == 0x501, 18)?;
+    let tmp = stat(b"/tmp\0").map_err(|_| 18)?;
+    check(tmp.mode == 0o041_777 && tmp.nlink == 2, 18)?;
+    // `/`, its `.`, and the `..` of `/dev`, `/etc` and `/tmp`.
+    check(stat(b"/\0").is_ok_and(|root| root.mode == 0o040_755 && root.nlink == 5), 18)?;
+    let flags = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
+    check(sys::fstatat(AT_FDCWD, MESSAGE, flags) == Ok(message), 18)?;
+    check(stat(b"/nope\0") == Err(-ENOENT) && stat(b"\0") == Err(-ENOENT), 18)?;
+    check(sys::fstatat(AT_FDCWD, MESSAGE, 0x200) == Err(-EINVAL), 18)?;
+    check(sys::fstatat_raw(AT_FDCWD, MESSAGE, UNMAPPED, 0) == -EFAULT, 18)?;
+    ok(b"newfstatat tells type, size and mode");
+
+    check(open(MESSAGE, O_RDONLY) == 3 && sys::fstat(3) == Ok(message), 19)?;
+    check(sys::fstatat(3, b"\0", AT_EMPTY_PATH) == Ok(message), 19)?;
+    check(sys::fstatat(AT_FDCWD, b"\0", AT_EMPTY_PATH) == stat(b".\0"), 19)?;
+    check(sys::close(3) == 0 && sys::fstat(3) == Err(-EBADF), 19)?;
+    check(sys::fstatat(3, b"\0", AT_EMPTY_PATH) == Err(-EBADF), 19)?;
+    let mut fds = [0i32; 2];
+    check(sys::pipe2(&mut fds, 0) == 0 && fds == [3, 4], 19)?;
+    check(sys::fstat(3).is_ok_and(|pipe| pipe.mode == 0o010_600 && pipe.ino == 0), 19)?;
+    check(sys::close(3) == 0 && sys::close(4) == 0, 19)?;
+    // A new file has a number of its own, and no name after `unlinkat`.
+    check(create(TMP_A, O_EXCL | O_WRONLY) == 3 && sys::write(3, SCRATCH) == 8, 19)?;
+    let new = sys::fstat(3).map_err(|_| 19)?;
+    check(new.size == 8 && new.nlink == 1 && new.mode == 0o100_666, 19)?;
+    check([message.ino, console.ino, tmp.ino].iter().all(|&ino| ino != new.ino && ino != 0), 19)?;
+    check(message.ino != console.ino && stat(TMP_A) == Ok(new), 19)?;
+    check(unlink(TMP_A) == 0 && sys::fstat(3).is_ok_and(|gone| gone.nlink == 0 && gone.ino == new.ino), 19)?;
+    check(sys::close(3) == 0, 19)?;
+    ok(b"fstat");
+    Ok(())
+}
+
+/// What `/` holds (`xtask/src/initramfs.rs`), after `.` and `..`.
+const ROOT_NAMES: [&[u8]; 20] = [
+    b".",
+    b"..",
+    b"dev",
+    b"etc",
+    b"tmp",
+    b"init",
+    b"hello",
+    b"fault",
+    b"undef",
+    b"forktest",
+    b"spin",
+    b"fstest",
+    b"cat",
+    b"pipetest",
+    b"fptest",
+    b"memtest",
+    b"pie",
+    b"vforktest",
+    b"sigtest",
+    b"junk",
+];
+
+/// One record of `getdents64`.
+struct Entry<'a> {
+    ino: u64,
+    kind: u8,
+    name: &'a [u8],
+}
+
+/// The record at the front of `buf`, and the bytes after it. `None` if it is
+/// not a well-formed one.
+fn split_entry(buf: &[u8]) -> Option<(Entry<'_>, &[u8])> {
+    let (ino, _) = buf.split_first_chunk::<8>()?;
+    let len = usize::from(u16::from_le_bytes([*buf.get(16)?, *buf.get(17)?]));
+    if len % 8 != 0 || len < 24 || len > buf.len() {
+        return None;
+    }
+    let name = &buf[19..len];
+    let end = name.iter().position(|&b| b == 0)?;
+    // Zeros up to the end: no kernel bytes in the padding.
+    if name[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some((Entry { ino: u64::from_le_bytes(*ino), kind: buf[18], name: &name[..end] }, &buf[len..]))
+}
+
+/// Reads the next entry of the directory `fd` into `buf`, which has room for
+/// just one short name; `None` at the end, or if something is wrong.
+fn next_entry(fd: u32, buf: &mut [u8; 24]) -> Option<Entry<'_>> {
+    let n = sys::getdents64(fd, buf);
+    if n <= 0 {
+        return None;
+    }
+    split_entry(&buf[..n as usize]).map(|(entry, _)| entry)
+}
+
+/// Steps 20 and 21. They end with only fds 0-2 open and nothing in `/tmp`.
+fn directory_lists() -> Result<(), u8> {
+    check(open(b"/\0", O_DIRECTORY) == 3, 20)?;
+    let root = stat(b"/\0").map_err(|_| 20)?;
+    let mut seen = [false; ROOT_NAMES.len()];
+    let mut buf = [0u8; 100];
+    loop {
+        let n = sys::getdents64(3, &mut buf);
+        check((0..=100).contains(&n), 20)?;
+        if n == 0 {
+            break;
+        }
+        let mut rest = &buf[..n as usize];
+        while !rest.is_empty() {
+            let (entry, after) = split_entry(rest).ok_or(20)?;
+            rest = after;
+            let i = ROOT_NAMES.iter().position(|&name| name == entry.name).ok_or(20)?;
+            check(!seen[i], 20)?;
+            seen[i] = true;
+            // The first five are directories (`DT_DIR`), the others files
+            // (`DT_REG`). The root is its own parent.
+            check(entry.kind == if i < 5 { 4 } else { 8 }, 20)?;
+            check((entry.ino == root.ino) == (i < 2), 20)?;
+        }
+    }
+    check(seen.iter().all(|&s| s) && sys::getdents64(3, &mut buf) == 0, 20)?;
+    check(sys::close(3) == 0 && open(MESSAGE, O_RDONLY) == 3, 20)?;
+    check(sys::getdents64(3, &mut buf) == -ENOTDIR && sys::close(3) == 0, 20)?;
+    check(sys::getdents64(3, &mut buf) == -EBADF, 20)?;
+    ok(b"getdents64 lists every name once");
+
+    for n in 0..5 {
+        check(create(&scratch_path(n), O_EXCL | O_WRONLY) == 3 && sys::close(3) == 0, 21)?;
+    }
+    check(open(b"/tmp\0", O_DIRECTORY) == 3, 21)?;
+    check(sys::getdents64(3, &mut buf[..10]) == -EINVAL, 21)?;
+    let mut one = [0u8; 24];
+    for dots in [&b"."[..], b".."] {
+        check(next_entry(3, &mut one).is_some_and(|e| e.name == dots), 21)?;
+    }
+    // The first file goes while the list stands right behind it.
+    check(next_entry(3, &mut one).is_some_and(|e| e.name == b"f0" && e.kind == 8), 21)?;
+    check(unlink(&scratch_path(0)) == 0, 21)?;
+    for want in [b"f1", b"f2", b"f3", b"f4"] {
+        check(next_entry(3, &mut one).is_some_and(|e| e.name == want), 21)?;
+    }
+    check(sys::getdents64(3, &mut one) == 0 && sys::close(3) == 0, 21)?;
+    for n in 1..5 {
+        check(unlink(&scratch_path(n)) == 0, 21)?;
+    }
+    ok(b"removing while listing skips nothing");
+    Ok(())
+}
+
+/// Whether the working directory's path is `want`, which ends in a NUL.
+fn cwd_is(want: &[u8]) -> bool {
+    let mut buf = [0xffu8; 16];
+    sys::getcwd(&mut buf) == want.len() as i64 && &buf[..want.len()] == want
+}
+
+/// Step 22. It ends in `/`.
+fn working_directory() -> Result<(), u8> {
+    check(cwd_is(b"/\0") && sys::chdir(b"/etc\0") == 0 && cwd_is(b"/etc\0"), 22)?;
+    check(opens(b"message\0", O_RDONLY) && opens(b"../etc/message\0", O_RDONLY), 22)?;
+    check(open(b"etc/message\0", O_RDONLY) == -ENOENT, 22)?;
+    check(sys::getcwd(&mut [0; 3]) == -ERANGE, 22)?;
+    check(sys::chdir(b"message\0") == -ENOTDIR && sys::chdir(b"nope\0") == -ENOENT && cwd_is(b"/etc\0"), 22)?;
+    let child = exit_code_of(|| {
+        if !cwd_is(b"/etc\0") || sys::chdir(b"/tmp\0") != 0 || !cwd_is(b"/tmp\0") { 1 } else { 0 }
+    });
+    check(child == Some(0) && cwd_is(b"/etc\0"), 22)?;
+    check(sys::chdir(b"..\0") == 0 && cwd_is(b"/\0"), 22)?;
+    check(sys::chdir(b"..\0") == 0 && cwd_is(b"/\0"), 22)?;
+    ok(b"chdir and getcwd");
     Ok(())
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Opening and closing files. Linux counterpart: `fs/open.c`, with
-//! `may_open` from `fs/namei.c`.
+//! Opening and closing files, and the working directory. Linux counterpart:
+//! `fs/open.c`, with `may_open` from `fs/namei.c`.
 
 use crate::fs::char_dev::chrdev_open;
 use crate::fs::file::{close_fd, get_unused_fd};
@@ -8,11 +8,13 @@ use crate::fs::file_table::{File, FileOps};
 use crate::fs::inode::{FileData, Inode, InodeKind};
 use crate::fs::namei::{getname, lookup, lookup_parent, start_dir};
 use crate::fs::ramfs::{self, DirFile, RegularFile, root};
+use crate::kernel::sched::core::current;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use klib::fs::open::{OpenFlags, build_open_flags};
 use klib::fs::path::Last;
 use klib::uapi::errno::{EACCES, EEXIST, EISDIR, ENOTDIR};
+use klib::uapi::fcntl::AT_FDCWD;
 
 /// Opens `inode` (`may_open` and `do_dentry_open`, `namei.c:4231-4271`,
 /// `open.c:934-1012`). To write to a directory gives `-EISDIR`, and to a
@@ -103,6 +105,27 @@ fn do_sys_openat2(dfd: i32, filename: u64, flags: i32, mode: u16) -> Result<u32,
     let fd = reservation.fd();
     reservation.install(file, flags.cloexec);
     Ok(fd)
+}
+
+/// `chdir(filename)` (`open.c:550-569`): the working directory is where a
+/// relative path starts. `-ENOTDIR` for anything but a directory.
+pub fn sys_chdir(filename: u64) -> i64 {
+    match do_chdir(filename) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn do_chdir(filename: u64) -> Result<(), i64> {
+    let path = getname(filename)?;
+    let dir = lookup(&start_dir(AT_FDCWD, &path)?, &path)?;
+    if !dir.is_dir() {
+        return Err(-ENOTDIR);
+    }
+    let old = current().cwd.lock().replace(dir);
+    // After the guard.
+    drop(old);
+    Ok(())
 }
 
 /// `close(fd)` (`open.c:1545`).

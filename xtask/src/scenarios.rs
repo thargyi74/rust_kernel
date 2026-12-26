@@ -139,6 +139,12 @@ pub const SCENARIOS: &[Scenario] = &[
                 "fstest: the boot files cannot be changed OK",
                 "fstest: an unlinked file lives while it is open OK",
                 "fstest: /tmp limits give -ENOSPC and -EFBIG OK",
+                // File information, lists, the working directory (M6 plan, Task 13).
+                "fstest: newfstatat tells type, size and mode OK",
+                "fstest: fstat OK",
+                "fstest: getdents64 lists every name once OK",
+                "fstest: removing while listing skips nothing OK",
+                "fstest: chdir and getcwd OK",
                 "init: fstest[",
                 "] exited with code 0",
                 // Pipes (Review Focus 2 and 3).

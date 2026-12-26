@@ -6,6 +6,7 @@
 use crate::fs::file::fget;
 use crate::fs::inode::Inode;
 use crate::fs::ramfs::{self, Ramfs, root};
+use crate::kernel::sched::core::current;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -32,14 +33,22 @@ pub fn getname(filename: u64) -> Result<Vec<u8>, i64> {
     Ok(path)
 }
 
+/// The running task's working directory (`get_fs_pwd`).
+pub fn cwd() -> Arc<Inode> {
+    let cwd = current().cwd.lock().clone();
+    cwd.unwrap_or_else(root)
+}
+
 /// Where the walk of `path` starts for a call with the directory fd `dfd`
 /// (`path_init`, `namei.c:2718-2769`): the root for an absolute path,
-/// whatever `dfd` is, and for `AT_FDCWD`, as every working directory is `/`
-/// (M5 plan, Decision 7). Otherwise `dfd` must be an open directory:
-/// `-EBADF` or `-ENOTDIR`.
+/// whatever `dfd` is, and the working directory for `AT_FDCWD`. Otherwise
+/// `dfd` must be an open directory: `-EBADF` or `-ENOTDIR`.
 pub fn start_dir(dfd: i32, path: &[u8]) -> Result<Arc<Inode>, i64> {
-    if path.starts_with(b"/") || dfd == AT_FDCWD {
+    if path.starts_with(b"/") {
         return Ok(root());
+    }
+    if dfd == AT_FDCWD {
+        return Ok(cwd());
     }
     let file = fget(u32::try_from(dfd).map_err(|_| -EBADF)?)?;
     match file.inode() {

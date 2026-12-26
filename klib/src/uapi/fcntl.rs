@@ -35,3 +35,10 @@ pub const O_CLOEXEC: i32 = 0x8_0000;
 pub const AT_FDCWD: i32 = -100;
 /// `unlinkat`: remove a directory (`linux/fcntl.h:181`).
 pub const AT_REMOVEDIR: i32 = 0x200;
+/// `newfstatat`: tell about a link itself (`linux/fcntl.h:133`). We have no
+/// symbolic links.
+pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+/// Don't mount anything on the way (`linux/fcntl.h:137`).
+pub const AT_NO_AUTOMOUNT: i32 = 0x800;
+/// An empty path means the directory fd itself (`linux/fcntl.h:139`).
+pub const AT_EMPTY_PATH: i32 = 0x1000;

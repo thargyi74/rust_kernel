@@ -16,7 +16,31 @@ use foundation::sync::SpinLock;
 use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use klib::fs::path::Tree;
 use klib::uapi::errno::{EACCES, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, ENOENT, ENOMEM, ENOSPC, ENOTDIR};
-use klib::uapi::stat::S_IFREG;
+use klib::uapi::stat::{DIRENT_MAX, S_IFREG, dirent_type, dirent64};
+
+/// One entry of a directory (Linux `struct dentry`): the file, and a number
+/// that no other entry of the directory ever has. `getdents64` lists the
+/// entries by that number, so a file that is removed while a program lists
+/// the directory never moves another one (M6 plan, Decision 18).
+struct Dentry {
+    seq: u64,
+    inode: Arc<Inode>,
+}
+
+/// The entries by name, and the next entry's number.
+struct Children {
+    map: BTreeMap<Vec<u8>, Dentry>,
+    next_seq: u64,
+}
+
+impl Children {
+    /// Adds the entry `name`; gives back the one it replaces.
+    fn insert(&mut self, name: &[u8], inode: Arc<Inode>) -> Option<Dentry> {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.map.insert(name.to_vec(), Dentry { seq, inode })
+    }
+}
 
 /// A directory's entries. The links down are strong and the link up is
 /// weak, so the tree has no reference cycle.
@@ -24,7 +48,7 @@ pub struct Directory {
     /// Dangling in the root, which is its own parent.
     parent: Weak<Inode>,
     /// A leaf lock: no `Arc<Inode>` is dropped under it.
-    children: SpinLock<BTreeMap<Vec<u8>, Arc<Inode>>>,
+    children: SpinLock<Children>,
     /// Whether user programs may create and remove files here.
     pub writable: bool,
 }
@@ -32,12 +56,35 @@ pub struct Directory {
 impl Directory {
     /// An empty directory in `parent`.
     pub(crate) fn new(parent: Weak<Inode>, writable: bool) -> Directory {
-        Directory { parent, children: SpinLock::new(BTreeMap::new()), writable }
+        let children = Children { map: BTreeMap::new(), next_seq: 0 };
+        Directory { parent, children: SpinLock::new(children), writable }
     }
 
     /// The entry `name`.
     pub fn lookup(&self, name: &[u8]) -> Option<Arc<Inode>> {
-        self.children.lock().get(name).cloned()
+        self.children.lock().map.get(name).map(|d| d.inode.clone())
+    }
+
+    /// The name of the entry that is `inode` itself, for `getcwd`.
+    pub fn name_of(&self, inode: &Arc<Inode>) -> Option<Vec<u8>> {
+        let children = self.children.lock();
+        children.map.iter().find(|(_, d)| Arc::ptr_eq(&d.inode, inode)).map(|(name, _)| name.clone())
+    }
+
+    /// How many of the entries are directories.
+    pub fn subdirectories(&self) -> u32 {
+        self.children.lock().map.values().filter(|d| d.inode.is_dir()).count() as u32
+    }
+
+    /// Puts the `getdents64` record of the first entry whose number is at
+    /// least `seq` into `out`. Its `d_off` is its number plus `bias` plus 1.
+    /// Returns the record's length and that `d_off`; `None` after the last
+    /// entry.
+    pub fn record_from(&self, seq: u64, bias: u64, out: &mut [u8; DIRENT_MAX]) -> Option<(usize, u64)> {
+        let children = self.children.lock();
+        let (name, d) = children.map.iter().filter(|(_, d)| d.seq >= seq).min_by_key(|(_, d)| d.seq)?;
+        let next = d.seq + bias + 1;
+        Some((dirent64(d.inode.ino, next as i64, dirent_type(d.inode.mode), name, out), next))
     }
 
     /// The directory that holds this one; `None` at the root.
@@ -51,7 +98,7 @@ impl Directory {
     ///
     /// If there is one already: `klib::initramfs::validate` refuses that.
     pub(crate) fn add(&self, name: &[u8], inode: Arc<Inode>) {
-        let old = self.children.lock().insert(name.to_vec(), inode);
+        let old = self.children.lock().insert(name, inode);
         assert!(old.is_none(), "ramfs: two entries with one name");
     }
 }
@@ -145,6 +192,11 @@ impl ScratchData {
         Ok(ScratchData { bytes: Vec::new() })
     }
 
+    /// How many bytes the file holds.
+    pub fn size(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Copies the bytes from `pos` on to `out`, and returns how many.
     fn read_at(&self, pos: u64, out: &mut [u8]) -> usize {
         let rest = self.bytes.get(pos as usize..).unwrap_or(&[]);
@@ -212,8 +264,8 @@ fn directory(dir: &Inode) -> Result<&Directory, i64> {
 pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(Arc<Inode>, bool), i64> {
     let d = directory(dir)?;
     let mut children = d.children.lock();
-    if let Some(inode) = children.get(name) {
-        return match inode {
+    if let Some(d) = children.map.get(name) {
+        return match &d.inode {
             _ if excl => Err(-EEXIST),
             inode if inode.is_dir() => Err(-EISDIR),
             inode => Ok((inode.clone(), false)),
@@ -223,8 +275,8 @@ pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(A
         return Err(-EACCES);
     }
     let data = FileData::Scratch(SpinLock::new(ScratchData::new()?));
-    let inode = Arc::new(Inode { mode: S_IFREG | (perm & 0o666), kind: InodeKind::File(data) });
-    children.insert(name.to_vec(), inode.clone());
+    let inode = Arc::new(Inode::new(S_IFREG | (perm & 0o666), InodeKind::File(data)));
+    children.insert(name, inode.clone());
     Ok((inode, true))
 }
 
@@ -235,15 +287,18 @@ pub fn unlink(dir: &Arc<Inode>, name: &[u8]) -> Result<(), i64> {
     let d = directory(dir)?;
     let removed = {
         let mut children = d.children.lock();
-        let is_dir = children.get(name).ok_or(-ENOENT)?.is_dir();
+        let is_dir = children.map.get(name).ok_or(-ENOENT)?.inode.is_dir();
         if !d.writable {
             return Err(-EACCES);
         }
         if is_dir {
             return Err(-EISDIR);
         }
-        children.remove(name)
+        children.map.remove(name)
     };
+    if let Some(d) = &removed {
+        d.inode.drop_nlink();
+    }
     // After the guard.
     drop(removed);
     Ok(())
@@ -325,8 +380,8 @@ impl FileOps for RegularFile {
     }
 }
 
-/// An open directory. It can be the `dfd` of `openat`, but not be read
-/// (`generic_read_dir`, `libfs.c:223-227`).
+/// An open directory. It can be the `dfd` of `openat`, and `getdents64` lists
+/// it, but it cannot be read (`generic_read_dir`, `libfs.c:223-227`).
 pub struct DirFile;
 
 impl FileOps for DirFile {

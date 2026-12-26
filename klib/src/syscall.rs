@@ -6,14 +6,28 @@
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
 use crate::uapi::unistd::{
-    NR_BRK, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_GETPID, NR_GETPPID, NR_KILL, NR_MMAP,
-    NR_MUNMAP, NR_OPENAT, NR_PIPE2, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN,
-    NR_RT_SIGSUSPEND, NR_SCHED_YIELD, NR_TKILL, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
+    NR_BRK, NR_CHDIR, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_FSTAT, NR_GETCWD,
+    NR_GETDENTS64, NR_GETPID, NR_GETPPID, NR_KILL, NR_MMAP, NR_MUNMAP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_READ,
+    NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_YIELD, NR_TKILL,
+    NR_UNLINKAT, NR_WAIT4, NR_WRITE,
 };
 
 /// A system call, with each argument in its C type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Syscall {
+    /// `getcwd(char __user *buf, unsigned long size)` (`fs/d_path.c:414`).
+    Getcwd { buf: u64, size: u64 },
+    /// `chdir(const char __user *filename)` (`fs/open.c:550`).
+    Chdir { filename: u64 },
+    /// `getdents64(unsigned int fd, struct linux_dirent64 __user *dirent,
+    /// unsigned int count)` (`fs/readdir.c:389`).
+    Getdents64 { fd: u32, dirent: u64, count: u32 },
+    /// `newfstatat(int dfd, const char __user *filename, struct stat
+    /// __user *statbuf, int flag)` (`fs/stat.c:532`).
+    Newfstatat { dfd: i32, filename: u64, statbuf: u64, flag: i32 },
+    /// `fstat(unsigned int fd, struct stat __user *statbuf)`
+    /// (`fs/stat.c:546`).
+    Fstat { fd: u32, statbuf: u64 },
     /// `dup3(unsigned int oldfd, unsigned int newfd, int flags)`
     /// (`fs/file.c:1457`).
     Dup3 { oldfd: u32, newfd: u32, flags: i32 },
@@ -92,6 +106,13 @@ pub enum Syscall {
 /// and `size_t` and pointers stay 64-bit.
 pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
     match nr {
+        NR_GETCWD => Syscall::Getcwd { buf: args[0], size: args[1] },
+        NR_CHDIR => Syscall::Chdir { filename: args[0] },
+        NR_GETDENTS64 => Syscall::Getdents64 { fd: args[0] as u32, dirent: args[1], count: args[2] as u32 },
+        NR_NEWFSTATAT => {
+            Syscall::Newfstatat { dfd: args[0] as i32, filename: args[1], statbuf: args[2], flag: args[3] as i32 }
+        }
+        NR_FSTAT => Syscall::Fstat { fd: args[0] as u32, statbuf: args[1] },
         NR_DUP3 => Syscall::Dup3 { oldfd: args[0] as u32, newfd: args[1] as u32, flags: args[2] as i32 },
         NR_UNLINKAT => Syscall::Unlinkat { dfd: args[0] as i32, pathname: args[1], flag: args[2] as i32 },
         NR_OPENAT => {
@@ -169,6 +190,28 @@ mod tests {
         assert_eq!(
             decode(35, [HIGH | 0xffff_ff9c, 0x7f_0000_1000, HIGH | 0x200, 9, 9, 9]),
             Syscall::Unlinkat { dfd: -100, pathname: 0x7f_0000_1000, flag: 0x200 }
+        );
+    }
+
+    #[test]
+    fn decode_directory_and_stat_calls() {
+        const HIGH: u64 = 0x1_0000_0000;
+        assert_eq!(
+            decode(17, [0x7f_0000_1000, HIGH | 3, 9, 9, 9, 9]),
+            Syscall::Getcwd { buf: 0x7f_0000_1000, size: HIGH | 3 }
+        );
+        assert_eq!(decode(49, [0x7f_0000_1000, 9, 9, 9, 9, 9]), Syscall::Chdir { filename: 0x7f_0000_1000 });
+        assert_eq!(
+            decode(61, [HIGH | 3, 0x7f_0000_1000, HIGH | 100, 9, 9, 9]),
+            Syscall::Getdents64 { fd: 3, dirent: 0x7f_0000_1000, count: 100 }
+        );
+        assert_eq!(
+            decode(79, [HIGH | 0xffff_ff9c, 0x7f_0000_1000, 0x7f_0000_2000, HIGH | 0x1000, 9, 9]),
+            Syscall::Newfstatat { dfd: -100, filename: 0x7f_0000_1000, statbuf: 0x7f_0000_2000, flag: 0x1000 }
+        );
+        assert_eq!(
+            decode(80, [HIGH | 3, 0x7f_0000_1000, 9, 9, 9, 9]),
+            Syscall::Fstat { fd: 3, statbuf: 0x7f_0000_1000 }
         );
     }
 

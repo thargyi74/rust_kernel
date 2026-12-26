@@ -24,7 +24,7 @@ const SCRATCH_DIR: &[u8] = b"tmp";
 pub fn populate_rootfs() {
     let nodes = validate(INITRAMFS).unwrap_or_else(|e| panic!("initramfs: {e}"));
     let dir = |parent, perm, writable| {
-        Arc::new(Inode { mode: S_IFDIR | perm, kind: InodeKind::Dir(Directory::new(parent, writable)) })
+        Arc::new(Inode::new(S_IFDIR | perm, InodeKind::Dir(Directory::new(parent, writable))))
     };
     let root = dir(Weak::new(), 0o755, false);
     for node in &nodes {
@@ -36,11 +36,11 @@ pub fn populate_rootfs() {
         let inode = match node.kind {
             NodeKind::Dir => dir(Arc::downgrade(&parent), node.perm, node.path == SCRATCH_DIR),
             NodeKind::File(data) => {
-                Arc::new(Inode { mode: S_IFREG | node.perm, kind: InodeKind::File(FileData::Archive(data)) })
+                Arc::new(Inode::new(S_IFREG | node.perm, InodeKind::File(FileData::Archive(data))))
             }
             NodeKind::Link(_) => panic!("initramfs: hard links are not supported yet"),
             NodeKind::Console => {
-                Arc::new(Inode { mode: S_IFCHR | node.perm, kind: InodeKind::CharDev { major: 5, minor: 1 } })
+                Arc::new(Inode::new(S_IFCHR | node.perm, InodeKind::CharDev { major: 5, minor: 1 }))
             }
         };
         let InodeKind::Dir(d) = &parent.kind else { panic!("initramfs: the parent is not a directory") };

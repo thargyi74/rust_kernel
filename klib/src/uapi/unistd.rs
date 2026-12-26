@@ -3,20 +3,30 @@
 //! counterpart: `scripts/syscall.tbl` (the generic table that arm64 uses),
 //! from which `include/uapi/asm-generic/unistd.h` is made.
 
+/// `getcwd(buf, size)` (`syscall.tbl:29`).
+pub const NR_GETCWD: u64 = 17;
 /// `dup3(oldfd, newfd, flags)` (`syscall.tbl:36`).
 pub const NR_DUP3: u64 = 24;
 /// `unlinkat(dfd, pathname, flag)` (`syscall.tbl:48`).
 pub const NR_UNLINKAT: u64 = 35;
+/// `chdir(filename)` (`syscall.tbl:67`).
+pub const NR_CHDIR: u64 = 49;
 /// `openat(dfd, filename, flags, mode)` (`syscall.tbl:74`).
 pub const NR_OPENAT: u64 = 56;
 /// `close(fd)` (`syscall.tbl:75`).
 pub const NR_CLOSE: u64 = 57;
 /// `pipe2(fildes, flags)` (`syscall.tbl:77`).
 pub const NR_PIPE2: u64 = 59;
+/// `getdents64(fd, dirent, count)` (`syscall.tbl:79`).
+pub const NR_GETDENTS64: u64 = 61;
 /// `read(fd, buf, count)` (`syscall.tbl:82`).
 pub const NR_READ: u64 = 63;
 /// `write(fd, buf, count)` (`syscall.tbl:83`).
 pub const NR_WRITE: u64 = 64;
+/// `newfstatat(dfd, filename, statbuf, flag)` (`syscall.tbl:102`).
+pub const NR_NEWFSTATAT: u64 = 79;
+/// `fstat(fd, statbuf)` (`syscall.tbl:104`).
+pub const NR_FSTAT: u64 = 80;
 /// `exit(code)` (`syscall.tbl:120`).
 pub const NR_EXIT: u64 = 93;
 /// `exit_group(code)` (`syscall.tbl:121`).

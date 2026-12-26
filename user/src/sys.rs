@@ -19,14 +19,20 @@ use core::sync::atomic::AtomicU32;
 /// `:213-214`, `:264-265`, `:309`; `dup3`, `unlinkat`, `openat`, `close`,
 /// `pipe2` and `read` at `:36`, `:48`, `:74-75`, `:77`, `:82`; `brk`,
 /// `munmap` and `mmap` at `:258-259`, `:267`; the signal calls at
-/// `:165-176`).
+/// `:165-176`; `getcwd`, `chdir`, `getdents64`, `newfstatat` and `fstat` at
+/// `:29`, `:67`, `:79`, `:102`, `:104`).
+const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_UNLINKAT: u64 = 35;
+const NR_CHDIR: u64 = 49;
 const NR_OPENAT: u64 = 56;
 const NR_CLOSE: u64 = 57;
 const NR_PIPE2: u64 = 59;
+const NR_GETDENTS64: u64 = 61;
 const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
+const NR_NEWFSTATAT: u64 = 79;
+const NR_FSTAT: u64 = 80;
 const NR_EXIT: u64 = 93;
 const NR_EXIT_GROUP: u64 = 94;
 const NR_SCHED_YIELD: u64 = 124;
@@ -68,6 +74,7 @@ pub const EMFILE: i64 = 24;
 pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
 pub const EPIPE: i64 = 32;
+pub const ERANGE: i64 = 34;
 pub const ENAMETOOLONG: i64 = 36;
 
 /// `openat`'s flags, with arm64's values
@@ -89,6 +96,10 @@ pub const O_CLOEXEC: u32 = 0x8_0000;
 pub const AT_FDCWD: i32 = -100;
 /// `unlinkat`'s flag: remove a directory (`linux/fcntl.h:181`).
 pub const AT_REMOVEDIR: u32 = 0x200;
+/// `newfstatat`'s flags (`linux/fcntl.h:133-139`).
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub const AT_NO_AUTOMOUNT: u32 = 0x800;
+pub const AT_EMPTY_PATH: u32 = 0x1000;
 
 /// `mmap`'s rights and flags (`asm-generic/mman-common.h:10-31`,
 /// `linux/mman.h:17-18`).
@@ -655,6 +666,74 @@ pub fn openat_raw(dfd: i32, addr: u64, flags: u32, mode: u32) -> i64 {
 /// NUL.
 pub fn unlinkat(dfd: i32, path: &[u8], flags: u32) -> i64 {
     syscall3(NR_UNLINKAT, dfd as i64 as u64, path.as_ptr() as u64, flags as u64)
+}
+
+/// What `newfstatat` and `fstat` tell about a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub rdev: u64,
+    pub size: i64,
+    pub blocks: i64,
+}
+
+/// Turns the result `r` of a call that fills a 128-byte `struct stat`
+/// (`asm-generic/stat.h:24-50`) into the fields we look at.
+fn stat_result(r: i64, b: &[u8; 128]) -> Result<Stat, i64> {
+    if r != 0 {
+        return Err(r);
+    }
+    let word = |i: usize| b.as_chunks::<8>().0[i];
+    let half = |i: usize| b.as_chunks::<4>().0[i];
+    Ok(Stat {
+        ino: u64::from_le_bytes(word(1)),
+        mode: u32::from_le_bytes(half(4)),
+        nlink: u32::from_le_bytes(half(5)),
+        rdev: u64::from_le_bytes(word(4)),
+        size: i64::from_le_bytes(word(6)),
+        blocks: i64::from_le_bytes(word(8)),
+    })
+}
+
+/// `newfstatat(dfd, path, &stat, flags)`: the answer, or a negative errno.
+/// `path` ends in a NUL.
+pub fn fstatat(dfd: i32, path: &[u8], flags: u32) -> Result<Stat, i64> {
+    let mut b = [0u8; 128];
+    let r = fstatat_raw(dfd, path, b.as_mut_ptr() as u64, flags);
+    stat_result(r, &b)
+}
+
+/// `newfstatat` with any buffer address, so a program can hand the kernel a
+/// bad one. It must not be the address of a Rust object: use [`fstatat`] for
+/// those.
+pub fn fstatat_raw(dfd: i32, path: &[u8], addr: u64, flags: u32) -> i64 {
+    syscall6(NR_NEWFSTATAT, [dfd as i64 as u64, path.as_ptr() as u64, addr, flags as u64, 0, 0])
+}
+
+/// `fstat(fd, &stat)`: the answer, or a negative errno.
+pub fn fstat(fd: u32) -> Result<Stat, i64> {
+    let mut b = [0u8; 128];
+    let r = syscall3(NR_FSTAT, fd as u64, b.as_mut_ptr() as u64, 0);
+    stat_result(r, &b)
+}
+
+/// `getdents64(fd, buf, len)`: the bytes of the records, 0 at the end, or a
+/// negative errno.
+pub fn getdents64(fd: u32, buf: &mut [u8]) -> i64 {
+    syscall3(NR_GETDENTS64, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// `chdir(path)`: 0, or a negative errno. `path` ends in a NUL.
+pub fn chdir(path: &[u8]) -> i64 {
+    syscall3(NR_CHDIR, path.as_ptr() as u64, 0, 0)
+}
+
+/// `getcwd(buf, len)`: the length of the path with its NUL, or a negative
+/// errno.
+pub fn getcwd(buf: &mut [u8]) -> i64 {
+    syscall3(NR_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }
 
 /// `dup3(old, new, flags)`: `new`, or a negative errno.

@@ -34,8 +34,8 @@ const CHILD_PAGES: usize = (THREAD_SIZE / PAGE_SIZE) as usize + TASK_PAGES + 1;
 /// `clone(flags, newsp, ...)`, which is only `fork` (`flags` is `SIGCHLD`,
 /// and `newsp` 0) or `vfork` (`flags` is [`VFORK`]); anything else is
 /// `-EINVAL`. The child gets a new PID, a copy of the caller's user
-/// registers and fd table, and the caller's name; it returns 0 from the
-/// call, and the caller gets the child's PID. `-ENOMEM` if kernel stacks
+/// registers and fd table, and the caller's name and working directory; it
+/// returns 0 from the call, and the caller gets the child's PID. `-ENOMEM` if kernel stacks
 /// run out, or if only the kernel's memory reserve is left; then nothing of
 /// the child is left but its unused PID.
 ///
@@ -73,6 +73,9 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     // `copy_files` (`fork.c:1669`).
     let files = dup_fd(&me);
     *child.files.lock() = files;
+    // `copy_fs` (`fork.c:1627`): a copy for `vfork` too.
+    let cwd = me.cwd.lock().clone();
+    *child.cwd.lock() = cwd;
     // `copy_sighand` (`fork.c:1699`): a copy for `vfork` too.
     let signal = me.signal.lock().fork_copy();
     *child.signal.lock() = signal;
