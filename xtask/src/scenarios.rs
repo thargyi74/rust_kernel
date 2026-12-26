@@ -300,6 +300,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "sigtest: SIGPIPE kills by default OK",
                 "sigtest: rt_sigsuspend OK",
                 "sigtest: ignored SIGCHLD leaves no zombie OK",
+                "sigtest: groups OK",
+                "sigtest: setsid and setpgid errors OK",
                 "init: sigtest[",
                 "] exited with code 0",
                 // Two spinning processes interleave under preemption, each

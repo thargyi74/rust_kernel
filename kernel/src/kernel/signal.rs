@@ -331,20 +331,36 @@ fn kill_one(pid: Pid, info: SigInfo) -> i64 {
     0
 }
 
+/// Sends `info` to every process in group `pgrp` (`__kill_pgrp_info`,
+/// `kernel/signal.c:1472-1488`); signal 0 only looks for one. `-ESRCH` if there
+/// is no such group. A zombie counts, but gets nothing.
+pub fn kill_pgrp(pgrp: Pid, info: SigInfo) -> i64 {
+    let tree = TASKLIST.lock();
+    let mut found = false;
+    for (_, t) in tree.group(pgrp) {
+        found = true;
+        if info.signo != 0 {
+            send_signal(t, info);
+        }
+    }
+    if found { 0 } else { -ESRCH }
+}
+
 /// `kill(pid, sig)` (`kill_something_info`, `kernel/signal.c:1615-1649`): one
-/// process, or with -1 every process but PID 1 and the caller. There are no
-/// process groups yet, so 0 and the other negative numbers find nobody. All
-/// processes belong to user 0, so there is no permission to check.
+/// process; with 0 the caller's process group; with -1 every process but
+/// PID 1 and the caller; with another negative number the group that it
+/// names. All processes belong to user 0, so there is no permission to check.
 pub fn sys_kill(pid: i32, sig: i32) -> i64 {
     let Some(sig) = kill_signal(sig) else { return -EINVAL };
     let info = kill_info(sig, SI_USER);
     if pid > 0 {
         return kill_one(pid as Pid, info);
     }
-    if pid != -1 {
-        return -ESRCH;
-    }
     let me = current().pid;
+    if pid != -1 {
+        let group = if pid == 0 { TASKLIST.lock().pgid(me) } else { Some(pid.unsigned_abs()) };
+        return group.map_or(-ESRCH, |group| kill_pgrp(group, info));
+    }
     let tree = TASKLIST.lock();
     let mut found = false;
     for t in tree.iter().filter(|t| t.pid != INIT_PID && t.pid != me && t.mm.lock().is_some()) {

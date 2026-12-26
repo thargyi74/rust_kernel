@@ -3,13 +3,15 @@
 //! Linux counterpart: `kernel/exit.c` — `exit_notify` and
 //! `forget_original_parent` (`:647-789`), `wait_task_zombie` and
 //! `do_wait` (`:1184-1291`, `:1684-1744`) — and the exit-status encoding
-//! (`:1096`).
+//! (`:1096`); and the process groups and sessions of `kernel/sys.c`
+//! (`:1114-1301`).
 //!
 //! Each node holds an item (the kernel's task) and its parent's PID; links
 //! are PIDs, so there are no reference cycles (M4 plan, Decision 6). The
 //! kernel keeps the tree under one lock, Linux's `tasklist_lock`. PID 0
 //! (idle) is never in the tree, but may be a parent.
 
+use crate::uapi::errno::{EACCES, EINVAL, EPERM, ESRCH};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -19,11 +21,13 @@ pub type Pid = u32;
 /// `init`, which adopts orphans and must never exit.
 pub const INIT_PID: Pid = 1;
 
-/// Which children a wait looks at (`wait4`'s `pid`: -1, or one PID).
+/// Which children a wait looks at (`wait4`'s `pid`: -1, one PID, or a process
+/// group).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitFor {
     Any,
     Pid(Pid),
+    Group(Pid),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +71,14 @@ pub struct ExitNotice {
 
 struct Node<T> {
     parent: Pid,
+    /// The process group, named after the process that made it; 0 for `init`
+    /// and its children until one makes a group.
+    pgid: Pid,
+    /// The session, named after its leader, which called `setsid`. PIDs are
+    /// never used twice, so the leader is the one process whose PID it is.
+    sid: Pid,
+    /// Whether the process has called `execve` (not `PF_FORKNOEXEC`).
+    execed: bool,
     /// The wait status once it has exited: a zombie.
     zombie: Option<u32>,
     item: T,
@@ -88,16 +100,28 @@ impl<T> ProcessTree<T> {
         ProcessTree { nodes: BTreeMap::new() }
     }
 
-    /// Adds `pid`, a child of `parent` (0, idle, or a live process).
+    /// Adds `pid`, a child of `parent` (0, idle, or a live process). It is in
+    /// its parent's group and session; idle's are 0.
     pub fn insert(&mut self, pid: Pid, parent: Pid, item: T) -> Result<(), TreeError> {
         if self.nodes.contains_key(&pid) {
             return Err(TreeError::Exists);
         }
-        if parent != 0 && self.nodes.get(&parent).is_none_or(|p| p.zombie.is_some()) {
-            return Err(TreeError::NoParent);
-        }
-        self.nodes.insert(pid, Node { parent, zombie: None, item });
+        let (pgid, sid) = match self.nodes.get(&parent) {
+            _ if parent == 0 => (0, 0),
+            Some(p) if p.zombie.is_none() => (p.pgid, p.sid),
+            _ => return Err(TreeError::NoParent),
+        };
+        self.nodes.insert(pid, Node { parent, pgid, sid, execed: false, zombie: None, item });
         Ok(())
+    }
+
+    /// How many processes there are, zombies included.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
     }
 
     pub fn get(&self, pid: Pid) -> Option<&T> {
@@ -111,6 +135,82 @@ impl<T> ProcessTree<T> {
 
     pub fn parent(&self, pid: Pid) -> Option<Pid> {
         self.nodes.get(&pid).map(|n| n.parent)
+    }
+
+    /// The process group of `pid`.
+    pub fn pgid(&self, pid: Pid) -> Option<Pid> {
+        self.nodes.get(&pid).map(|n| n.pgid)
+    }
+
+    /// The session of `pid`.
+    pub fn sid(&self, pid: Pid) -> Option<Pid> {
+        self.nodes.get(&pid).map(|n| n.sid)
+    }
+
+    /// The members of group `pgid`, zombies too.
+    pub fn group(&self, pgid: Pid) -> impl Iterator<Item = (Pid, &T)> {
+        self.nodes.iter().filter(move |(_, n)| n.pgid == pgid).map(|(&pid, n)| (pid, &n.item))
+    }
+
+    /// Whether there is a group `pgid`, in session `sid`. All members of a
+    /// group are in one session.
+    pub fn group_in_session(&self, pgid: Pid, sid: Pid) -> bool {
+        self.nodes.values().any(|n| n.pgid == pgid && n.sid == sid)
+    }
+
+    /// `pid` runs a new program, so its parent may not move it to another
+    /// group any more (`begin_new_exec` clears `PF_FORKNOEXEC`).
+    pub fn set_execed(&mut self, pid: Pid) {
+        if let Some(n) = self.nodes.get_mut(&pid) {
+            n.execed = true;
+        }
+    }
+
+    /// `setsid` by `pid` (`ksys_setsid`, `kernel/sys.c:1268-1301`): it leads a
+    /// new session with one new group, both with its PID, which is returned.
+    /// `-EPERM` if there is a group with that number, so also for a session
+    /// leader.
+    pub fn setsid(&mut self, pid: Pid) -> Result<Pid, i64> {
+        if self.group(pid).next().is_some() {
+            return Err(-EPERM);
+        }
+        let n = self.nodes.get_mut(&pid).ok_or(-ESRCH)?;
+        (n.sid, n.pgid) = (pid, pid);
+        Ok(pid)
+    }
+
+    /// `setpgid(pid, pgid)` by `caller` (`kernel/sys.c:1114-1185`): moves
+    /// `pid`, which is the caller or its child, to group `pgid`. A `pid` of 0
+    /// is the caller, and a `pgid` of 0 the PID of the process that moves.
+    /// - `-EINVAL`: `pgid` is negative;
+    /// - `-ESRCH`: `pid` is neither the caller nor a child of it;
+    /// - `-EACCES`: the child has called `execve`;
+    /// - `-EPERM`: the child is in another session, the process leads its
+    ///   session, or the caller's session has no group `pgid`.
+    pub fn setpgid(&mut self, caller: Pid, pid: i32, pgid: i32) -> Result<(), i64> {
+        let pgid = Pid::try_from(pgid).map_err(|_| -EINVAL)?;
+        let pid = if pid == 0 { caller } else { Pid::try_from(pid).map_err(|_| -ESRCH)? };
+        let pgid = if pgid == 0 { pid } else { pgid };
+        let session = self.sid(caller).ok_or(-ESRCH)?;
+        let n = self.nodes.get(&pid).ok_or(-ESRCH)?;
+        if n.parent == caller {
+            if n.sid != session {
+                return Err(-EPERM);
+            }
+            if n.execed {
+                return Err(-EACCES);
+            }
+        } else if pid != caller {
+            return Err(-ESRCH);
+        }
+        let leads = n.sid == pid;
+        if leads || (pgid != pid && !self.group_in_session(pgid, session)) {
+            return Err(-EPERM);
+        }
+        if let Some(n) = self.nodes.get_mut(&pid) {
+            n.pgid = pgid;
+        }
+        Ok(())
     }
 
     /// `pid` exits with wait status `status` (`exit_notify`): its children
@@ -156,13 +256,14 @@ impl<T> ProcessTree<T> {
     /// PID first (`do_wait` → `wait_task_zombie`), and removes it.
     /// `Ok(None)`: some child matches, but none has exited yet.
     pub fn reap(&mut self, parent: Pid, which: WaitFor) -> Result<Option<Reaped<T>>, WaitError> {
-        let matches = |pid: Pid| match which {
+        let matches = |pid: Pid, n: &Node<T>| match which {
             WaitFor::Any => true,
             WaitFor::Pid(p) => p == pid,
+            WaitFor::Group(pgid) => n.pgid == pgid,
         };
         let mut any = false;
         let mut zombie = None;
-        for (&pid, n) in self.nodes.iter().filter(|&(&pid, n)| n.parent == parent && matches(pid)) {
+        for (&pid, n) in self.nodes.iter().filter(|&(&pid, n)| n.parent == parent && matches(pid, n)) {
             any = true;
             if let Some(status) = n.zombie {
                 zombie = Some((pid, status));
@@ -319,6 +420,111 @@ mod tests {
         let mut t = tree();
         assert_eq!(t.exit(INIT_PID, 0).err(), Some(TreeError::Init));
         assert_eq!(t.get(1), Some(&"init"));
+    }
+
+    #[test]
+    fn children_inherit() {
+        let mut t = tree();
+        assert_eq!((t.pgid(1), t.sid(1), t.pgid(5), t.sid(5)), (Some(0), Some(0), Some(0), Some(0)));
+        assert_eq!(t.setsid(4), Ok(4));
+        // Only a new child is in the new session, not the one from before.
+        t.insert(6, 4, "e").unwrap();
+        assert_eq!((t.pgid(6), t.sid(6), t.pgid(5), t.sid(5)), (Some(4), Some(4), Some(0), Some(0)));
+        assert_eq!(t.setpgid(6, 0, 0), Ok(()));
+        t.insert(7, 6, "f").unwrap();
+        assert_eq!((t.pgid(7), t.sid(7)), (Some(6), Some(4)));
+        // A new parent changes neither.
+        t.exit(6, 0).unwrap();
+        assert_eq!((t.parent(7), t.pgid(7), t.sid(7)), (Some(1), Some(6), Some(4)));
+        assert_eq!((t.pgid(42), t.sid(42)), (None, None));
+        assert_eq!((t.len(), t.is_empty()), (7, false));
+    }
+
+    #[test]
+    fn setsid_rules() {
+        let mut t = tree();
+        assert_eq!(t.setsid(1), Ok(1));
+        assert_eq!((t.pgid(1), t.sid(1)), (Some(1), Some(1)));
+        assert_eq!(t.setsid(1), Err(-EPERM), "a session leader");
+        assert_eq!(t.setpgid(2, 0, 0), Ok(()));
+        assert_eq!(t.setsid(2), Err(-EPERM), "a group leader");
+        // 4's group has another member; 4 itself has left it.
+        t.setpgid(4, 0, 0).unwrap();
+        t.setpgid(4, 5, 4).unwrap();
+        t.setpgid(4, 0, 2).unwrap();
+        assert_eq!(t.setsid(4), Err(-EPERM), "a group with this number");
+        // A zombie still counts, until it is reaped.
+        t.exit(5, 0).unwrap();
+        assert_eq!(t.setsid(4), Err(-EPERM));
+        t.reap(4, WaitFor::Any).unwrap();
+        assert_eq!(t.setsid(4), Ok(4));
+        assert_eq!(t.setsid(42), Err(-ESRCH));
+    }
+
+    #[test]
+    fn setpgid_rules() {
+        // 1 leads a session with 2, 3 and 4; 5 is 4's child.
+        let new = || {
+            let mut t = ProcessTree::new();
+            t.insert(1, 0, "init").unwrap();
+            t.setsid(1).unwrap();
+            for (pid, parent) in [(2, 1), (3, 1), (4, 1), (5, 4)] {
+                t.insert(pid, parent, "x").unwrap();
+            }
+            t
+        };
+        let mut t = new();
+        assert_eq!((t.setpgid(4, 0, 0), t.pgid(4)), (Ok(()), Some(4)), "0 is myself, and my own PID");
+        assert_eq!((t.setpgid(4, 5, 0), t.pgid(5)), (Ok(()), Some(5)), "0 is the child's PID");
+        assert_eq!((t.setpgid(4, 5, 4), t.pgid(5)), (Ok(()), Some(4)), "into a group that exists");
+        assert_eq!((t.setpgid(4, 5, 1), t.pgid(5)), (Ok(()), Some(1)), "and into the first one");
+        assert_eq!(t.setpgid(4, 0, -1), Err(-EINVAL), "a negative group");
+        assert_eq!(t.setpgid(4, -5, 0), Err(-ESRCH), "a negative PID");
+        assert_eq!(t.setpgid(4, 42, 0), Err(-ESRCH), "nobody");
+        assert_eq!(t.setpgid(4, 2, 0), Err(-ESRCH), "a brother");
+        assert_eq!(t.setpgid(1, 5, 0), Err(-ESRCH), "a grandchild");
+        assert_eq!(t.setpgid(1, 0, 0), Err(-EPERM), "a session leader");
+        assert_eq!(t.setpgid(4, 0, 42), Err(-EPERM), "a group that does not exist");
+        assert_eq!(t.setpgid(4, 0, 3), Err(-EPERM), "a process, but no group");
+
+        t.set_execed(5);
+        assert_eq!(t.setpgid(4, 5, 0), Err(-EACCES), "a child after its exec");
+        assert_eq!(t.setpgid(5, 0, 0), Ok(()), "but it may move itself");
+
+        let mut t = new();
+        t.setsid(5).unwrap();
+        t.set_execed(5);
+        assert_eq!(t.setpgid(4, 5, 0), Err(-EPERM), "a child in another session, whatever else it did");
+        assert_eq!(t.setpgid(4, 0, 5), Err(-EPERM), "a group of another session");
+        assert_eq!((t.pgid(4), t.pgid(5)), (Some(1), Some(5)), "a refused call changes nothing");
+    }
+
+    #[test]
+    fn group_lists_members() {
+        let mut t = tree();
+        t.setpgid(1, 3, 0).unwrap();
+        t.setpgid(1, 2, 3).unwrap();
+        t.exit(2, 0).unwrap();
+        // The zombie, too.
+        assert_eq!(t.group(3).collect::<Vec<_>>(), [(2, &"a"), (3, &"b")]);
+        assert_eq!(t.group(0).map(|(pid, _)| pid).collect::<Vec<_>>(), [1, 4, 5]);
+        assert_eq!(t.group(4).count(), 0);
+        assert!(t.group_in_session(3, 0) && !t.group_in_session(3, 1) && !t.group_in_session(4, 0));
+    }
+
+    #[test]
+    fn reap_by_group() {
+        let mut t = tree();
+        t.setpgid(1, 3, 0).unwrap();
+        t.setpgid(1, 4, 3).unwrap();
+        t.exit(2, 0).unwrap();
+        assert!(t.reap(1, WaitFor::Group(3)).unwrap().is_none(), "2 has ended, but is in another group");
+        t.exit(4, exit_status(4)).unwrap();
+        assert_eq!(t.reap(1, WaitFor::Group(3)).unwrap().map(|r| (r.pid, r.status)), Some((4, 0x400)));
+        t.exit(3, 0).unwrap();
+        assert_eq!(t.reap(1, WaitFor::Group(3)).unwrap().map(|r| r.pid), Some(3));
+        assert_eq!(t.reap(1, WaitFor::Group(3)).err(), Some(WaitError::NoChild));
+        assert_eq!(t.reap(1, WaitFor::Group(0)).unwrap().map(|r| r.pid), Some(2));
     }
 
     #[test]

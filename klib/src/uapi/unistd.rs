@@ -61,6 +61,14 @@ pub const NR_RT_SIGPROCMASK: u64 = 135;
 pub const NR_RT_SIGRETURN: u64 = 139;
 /// `reboot(magic1, magic2, cmd, arg)` (`syscall.tbl:179`).
 pub const NR_REBOOT: u64 = 142;
+/// `setpgid(pid, pgid)` (`syscall.tbl:191`).
+pub const NR_SETPGID: u64 = 154;
+/// `getpgid(pid)` (`syscall.tbl:192`).
+pub const NR_GETPGID: u64 = 155;
+/// `getsid(pid)` (`syscall.tbl:193`).
+pub const NR_GETSID: u64 = 156;
+/// `setsid()` (`syscall.tbl:194`).
+pub const NR_SETSID: u64 = 157;
 /// `uname(name)` (`syscall.tbl:197`).
 pub const NR_UNAME: u64 = 160;
 /// `getpid()` (`syscall.tbl:213`).

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Small calls that tell a program where it runs. Linux counterparts:
 //! `kernel/sys.c`, `ksys_sync` in `fs/sync.c`, and `set_tid_address` in
-//! `kernel/fork.c`.
+//! `kernel/fork.c`. Also process groups and sessions, whose rules are in
+//! `klib::process`.
 
+use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::current;
+use crate::kernel::task::Pid;
 use foundation::uaccess::{UserPtr, copy_to_user};
-use klib::uapi::errno::EFAULT;
+use klib::uapi::errno::{EFAULT, ESRCH};
 
 /// The length of each field of `struct new_utsname`, its NUL included
 /// (`include/uapi/linux/utsname.h:23-32`).
@@ -42,4 +45,39 @@ pub fn sys_getuid() -> i64 {
 /// have none, so the address is not kept.
 pub fn sys_set_tid_address(_tidptr: u64) -> i64 {
     i64::from(current().pid)
+}
+
+/// `setsid()` (`sys.c:1268-1306`): the caller leads a new session, which has
+/// no controlling terminal. Returns its PID; `-EPERM` if a group has that
+/// number.
+pub fn sys_setsid() -> i64 {
+    let me = current().pid;
+    let new = TASKLIST.lock().setsid(me);
+    new.map_or_else(|e| e, i64::from)
+}
+
+/// `setpgid(pid, pgid)` (`sys.c:1114-1185`): moves the caller or a child of it
+/// to a process group.
+pub fn sys_setpgid(pid: i32, pgid: i32) -> i64 {
+    let me = current().pid;
+    let moved = TASKLIST.lock().setpgid(me, pid, pgid);
+    moved.map_or_else(|e| e, |()| 0)
+}
+
+/// `getpgid(pid)` (`sys.c:1187-1218`): the process group of `pid`, or with 0 of
+/// the caller. `-ESRCH` if there is no such process.
+pub fn sys_getpgid(pid: i32) -> i64 {
+    let Some(pid) = pid_or_me(pid) else { return -ESRCH };
+    TASKLIST.lock().pgid(pid).map_or(-ESRCH, i64::from)
+}
+
+/// `getsid(pid)` (`sys.c:1229-1254`): the same for the session.
+pub fn sys_getsid(pid: i32) -> i64 {
+    let Some(pid) = pid_or_me(pid) else { return -ESRCH };
+    TASKLIST.lock().sid(pid).map_or(-ESRCH, i64::from)
+}
+
+/// `pid`, or the caller's PID for 0; `None` for a negative number.
+fn pid_or_me(pid: i32) -> Option<Pid> {
+    if pid == 0 { Some(current().pid) } else { Pid::try_from(pid).ok() }
 }

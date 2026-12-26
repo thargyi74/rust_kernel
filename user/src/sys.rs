@@ -23,7 +23,8 @@ use core::sync::atomic::AtomicU32;
 /// `:29`, `:67`, `:79`, `:102`, `:104`; `fcntl`, `sendfile`, `writev`,
 /// `sync`, `set_tid_address`, `uname` and `getuid` at `:38`, `:91`, `:85`,
 /// `:105`, `:123`, `:197`, `:215`; `ioctl`,
-/// `ppoll` and `nanosleep` at `:42`, `:95`, `:130`).
+/// `ppoll` and `nanosleep` at `:42`, `:95`, `:130`; `setpgid`, `getpgid`,
+/// `getsid` and `setsid` at `:191-194`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_FCNTL: u64 = 25;
@@ -54,6 +55,10 @@ const NR_RT_SIGACTION: u64 = 134;
 const NR_RT_SIGPROCMASK: u64 = 135;
 const NR_RT_SIGRETURN: u64 = 139;
 const NR_REBOOT: u64 = 142;
+const NR_SETPGID: u64 = 154;
+const NR_GETPGID: u64 = 155;
+const NR_GETSID: u64 = 156;
+const NR_SETSID: u64 = 157;
 const NR_UNAME: u64 = 160;
 pub const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
@@ -518,6 +523,26 @@ pub fn kill(pid: i32, sig: i32) -> i64 {
 /// `tkill(pid, sig)`: 0, or a negative errno.
 pub fn tkill(pid: i32, sig: i32) -> i64 {
     syscall3(NR_TKILL, pid as u64, sig as u64, 0)
+}
+
+/// `setpgid(pid, pgid)`: 0, or a negative errno.
+pub fn setpgid(pid: i32, pgid: i32) -> i64 {
+    syscall3(NR_SETPGID, pid as u64, pgid as u64, 0)
+}
+
+/// `getpgid(pid)`: its process group, or a negative errno.
+pub fn getpgid(pid: i32) -> i64 {
+    syscall3(NR_GETPGID, pid as u64, 0, 0)
+}
+
+/// `getsid(pid)`: its session, or a negative errno.
+pub fn getsid(pid: i32) -> i64 {
+    syscall3(NR_GETSID, pid as u64, 0, 0)
+}
+
+/// `setsid()`: the new session, or a negative errno.
+pub fn setsid() -> i64 {
+    syscall3(NR_SETSID, 0, 0, 0)
 }
 
 /// The bit of signal `sig` in a signal set.

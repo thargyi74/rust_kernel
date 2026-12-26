@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Signals (M6 plan, Tasks 10-12): `kill`, the mask, the default actions,
-//! handlers and the way back from them, interrupted and restarted calls,
-//! `SIGCHLD`, `SIGPIPE` and `rt_sigsuspend`. Each step prints
+//! Signals (M6 plan, Tasks 10-12 and 21): `kill`, the mask, the default
+//! actions, handlers and the way back from them, interrupted and restarted
+//! calls, `SIGCHLD`, `SIGPIPE` and `rt_sigsuspend`; then process groups and
+//! sessions. Each step prints
 //! `sigtest: <what> OK`, or `sigtest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures; with
 //! `argv[1] == "after-exec"` it checks what step 10 left to it. Linux
@@ -20,10 +21,10 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use sys::{
-    EAGAIN, ECHILD, EINTR, EINVAL, ESRCH, Handler, Line, MAP_ANONYMOUS, MAP_PRIVATE, NR_GETPID, NR_KILL, O_NONBLOCK,
-    PROT_READ, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_UNBLOCK,
-    SIGCHLD, SIGKILL, SIGPIPE, SIGSEGV, SIGTERM, SIGTRAP, SIGTSTP, SIGUSR1, SIGUSR2, WUNTRACED, handler, kill,
-    sigaction, sigbit,
+    EACCES, EAGAIN, ECHILD, EINTR, EINVAL, EPERM, ESRCH, Handler, Line, MAP_ANONYMOUS, MAP_PRIVATE, NR_GETPID, NR_KILL,
+    O_CLOEXEC, O_NONBLOCK, PROT_READ, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK,
+    SIG_DFL, SIG_IGN, SIG_UNBLOCK, SIGCHLD, SIGKILL, SIGPIPE, SIGSEGV, SIGTERM, SIGTRAP, SIGTSTP, SIGUSR1, SIGUSR2,
+    WUNTRACED, handler, kill, sigaction, sigbit,
 };
 
 /// How long a child runs that a signal must end: so long that the test sees
@@ -243,7 +244,95 @@ fn run() -> Result<(), u8> {
     sending()?;
     handling()?;
     interrupting()?;
-    children()
+    children()?;
+    groups()
+}
+
+/// A child that only waits for a signal.
+fn victim() -> i32 {
+    spawn(|| {
+        sys::spin_ms(LONG_MS);
+        1
+    })
+}
+
+/// Steps 19 and 20: process groups and sessions.
+fn groups() -> Result<(), u8> {
+    let (a, b) = (victim(), victim());
+    check(a > 0 && b > 0 && sys::getpgid(a) == sys::getpgid(0), 19)?;
+    check(sys::setpgid(a, 0) == 0 && sys::setpgid(b, a) == 0 && sys::getpgid(b) == i64::from(a), 19)?;
+    // This process is in another group, or it would end here too.
+    check(kill(-a, SIGTERM) == 0, 19)?;
+    let mut ended = [0i64; 2];
+    for pid in &mut ended {
+        let mut status = -1;
+        *pid = sys::wait4(-a, &mut status, 0);
+        check(status == SIGTERM, 19)?;
+    }
+    check(ended == [i64::from(a), i64::from(b)] || ended == [i64::from(b), i64::from(a)], 19)?;
+    check(sys::wait4(-a, &mut 0, 0) == -ECHILD, 19)?;
+    check(kill(-a, 0) == -ESRCH && kill(-NO_PID, SIGTERM) == -ESRCH, 19)?;
+    // 0 is the caller's own group, with the caller.
+    let own = passes(|| {
+        let alone = sys::setpgid(0, 0) == 0;
+        let child = victim();
+        on(SIGUSR1, just_count, 0, 0);
+        let sent = kill(0, SIGUSR1) == 0 && COUNT.load(Relaxed) == 1;
+        let mut status = -1;
+        alone && sent && sys::wait4(0, &mut status, 0) == i64::from(child) && status == SIGUSR1
+    });
+    check(own, 19)?;
+    ok(b"groups");
+
+    check(passes(leader_rules) && passes(child_rules), 20)?;
+    ok(b"setsid and setpgid errors");
+    Ok(())
+}
+
+/// What a session leader, a group leader and a stranger may not do.
+fn leader_rules() -> bool {
+    let parent = sys::getppid() as i32;
+    let sid = i64::from(me());
+    let new = sys::setsid() == sid && sys::getsid(0) == sid && sys::getpgid(0) == sid;
+    let leader = sys::setsid() == -EPERM && sys::setpgid(0, 0) == -EPERM;
+    let group_leader = passes(|| {
+        let inherited = sys::getsid(0) == sid && sys::getpgid(0) == sid;
+        inherited && sys::setpgid(0, 0) == 0 && sys::setsid() == -EPERM && sys::getsid(0) == sid
+    });
+    let nobody = sys::setpgid(NO_PID, 0) == -ESRCH && sys::getpgid(NO_PID) == -ESRCH && sys::getsid(-1) == -ESRCH;
+    new && leader && group_leader && nobody && sys::setpgid(parent, 0) == -ESRCH && sys::setpgid(0, -1) == -EINVAL
+}
+
+/// What a process may not do with its child.
+fn child_rules() -> bool {
+    // A group that does not exist, and the number of a process that made none.
+    let child = victim();
+    let no_group = sys::setpgid(child, NO_PID) == -EPERM && sys::setpgid(0, child) == -EPERM;
+    kill(child, SIGKILL);
+    let ended = status_of(child) == SIGKILL;
+
+    let Some((from, to)) = pipe(O_CLOEXEC) else { return false };
+    let away = spawn(|| {
+        sys::setsid();
+        sys::write(to, b"s");
+        sys::spin_ms(LONG_MS);
+        1
+    });
+    let other_session = read_byte(from) == Some(b's') && sys::setpgid(away, 0) == -EPERM;
+    // A group of another session.
+    let other_group = sys::setpgid(0, away) == -EPERM;
+    kill(away, SIGKILL);
+    let gone = status_of(away) == SIGKILL;
+
+    // The pipe closes when the new program starts.
+    let program = spawn(|| {
+        let argv = [c"vforktest".as_ptr() as u64, c"spin".as_ptr() as u64, 0];
+        sys::execve(c"/vforktest".as_ptr() as u64, argv.as_ptr() as u64, [0u64].as_ptr() as u64);
+        1
+    });
+    sys::close(to);
+    let execed = read_byte(from).is_none() && sys::setpgid(program, 0) == -EACCES;
+    no_group && ended && other_session && other_group && gone && execed && status_of(program) == 5 << 8
 }
 
 /// Forks a helper that sends `SIGUSR1` to this process after `HELPER_MS`,

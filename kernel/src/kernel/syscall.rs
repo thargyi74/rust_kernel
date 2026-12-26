@@ -23,7 +23,9 @@ use crate::kernel::sched::core::sys_sched_yield;
 use crate::kernel::signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigsuspend, sys_tkill,
 };
-use crate::kernel::sys::{sys_getuid, sys_set_tid_address, sys_sync, sys_uname};
+use crate::kernel::sys::{
+    sys_getpgid, sys_getsid, sys_getuid, sys_set_tid_address, sys_setpgid, sys_setsid, sys_sync, sys_uname,
+};
 use crate::mm::mmap::{sys_brk, sys_mmap, sys_munmap};
 use crate::pr_info;
 use crate::time::hrtimer::sys_nanosleep;
@@ -87,6 +89,10 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Writev { fd, vec, vlen } => sys_writev(fd, vec, vlen),
         Syscall::Ppoll { ufds, nfds, tsp, sigmask, size } => sys_ppoll(ufds, nfds, tsp, sigmask, size),
         Syscall::Nanosleep { rqtp, rmtp } => sys_nanosleep(rqtp, rmtp),
+        Syscall::Setpgid { pid, pgid } => sys_setpgid(pid, pgid),
+        Syscall::Getpgid { pid } => sys_getpgid(pid),
+        Syscall::Getsid { pid } => sys_getsid(pid),
+        Syscall::Setsid => sys_setsid(),
         Syscall::Uname { name } => sys_uname(name),
         Syscall::Sync => sys_sync(),
         Syscall::SetTidAddress { tidptr } => sys_set_tid_address(tidptr),

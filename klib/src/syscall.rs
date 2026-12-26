@@ -7,10 +7,10 @@
 
 use crate::uapi::unistd::{
     NR_BRK, NR_CHDIR, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_FCNTL, NR_FSTAT, NR_GETCWD,
-    NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPID, NR_GETPPID, NR_GETUID, NR_IOCTL, NR_KILL, NR_MMAP,
-    NR_MUNMAP, NR_NANOSLEEP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN,
-    NR_RT_SIGSUSPEND, NR_SCHED_YIELD, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE,
-    NR_WRITEV,
+    NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPGID, NR_GETPID, NR_GETPPID, NR_GETSID, NR_GETUID, NR_IOCTL,
+    NR_KILL, NR_MMAP, NR_MUNMAP, NR_NANOSLEEP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_REBOOT,
+    NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_YIELD, NR_SETPGID, NR_SETSID,
+    NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE, NR_WRITEV,
 };
 
 /// A system call, with each argument in its C type.
@@ -109,6 +109,14 @@ pub enum Syscall {
     /// `nanosleep(struct __kernel_timespec __user *rqtp, struct
     /// __kernel_timespec __user *rmtp)` (`kernel/time/hrtimer.c:2503`).
     Nanosleep { rqtp: u64, rmtp: u64 },
+    /// `setpgid(pid_t pid, pid_t pgid)` (`kernel/sys.c:1114`).
+    Setpgid { pid: i32, pgid: i32 },
+    /// `getpgid(pid_t pid)` (`kernel/sys.c:1215`).
+    Getpgid { pid: i32 },
+    /// `getsid(pid_t pid)` (`kernel/sys.c:1229`).
+    Getsid { pid: i32 },
+    /// `setsid(void)` (`kernel/sys.c:1303`).
+    Setsid,
     /// `sync(void)` (`fs/sync.c:109`).
     Sync,
     /// `set_tid_address(int __user *tidptr)` (`kernel/fork.c:1837`).
@@ -184,6 +192,10 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_NANOSLEEP => Syscall::Nanosleep { rqtp: args[0], rmtp: args[1] },
         NR_SYNC => Syscall::Sync,
         NR_SET_TID_ADDRESS => Syscall::SetTidAddress { tidptr: args[0] },
+        NR_SETPGID => Syscall::Setpgid { pid: args[0] as i32, pgid: args[1] as i32 },
+        NR_GETPGID => Syscall::Getpgid { pid: args[0] as i32 },
+        NR_GETSID => Syscall::Getsid { pid: args[0] as i32 },
+        NR_SETSID => Syscall::Setsid,
         NR_UNAME => Syscall::Uname { name: args[0] },
         NR_GETUID | NR_GETEUID | NR_GETGID | NR_GETEGID => Syscall::Getuid,
         NR_GETPID => Syscall::Getpid,
@@ -359,6 +371,15 @@ mod tests {
             decode(29, [0x1_0000_0000, 0xffff_ffff_0000_5401, 0x7f_0000_1000, 9, 9, 9]),
             Syscall::Ioctl { fd: 0, cmd: 0x5401, arg: 0x7f_0000_1000 }
         );
+    }
+
+    #[test]
+    fn decode_groups_and_sessions() {
+        let junk = 0xdead_beef_0000_0000;
+        assert_eq!(decode(154, [junk | 7, junk | 0xffff_ffff, 9, 9, 9, 9]), Syscall::Setpgid { pid: 7, pgid: -1 });
+        assert_eq!(decode(155, [junk | 7, 9, 9, 9, 9, 9]), Syscall::Getpgid { pid: 7 });
+        assert_eq!(decode(156, [junk | 0xffff_ffff, 9, 9, 9, 9, 9]), Syscall::Getsid { pid: -1 });
+        assert_eq!(decode(157, [9; 6]), Syscall::Setsid);
     }
 
     #[test]

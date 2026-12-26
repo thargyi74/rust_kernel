@@ -153,9 +153,10 @@ fn do_wait(which: WaitFor, nohang: bool) -> Result<Option<(Pid, u32)>, i64> {
 }
 
 /// `wait4(pid, wstatus, options, rusage)` (`kernel_wait4`,
-/// `exit.c:1857-1898`), with M4's limits (Decision 15): `pid` is -1 (any
-/// child) or a PID, `options` may hold `WNOHANG` and `WUNTRACED`, and `rusage`
-/// is NULL; anything else is `-EINVAL`. Returns the reaped child's PID, or 0 with
+/// `exit.c:1857-1898`): `pid` is -1 (any child), a PID, 0 (a child in the
+/// caller's process group) or minus the number of a group. `options` may hold
+/// `WNOHANG` and `WUNTRACED`, and `rusage` is NULL; anything else is `-EINVAL`
+/// (M4 plan, Decision 15). Returns the reaped child's PID, or 0 with
 /// `WNOHANG` while no child has exited. The status is written after the
 /// reap, outside `TASKLIST`; if that write faults the call gives
 /// `-EFAULT`, and the child stays reaped, as in Linux.
@@ -167,10 +168,19 @@ pub fn sys_wait4(pid: i32, wstatus: u64, options: i32, rusage: u64) -> i64 {
     if pid == i32::MIN {
         return -ESRCH;
     }
-    if pid == 0 || pid < -1 || rusage != 0 {
+    if rusage != 0 {
         return -EINVAL;
     }
-    let which = if pid == -1 { WaitFor::Any } else { WaitFor::Pid(pid as Pid) };
+    let which = match pid {
+        -1 => WaitFor::Any,
+        // The group that the caller is in now.
+        0 => {
+            let me = current().pid;
+            WaitFor::Group(TASKLIST.lock().pgid(me).unwrap_or(0))
+        }
+        1.. => WaitFor::Pid(pid as Pid),
+        _ => WaitFor::Group(pid.unsigned_abs()),
+    };
     let (child, status) = match do_wait(which, options & WNOHANG != 0) {
         Ok(Some(reaped)) => reaped,
         Ok(None) => return 0,
