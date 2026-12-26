@@ -13,7 +13,7 @@ pub const URL: &str = "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/b
 ///
 /// Alpine's signature on the package is checked by hand (`README.md`, "Check
 /// the signature"), before this value is trusted and before it ever changes.
-/// Checked on: not yet.
+/// Checked on: 2026-12-26, on the test PC.
 pub const SHA256: &str = "ac12e7db314c76699e3d9db229458fe952e7f1292cc5916cbdedabfe20812ad5";
 /// The names that the program gets in `/bin`, besides `busybox`: it does what
 /// its name says.
