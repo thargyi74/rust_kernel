@@ -11,6 +11,9 @@ pub struct Expect {
     pub must_contain_anywhere: &'static [&'static str],
     /// Substrings that must not appear anywhere.
     pub must_not_contain: &'static [&'static str],
+    /// A marker, which must appear, and substrings that must not appear after
+    /// it: the self-tests before it cause some faults on purpose.
+    pub must_not_contain_after: Option<(&'static str, &'static [&'static str])>,
 }
 
 /// Returns `Ok(())` if `log` meets `expect`, otherwise an error naming the
@@ -37,6 +40,14 @@ pub fn check(log: &str, expect: &Expect) -> Result<(), String> {
             return fail(format!("forbidden: {forbidden:?}"));
         }
     }
+    if let Some((marker, texts)) = expect.must_not_contain_after {
+        let Some(at) = log.find(marker) else { return fail(format!("missing: {marker:?}")) };
+        for forbidden in texts {
+            if log[at..].contains(forbidden) {
+                return fail(format!("forbidden after {marker:?}: {forbidden:?}"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -48,12 +59,21 @@ mod tests {
         must_contain: &["A", "B"],
         must_contain_anywhere: &[],
         must_not_contain: &["Kernel panic"],
+        must_not_contain_after: None,
     };
 
     const ANY: Expect = Expect {
         must_contain: &["A", "B"],
         must_contain_anywhere: &["C"],
         must_not_contain: &[],
+        must_not_contain_after: None,
+    };
+
+    const AFTER: Expect = Expect {
+        must_contain: &[],
+        must_contain_anywhere: &[],
+        must_not_contain: &["Kernel panic"],
+        must_not_contain_after: Some(("tests OK", &["fault"])),
     };
 
     #[test]
@@ -95,5 +115,19 @@ mod tests {
     fn rejects_forbidden_text() {
         let err = check("A\nB\nKernel panic - not syncing: x\n", &E).unwrap_err();
         assert!(err.contains("forbidden: \"Kernel panic\""));
+    }
+
+    #[test]
+    fn rejects_text_after_the_marker_only() {
+        assert!(check("fault\ntests OK\nbye\n", &AFTER).is_ok());
+        let err = check("fault\ntests OK\nfault\n", &AFTER).unwrap_err();
+        assert!(err.contains("forbidden after \"tests OK\": \"fault\""));
+        // The other texts are forbidden before the marker too.
+        assert!(check("Kernel panic\ntests OK\n", &AFTER).unwrap_err().contains("forbidden: \"Kernel panic\""));
+    }
+
+    #[test]
+    fn the_marker_must_appear() {
+        assert!(check("bye\n", &AFTER).unwrap_err().contains("missing: \"tests OK\""));
     }
 }

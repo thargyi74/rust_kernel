@@ -228,11 +228,9 @@ impl Live {
 /// and a signal that ends a process while it sleeps inside a call.
 pub fn leak_selftest() {
     leak_run();
-    print_memory(0);
     let before = Live::now();
-    for run in 1..=LEAK_RUNS {
+    for _ in 0..LEAK_RUNS {
         leak_run();
-        print_memory(run);
     }
     let after = Live::now();
     if after != before {
@@ -242,19 +240,6 @@ pub fn leak_selftest() {
         "rust_kernel: leak self-test OK ({} runs of forktest, fstest, pipetest, vforktest, memtest and sigtest; pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged): {} pages free",
         LEAK_RUNS,
         nr_free_pages()
-    );
-}
-
-/// Where the pages are after run `run`; 0 is the warm-up. Only until it is
-/// clear why the first runs on the PC ended one free page short.
-fn print_memory(run: usize) {
-    let heap = heap::usage();
-    pr_info!(
-        "leak self-test: run {run}: {} pages free, {} kernel tables, slabs {:?}, objects {:?}",
-        nr_free_pages(),
-        nr_kernel_tables(),
-        heap.slabs,
-        heap.objects
     );
 }
 
