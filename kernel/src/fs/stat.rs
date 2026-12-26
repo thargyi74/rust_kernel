@@ -51,7 +51,8 @@ fn dfd_stat(dfd: i32) -> Result<Stat, i64> {
     if dfd == AT_FDCWD {
         return Ok(cwd().stat());
     }
-    Ok(file_stat(&fget(u32::try_from(dfd).map_err(|_| -EBADF)?)?))
+    let file = fget(u32::try_from(dfd).map_err(|_| -EBADF)?)?;
+    Ok(file_stat(&file))
 }
 
 /// About an open file. A pipe has no inode: it is a FIFO with number 0.

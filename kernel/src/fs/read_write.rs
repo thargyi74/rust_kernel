@@ -46,7 +46,8 @@ pub fn sys_write(fd: u32, buf: u64, count: u64) -> i64 {
 }
 
 fn do_write(fd: u32, buf: u64, count: u64) -> Result<usize, i64> {
-    vfs_write(&writable_file(fd)?, buf, count)
+    let file = writable_file(fd)?;
+    vfs_write(&file, buf, count)
 }
 
 /// The open file of `fd`; `-EBADF` if it is not open for writing.

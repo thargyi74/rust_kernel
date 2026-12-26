@@ -224,7 +224,7 @@ fn use_all_but_the_reserve() -> i32 {
     let mut stack = [0u8; 8 * 1024];
     let envp = [0u64];
     // If this exec works after all, the new program exits with 5.
-    let argv = [b"vforktest\0".as_ptr() as u64, b"spin\0".as_ptr() as u64, 0];
+    let argv = [c"vforktest".as_ptr() as u64, c"spin".as_ptr() as u64, 0];
     let exec = |path: &[u8]| sys::execve(path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64);
     // Both once while there is memory: they must work, and they touch the
     // stack pages that they need. No new one can come later.

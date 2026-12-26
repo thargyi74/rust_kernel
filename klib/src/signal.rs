@@ -527,12 +527,14 @@ mod tests {
         assert!(s.pending());
         assert_eq!(s.take(), Taken::Handle(from(SIGUSR1, 5), h(0)));
         assert_eq!(s.take(), Taken::None);
-        // Still ignored when it is unblocked: `take` skips and forgets it.
+        // Still ignored when it is unblocked: the deadly one comes first, and
+        // then `take` skips and forgets it.
         s.set_blocked(set(&[SIGCHLD, SIGPWR]));
         assert!(!s.send(from(SIGCHLD, 5)));
         assert!(!s.send(from(SIGPWR, 5)));
         s.set_blocked(SigSet::EMPTY);
         assert_eq!(s.take(), Taken::Kill(from(SIGPWR, 5)));
+        assert_eq!(s.take(), Taken::None);
         assert!(!s.pending());
     }
 
