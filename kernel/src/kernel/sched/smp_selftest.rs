@@ -10,9 +10,10 @@
 //! by the hardware counter, and nobody waits with a run queue locked.
 
 use super::core::{
-    cond_resched, current, loads, moves_left, schedule, set_cpus_allowed_current, set_current_state, times_queued,
-    wake_up_process,
+    cond_resched, current, current_runtime_ns, loads, moves_left, schedule, set_cpus_allowed_current,
+    set_current_state, times_queued, wake_up_process,
 };
+use super::idle::idle_loops;
 use super::kernel_thread_on;
 use crate::kernel::exit::{do_exit, kernel_wait};
 use crate::kernel::smp::Deadline;
@@ -22,7 +23,7 @@ use crate::time::tick_common::jiffies;
 use crate::time::timer::sleep_until;
 use alloc::sync::Arc;
 use core::sync::atomic::{
-    AtomicBool, AtomicU32,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use foundation::smp::{online, reschedules, this_cpu};
@@ -45,6 +46,7 @@ pub fn smp_sched_selftest() {
     lock_selftest();
     wake_selftest();
     forced_wake_selftest();
+    balance_selftest();
 }
 
 /// Starts `f(arg)` as a child of the running task, on the CPUs of `cpus`.
@@ -269,7 +271,8 @@ static IN_MOVE_SEEN: AtomicU32 = AtomicU32::new(0);
 /// - **A wake-up during a switch.** CPU 0 has taken the sleeper out of its
 ///   queue, but has not saved its registers. CPU 2 wakes it. It must stay on
 ///   CPU 0: on CPU 1 it would run with old registers, on a stack that CPU 0
-///   still uses.
+///   still uses. For the same reason CPU 1, which looks for work at each tick,
+///   must not take it.
 /// - **Two wake-ups during a move.** The sleeper is fully asleep, and CPU 2
 ///   wakes it, for CPU 1. In the middle of the move CPU 3 wakes it again.
 ///   That must do nothing: the task may be queued only once.
@@ -356,6 +359,12 @@ fn waker(_: usize) {
         let chosen = task.cpu();
         assert_eq!(chosen, Some(0), "{FORCED_TEST}: round {round}: the CPU of a wake-up during a switch");
         assert!(!wake_up_process(&task), "{FORCED_TEST}: round {round}: it was woken twice");
+        // One round of the idle loop may have begun before the wake-up, and
+        // the last one may not have reached `schedule()` yet.
+        let loops = idle_loops(1);
+        let looked = Deadline::after_ms(LIMIT_MS).wait_until(|| idle_loops(1) >= loops + 3);
+        assert!(looked, "{FORCED_TEST}: round {round}: CPU 1 does not look for work");
+        assert_eq!(task.cpu(), Some(0), "{FORCED_TEST}: round {round}: CPU 1 took it during the switch");
         assert_eq!(times_queued(&task), 1, "{FORCED_TEST}: round {round}: in how many queues it is");
         count(&IN_SWITCH_SEEN);
         STEP.store(step + CHOSEN, Release);
@@ -416,4 +425,64 @@ pub fn in_move(task: &Arc<Task>) {
     let Some(step) = armed(task, ARM_MOVE) else { return };
     STEP.store(step + IN_MOVE, Release);
     wait_for(&STEP, step + SECOND_WAKE, FORCED_TEST);
+}
+
+// --- Idle CPUs that take work ---
+
+const SPINNERS: usize = 8;
+const BALANCE_TICKS: u64 = 100;
+/// The most run time may be this many times the least. With 4 CPUs it is
+/// about 5: three tasks get a CPU each, and five stay on CPU 0, because only
+/// an idle CPU takes a task.
+const MOST_TO_LEAST: u64 = 10;
+const BALANCE_TEST: &str = "balance self-test";
+static SPIN_STOP: AtomicBool = AtomicBool::new(false);
+/// The CPUs that have run a spinner, as [`CpuMask::bits`], for each spinner.
+/// One writer each.
+static RAN_ON: [AtomicU64; SPINNERS] = [const { AtomicU64::new(0) }; SPINNERS];
+/// How long each one ran, in nanoseconds.
+static RAN_NS: [AtomicU64; SPINNERS] = [const { AtomicU64::new(0) }; SPINNERS];
+
+/// Tasks that never sleep all start on CPU 0. The idle CPUs must take some of
+/// them, each at least one; from then on no CPU may be idle, and no task may
+/// starve.
+fn balance_selftest() {
+    for i in 0..SPINNERS {
+        start(CpuMask::of(0), spinner, i, "spinner");
+    }
+    let begin = jiffies();
+    loop {
+        sleep_ticks(1);
+        // Acquire: then the idle loops from before a CPU's first spinner are
+        // counted below.
+        let ran_on = CpuMask::from_bits(RAN_ON.iter().fold(0, |bits, ran| bits | ran.load(Acquire)));
+        if ran_on == online() {
+            break;
+        }
+        if jiffies() - begin >= STUCK_TICKS {
+            panic!("{BALANCE_TEST}: only CPUs {ran_on} have run a task, with loads {:?}", loads());
+        }
+    }
+    let idle = online().iter().map(idle_loops).sum::<u64>();
+    sleep_ticks(BALANCE_TICKS);
+    let idle = online().iter().map(idle_loops).sum::<u64>() - idle;
+    assert_eq!(idle, 0, "{BALANCE_TEST}: idle loops while tasks were waiting, loads {:?}", loads());
+    SPIN_STOP.store(true, Release);
+    reap(SPINNERS);
+    let ran = || RAN_NS.iter().map(|ns| ns.load(Relaxed));
+    let (least, most) = (ran().min().unwrap_or(0), ran().max().unwrap_or(0));
+    assert!(most < MOST_TO_LEAST * least, "{BALANCE_TEST}: the tasks ran from {least} to {most} ns");
+    assert_eq!(moves_left(), 0, "{BALANCE_TEST}: tasks that never arrived");
+    pr_info!("rust_kernel: {} OK ({} tasks on {} CPUs)", BALANCE_TEST, SPINNERS, online().count());
+}
+
+fn spinner(i: usize) {
+    set_cpus_allowed_current(online());
+    while !SPIN_STOP.load(Acquire) {
+        let ran_on = RAN_ON[i].load(Relaxed) | CpuMask::of(this_cpu()).bits();
+        RAN_ON[i].store(ran_on, Release);
+        cond_resched();
+    }
+    RAN_NS[i].store(current_runtime_ns(), Relaxed);
+    do_exit(0)
 }

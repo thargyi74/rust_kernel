@@ -3,7 +3,8 @@
 //! `kernel/sched/core.c` (`__schedule` at `:7111`, `try_to_wake_up` at
 //! `:4274`, `wake_up_process` at `:4568`, `wake_up_new_task` at `:4964`,
 //! `sched_tick` at `:5782`, `sched_init` at `:8981`), with the fair class's
-//! pick from `klib::sched::fair`.
+//! pick from `klib::sched::fair`, and `sched_balance_newidle`
+//! (`kernel/sched/fair.c:14856`).
 //!
 //! One run queue for each CPU, under its [`RQ`], always taken with
 //! `lock_irqsave`, and never two of them at once. It holds the queued fair
@@ -31,6 +32,11 @@
 //!   it after that switch.
 //! - A running task moves itself: it leaves its queue in `schedule()`, and the
 //!   task that runs next finishes the move ([`finish_switch`]).
+//!
+//! A CPU whose queue is empty takes a waiting task from the fullest one
+//! ([`pull_task`]). Nothing moves tasks between two CPUs that are both busy
+//! (study note 07, question 2, option A): with more tasks than CPUs, one CPU
+//! can have more of them than another one for a long time.
 
 use super::smp_selftest;
 use crate::kernel::softirq;
@@ -50,7 +56,7 @@ use foundation::smp::{Ipi, PerCpu, online, send_ipi, this_cpu};
 use foundation::sync::{SpinLock, locks_held};
 use foundation::task::Thread;
 use klib::cpumask::CpuMask;
-use klib::sched::balance::{Load, select_cpu_new, select_cpu_wake};
+use klib::sched::balance::{Load, busiest, select_cpu_new, select_cpu_wake};
 use klib::sched::fair::FairQueue;
 
 struct RunQueue {
@@ -217,6 +223,22 @@ impl RunQueue {
         WakeUp::Queued
     }
 
+    /// Gives a waiting task to the idle CPU `to`: the first one that may run
+    /// there and whose registers are saved (`detach_one_task`). `None` if this
+    /// CPU has only one task by now.
+    fn give_away(&mut self, to: usize) -> Option<Transfer> {
+        if self.fair.len() < 2 {
+            return None;
+        }
+        // The lag of the task that leaves depends on what the running one has
+        // used by now (`update_curr` in `dequeue_entity`).
+        self.charge_curr();
+        let i = self.fair.position(|t| {
+            !Arc::ptr_eq(t, &self.curr) && !t.thread.on_cpu() && t.allowed().contains(to)
+        })?;
+        Some(Transfer::claim(self.dequeue(i), to))
+    }
+
     /// For the self-tests, each time the lock is given back: every task in
     /// this queue belongs here, and may run here.
     fn check(&self) {
@@ -336,11 +358,29 @@ fn init_rq(cpu: usize, thread: Arc<Thread>) {
 }
 
 /// The timer tick's part (`sched_tick`, from `tick_handle_periodic`): ask
-/// for a reschedule when another task is waiting on this CPU. IRQ context:
-/// no lock.
+/// for a reschedule when another task is waiting on this CPU, or when this CPU
+/// is idle and a task is waiting on another one. IRQ context: no lock.
 pub fn sched_tick() {
-    if NR_QUEUED.this().load(Relaxed) > 1 {
+    let wanted = match NR_QUEUED.this().load(Relaxed) {
+        0 => busiest(this_cpu(), online(), &loads()).is_some(),
+        1 => false,
+        _ => true,
+    };
+    if wanted {
         set_need_resched();
+    }
+}
+
+/// Takes a waiting task from the fullest CPU, for this one, which has nothing
+/// to run (Linux `sched_balance_newidle`, `fair.c:14856`). There may be none
+/// that can come. Only `schedule()` calls it, with IRQs masked and no run
+/// queue locked.
+fn pull_task() {
+    let this = this_cpu();
+    let Some(from) = busiest(this, online(), &loads()) else { return };
+    let taken = with_rq_of(from, |rq| rq.give_away(this));
+    if let Some(transfer) = taken {
+        transfer.finish();
     }
 }
 
@@ -374,7 +414,8 @@ pub fn cond_resched() {
 
 /// Picks the next task and switches to it (Linux `__schedule`,
 /// `core.c:7111-7292`). The running task is charged first; if it is no
-/// longer `Running`, it leaves the queue. Returns when this task runs
+/// longer `Running`, it leaves the queue. If that makes the queue empty, this
+/// CPU looks for a task on the other ones. Returns when this task runs
 /// again, or at once if it is still the best pick. Before that it does what
 /// interrupt handlers have left for later, so a task that this wakes can be
 /// the one it picks.
@@ -400,7 +441,14 @@ fn __schedule(new_mask: Option<CpuMask>) {
     }
     let flags = local_irq_save();
     softirq::run_pending();
-    let (leaving, picked) = with_rq(|rq| (rq.put_prev(new_mask), rq.pick_next()));
+    let (leaving, empty) = with_rq(|rq| (rq.put_prev(new_mask), rq.fair.is_empty()));
+    if empty {
+        // The queue is free meanwhile. If the running task is woken now, it
+        // comes back into this queue, because `on_cpu` is set, and may be the
+        // one that is picked.
+        pull_task();
+    }
+    let picked = with_rq(|rq| rq.pick_next());
     let Some((prev, next)) = picked else {
         local_irq_restore(flags);
         return;
