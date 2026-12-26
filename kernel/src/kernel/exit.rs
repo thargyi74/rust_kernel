@@ -31,8 +31,9 @@ pub fn sys_exit(code: i32) -> ! {
 }
 
 /// The fewest unused stack bytes any task has left at its exit (Linux
-/// `lowest_to_date`). A plain load and store: tasks switch only in
-/// `schedule()`, so two exits never interleave on the one CPU.
+/// `lowest_to_date`). A plain load and store, where Linux takes a lock: if
+/// two CPUs are here at once, a depth is printed that is not the greatest
+/// any more, or the greatest is printed again later. Nothing else uses it.
 static LOWEST_TO_DATE: AtomicU64 = AtomicU64::new(THREAD_SIZE);
 
 /// Prints Linux's line when the exiting task used more of its stack than

@@ -8,6 +8,11 @@
 //! and a wrong number is a panic, not a wild pointer.
 
 use crate::arch;
+use crate::mm::mmu_enabled;
+use core::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{Relaxed, Release},
+};
 use klib::cpumask::CpuMask;
 pub use klib::cpumask::NR_CPUS;
 
@@ -24,6 +29,49 @@ pub fn this_cpu() -> usize {
 /// The CPUs that run. Only the boot CPU, until the others are started.
 pub fn online() -> CpuMask {
     CpuMask::of(0)
+}
+
+/// The CPU that reports a fatal error, plus one; 0 while there is none
+/// (Linux `panic_cpu`, `kernel/panic.c:306`).
+static PANIC_CPU: AtomicU32 = AtomicU32::new(0);
+
+/// The CPUs that have stopped for good. Each one writes only its own entry.
+static STOPPED: PerCpu<AtomicBool> = crate::per_cpu!(AtomicBool::new(false));
+
+/// Makes this CPU the one that reports a fatal error (`panic_try_start`,
+/// `kernel/panic.c:452-465`). Returns if it is, also when it was before. If
+/// another CPU reports already, this one stops here and says nothing
+/// (`panic_smp_self_stop`).
+///
+/// With the MMU off, plain loads and stores: then only the boot CPU runs,
+/// and a compare-and-exchange is unreliable on the Device memory that it
+/// sees.
+pub fn claim_panic() {
+    let me = this_cpu() as u32 + 1;
+    let owner = if mmu_enabled() {
+        // The claim protects no data, so no ordering is needed.
+        match PANIC_CPU.compare_exchange(0, me, Relaxed, Relaxed) {
+            Ok(_) => me,
+            Err(owner) => owner,
+        }
+    } else {
+        if PANIC_CPU.load(Relaxed) == 0 {
+            PANIC_CPU.store(me, Relaxed);
+        }
+        PANIC_CPU.load(Relaxed)
+    };
+    if owner != me {
+        stop_this_cpu();
+    }
+}
+
+/// Stops this CPU for good, with interrupts masked (`local_cpu_stop`,
+/// `arch/arm64/kernel/smp.c`). It takes no lock and prints nothing.
+fn stop_this_cpu() -> ! {
+    arch::local_irq_disable();
+    // Release: whoever sees the CPU stopped also sees all that it wrote.
+    STOPPED.this().store(true, Release);
+    arch::halt()
 }
 
 /// One CPU's value, alone in its cache line (Linux

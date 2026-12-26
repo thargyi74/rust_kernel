@@ -8,11 +8,11 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 /// `Display` it prints) powers off instead of recursing until the stack
 /// overflows. Linux: the `panic_cpu` check in `vpanic`.
 ///
-/// A plain load and store, not `swap`: the handler also runs with the MMU
-/// off (the `panic` and `el2` scenarios), where read-modify-write atomics
-/// are unreliable on real hardware. QEMU runs them anyway, so `cargo xtask
-/// test` checks the disassembly instead. With one CPU, load and store are
-/// enough; M7 (SMP) must revisit this.
+/// Only the CPU that has the claim (`foundation::smp::claim_panic`) gets
+/// this far, so a plain load and store are enough. They must be plain: the
+/// handler also runs with the MMU off (the `panic` and `el2` scenarios),
+/// where read-modify-write atomics are unreliable on real hardware. QEMU
+/// runs them anyway, so `cargo xtask test` checks the disassembly instead.
 static PANICKING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "none")]
@@ -21,6 +21,9 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     // First, as `vpanic` does (`kernel/panic.c:600`): once the tick runs, an
     // interrupt must not run in the middle of the report.
     foundation::irq::local_irq_disable();
+    // One CPU reports (`panic.c:606-610`). Another one that panics too stops
+    // in here.
+    foundation::smp::claim_panic();
     if PANICKING.load(Relaxed) {
         foundation::console::write_str("rust_kernel: recursive panic, powering off\n");
         foundation::power::power_off();

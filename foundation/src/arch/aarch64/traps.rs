@@ -6,8 +6,8 @@
 //! (`die`, `__die`) and `die_kernel_fault` in `arch/arm64/mm/fault.c`.
 //!
 //! Every fatal path may run with the MMU off (the `fault` and `nested-fault`
-//! scenarios), so it uses no read-modify-write atomics, no locks and no
-//! heap. It prints through [`Console`], which takes no lock.
+//! scenarios), so it uses no read-modify-write atomics (`claim_panic` does,
+//! but only once the MMU is on), no locks and no heap. It prints through [`Console`], which takes no lock.
 
 use super::entry::{PtRegs, overflow_stack_range};
 use crate::console::Console;
@@ -37,8 +37,10 @@ static DIE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// The start of every fatal path. Returns only on the first entry. The
 /// second entry powers off at once, and the third (powering off faulted)
-/// halts. It prints nothing: the report that failed may be the console.
+/// halts. It prints nothing: the report that failed may be the console. If
+/// another CPU reports a fatal error already, this one stops.
 pub(crate) fn fatal_enter() {
+    crate::smp::claim_panic();
     let fatal = FATAL.this();
     match fatal.load(Relaxed) {
         0 => fatal.store(1, Relaxed),

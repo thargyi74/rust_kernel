@@ -35,7 +35,8 @@ use klib::uapi::errno::ENOSYS;
 use klib::uapi::syscall_names::syscall_name;
 
 /// A bit for each system-call number that `report_unknown` has named. Plain
-/// loads and stores.
+/// loads and stores: if two CPUs are here at once, a bit can get lost, and a
+/// line is printed twice.
 static REPORTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Prints a line for a system call that we do not have. One that Linux has is

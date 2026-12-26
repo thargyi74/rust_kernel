@@ -5,16 +5,17 @@
 //! `sched_init` at `:8981`), with the fair class's pick from
 //! `klib::sched::fair`.
 //!
-//! One run queue, under [`RQ`], always taken with `lock_irqsave`. It holds
-//! the queued fair tasks, the running task and the idle task. The idle
-//! task (PID 0, the boot thread) is never queued: it runs only when the
-//! queue is empty.
+//! One run queue for each CPU, under its [`RQ`], always taken with
+//! `lock_irqsave`, and never two of them at once. It holds the queued fair
+//! tasks, the running task and the idle task. The idle task (on CPU 0 the
+//! boot thread, PID 0) is never queued: it runs only when the queue is
+//! empty.
 //!
 //! The tick takes no lock (M4 plan, Decision 4): it only sets
-//! [`NEED_RESCHED`] when two or more tasks are queued. `schedule()` charges
-//! the running task from a clock delta. A tick (4 ms) is longer than a
-//! slice (0.7 ms), so every tick ends the slice; only where the charge
-//! happens differs from Linux. A wake-up never preempts a fair task
+//! [`NEED_RESCHED`] when two or more tasks are queued on its CPU.
+//! `schedule()` charges the running task from a clock delta. A tick (4 ms)
+//! is longer than a slice (0.7 ms), so every tick ends the slice; only where
+//! the charge happens differs from Linux. A wake-up never preempts a fair task
 //! (Decision 17): it sets `NEED_RESCHED` only when idle runs.
 
 use crate::kernel::softirq;
@@ -24,10 +25,15 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use foundation::irq::{local_irq_restore, local_irq_save};
 use foundation::mm::user_pt::activate_kernel_table;
+use foundation::per_cpu;
+use foundation::smp::{PerCpu, this_cpu};
 use foundation::sync::SpinLock;
+use klib::cpumask::CpuMask;
 use klib::sched::fair::FairQueue;
 
 struct RunQueue {
+    /// Whose run queue this is.
+    cpu: usize,
     fair: FairQueue<Arc<Task>>,
     /// The running task: queued in `fair`, or `idle`.
     curr: Arc<Task>,
@@ -46,6 +52,7 @@ impl RunQueue {
         let Some(se) = t.take_se() else {
             panic!("enqueue of PID {}, which is already queued", t.pid);
         };
+        t.set_cpu(self.cpu);
         self.fair.enqueue(t, se, initial);
         self.count();
     }
@@ -64,72 +71,94 @@ impl RunQueue {
 
     /// Updates [`NR_QUEUED`].
     fn count(&self) {
-        NR_QUEUED.store(self.fair.len() as u32, Relaxed);
+        NR_QUEUED.of(self.cpu).store(self.fair.len() as u32, Relaxed);
     }
 
     /// A wake-up's preemption check (Decision 17): only idle gives way.
     fn resched_if_idle(&self) {
         if Arc::ptr_eq(&self.curr, &self.idle) {
-            NEED_RESCHED.store(true, Relaxed);
+            resched_cpu(self.cpu);
         }
     }
 }
 
-static RQ: SpinLock<Option<RunQueue>> = SpinLock::new(None);
-/// How many tasks are queued, for the tick. Written under `RQ`; read
-/// without it. Plain loads and stores.
-static NR_QUEUED: AtomicU32 = AtomicU32::new(0);
-/// The running task should call `schedule()` soon (Linux
+/// Each CPU's run queue; `None` until the CPU has one.
+static RQ: PerCpu<SpinLock<Option<RunQueue>>> = per_cpu!(SpinLock::new(None));
+/// How many tasks are queued on each CPU, for the tick. Written under that
+/// CPU's `RQ`; read without it. Plain loads and stores.
+static NR_QUEUED: PerCpu<AtomicU32> = per_cpu!(AtomicU32::new(0));
+/// The task that a CPU runs should call `schedule()` soon (Linux
 /// `TIF_NEED_RESCHED`). Plain loads and stores: the tick and the wake-ups
-/// set it, `schedule()` clears it, all with IRQs masked.
-static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
+/// set it, that CPU's `schedule()` clears it, all with IRQs masked.
+static NEED_RESCHED: PerCpu<AtomicBool> = per_cpu!(AtomicBool::new(false));
 
-/// Runs `f` on the run queue, under `RQ` with IRQs masked.
+/// Runs `f` on this CPU's run queue, under its `RQ` with IRQs masked.
 ///
 /// # Panics
 ///
 /// Before [`sched_init`].
 fn with_rq<R>(f: impl FnOnce(&mut RunQueue) -> R) -> R {
-    let mut guard = RQ.lock_irqsave();
+    // The task cannot change its CPU between the two: only `schedule()`
+    // moves it.
+    with_rq_of(this_cpu(), f)
+}
+
+/// Runs `f` on the run queue of `cpu`, under its `RQ` with IRQs masked.
+///
+/// # Panics
+///
+/// If that CPU has no run queue.
+fn with_rq_of<R>(cpu: usize, f: impl FnOnce(&mut RunQueue) -> R) -> R {
+    let mut guard = RQ.of(cpu).lock_irqsave();
     let Some(rq) = guard.as_mut() else {
-        panic!("scheduler used before sched_init");
+        panic!("scheduler used on CPU {cpu} before sched_init");
     };
     f(rq)
 }
 
 /// Makes the boot thread the idle task (PID 0, `swapper`) and installs
-/// the run queue (Linux `sched_init`, which calls `init_idle(current)`).
+/// this CPU's run queue (Linux `sched_init`, which calls `init_idle(current)`).
 /// `foundation::task::init_idle` must have run.
 ///
 /// # Panics
 ///
 /// On a second call.
 pub fn sched_init() {
-    let idle = Arc::new(Task::new(0, foundation::task::current(), "swapper"));
-    let mut rq = RQ.lock_irqsave();
+    let cpu = this_cpu();
+    // Idle belongs to its CPU for good (`init_idle` → `cpumask_of(cpu)`).
+    let idle = Arc::new(Task::new(0, foundation::task::current(), "swapper", CpuMask::of(cpu)));
+    idle.set_cpu(cpu);
+    let mut rq = RQ.of(cpu).lock_irqsave();
     if rq.is_some() {
         panic!("sched_init called twice");
     }
-    *rq = Some(RunQueue { fair: FairQueue::new(), curr: idle.clone(), idle, exec_start: sched_clock() });
+    *rq = Some(RunQueue { cpu, fair: FairQueue::new(), curr: idle.clone(), idle, exec_start: sched_clock() });
 }
 
 /// The timer tick's part (`sched_tick`, from `tick_handle_periodic`): ask
-/// for a reschedule when another task is waiting. IRQ context: no lock.
+/// for a reschedule when another task is waiting on this CPU. IRQ context:
+/// no lock.
 pub fn sched_tick() {
-    if NR_QUEUED.load(Relaxed) > 1 {
-        NEED_RESCHED.store(true, Relaxed);
+    if NR_QUEUED.this().load(Relaxed) > 1 {
+        set_need_resched();
     }
+}
+
+/// Asks `cpu` to call `schedule()` soon (Linux `resched_curr`,
+/// `core.c:1241`).
+pub fn resched_cpu(cpu: usize) {
+    NEED_RESCHED.of(cpu).store(true, Relaxed);
 }
 
 /// Asks the running task to call `schedule()` soon (Linux
 /// `set_need_resched_current`). For interrupt handlers too: it takes no lock.
 pub fn set_need_resched() {
-    NEED_RESCHED.store(true, Relaxed);
+    NEED_RESCHED.this().store(true, Relaxed);
 }
 
 /// Whether the running task should call `schedule()`.
 pub fn need_resched() -> bool {
-    NEED_RESCHED.load(Relaxed)
+    NEED_RESCHED.this().load(Relaxed)
 }
 
 /// Calls `schedule()` if a reschedule is due (Linux `cond_resched`).
@@ -150,11 +179,11 @@ pub fn cond_resched() {
 pub fn schedule() {
     let flags = local_irq_save();
     softirq::run_pending();
-    let mut guard = RQ.lock_irqsave();
+    let mut guard = RQ.this().lock_irqsave();
     let Some(rq) = guard.as_mut() else {
         panic!("schedule before sched_init");
     };
-    NEED_RESCHED.store(false, Relaxed);
+    NEED_RESCHED.this().store(false, Relaxed);
     if let Some(i) = rq.charge_curr()
         && rq.curr.state() != TaskState::Running
     {
@@ -222,7 +251,9 @@ pub fn wake_up_new_task(t: Arc<Task>) {
 /// becomes `Running` and, unless it never left the queue, is queued again
 /// with its lag. Returns whether it was asleep.
 pub fn wake_up_process(t: &Arc<Task>) -> bool {
-    with_rq(|rq| {
+    // It moves, so it is awake already.
+    let Some(cpu) = t.cpu() else { return false };
+    with_rq_of(cpu, |rq| {
         if t.state() != TaskState::Interruptible {
             return false;
         }
@@ -249,7 +280,7 @@ pub fn current() -> Arc<Task> {
 
 /// The running task, or `None` before [`sched_init`].
 pub fn try_current() -> Option<Arc<Task>> {
-    RQ.lock_irqsave().as_ref().map(|rq| rq.curr.clone())
+    RQ.this().lock_irqsave().as_ref().map(|rq| rq.curr.clone())
 }
 
 /// The running task's run time so far, in nanoseconds, the part since its

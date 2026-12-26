@@ -17,6 +17,12 @@ impl CpuMask {
     pub const EMPTY: CpuMask = CpuMask(0);
     pub const ALL: CpuMask = CpuMask((1 << NR_CPUS) - 1);
 
+    /// The CPUs whose bits are set. CPUs that this kernel cannot have are
+    /// dropped.
+    pub const fn from_bits(bits: u64) -> CpuMask {
+        CpuMask(bits & CpuMask::ALL.0)
+    }
+
     /// Only `cpu` (`cpumask_of`), or nothing if there is no such number.
     pub const fn of(cpu: usize) -> CpuMask {
         if cpu < NR_CPUS { CpuMask(1 << cpu) } else { CpuMask::EMPTY }
@@ -56,8 +62,7 @@ impl CpuMask {
     /// `kernel/sched/syscalls.c`). Missing bytes are 0. CPUs that this
     /// kernel cannot have are dropped.
     pub fn from_user(bytes: &[u8]) -> CpuMask {
-        let bits = bytes.iter().take(8).rev().fold(0u64, |bits, &b| (bits << 8) | u64::from(b));
-        CpuMask(bits).and(CpuMask::ALL)
+        CpuMask::from_bits(bytes.iter().take(8).rev().fold(0u64, |bits, &b| (bits << 8) | u64::from(b)))
     }
 
     pub const fn bits(self) -> u64 {
@@ -122,6 +127,8 @@ mod tests {
     fn with_without_and_count() {
         let m = mask(&[1, 3, 4]);
         assert_eq!((m.count(), m.bits()), (3, 0b1_1010));
+        assert_eq!(CpuMask::from_bits(m.bits()), m);
+        assert_eq!(CpuMask::from_bits(!0xff), CpuMask::EMPTY);
         assert_eq!(m.without(3), mask(&[1, 4]));
         assert_eq!(m.and(mask(&[0, 3])), CpuMask::of(3));
         assert_eq!(m.iter().collect::<Vec<_>>(), [1, 3, 4]);

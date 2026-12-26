@@ -9,6 +9,8 @@ use crate::drivers::tty::tty_io::wake_ttyd;
 use crate::kernel::sched::core::set_need_resched;
 use crate::time::timer::run_timers;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use foundation::per_cpu;
+use foundation::smp::PerCpu;
 
 /// What can be left for later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,22 +24,25 @@ pub enum Softirq {
 /// Every kind, in the order they run.
 const ALL: [Softirq; 2] = [Softirq::Timer, Softirq::Tty];
 
-/// Which kinds are waiting. Plain loads and stores, with IRQs masked.
-static PENDING: [AtomicBool; ALL.len()] = [const { AtomicBool::new(false) }; ALL.len()];
+/// Which kinds are waiting on each CPU (Linux `__softirq_pending`). Only
+/// their own CPU uses them, with IRQs masked, so plain loads and stores are
+/// enough.
+static PENDING: PerCpu<[AtomicBool; ALL.len()]> = per_cpu!([const { AtomicBool::new(false) }; ALL.len()]);
 
-/// Leaves `s` for the next `schedule()`, and asks for one. For interrupt
-/// handlers: it takes no lock.
+/// Leaves `s` for the next `schedule()` on this CPU, and asks for one. For
+/// interrupt handlers: it takes no lock.
 pub fn raise(s: Softirq) {
-    PENDING[s as usize].store(true, Relaxed);
+    PENDING.this()[s as usize].store(true, Relaxed);
     set_need_resched();
 }
 
-/// Does the waiting work. Only `schedule()` calls it, with IRQs masked and
+/// Does the waiting work of this CPU. Only `schedule()` calls it, with IRQs masked and
 /// no lock held. It must not sleep, and what it takes long for keeps the
 /// interrupts waiting.
 pub fn run_pending() {
+    let all = PENDING.this();
     for s in ALL {
-        let pending = &PENDING[s as usize];
+        let pending = &all[s as usize];
         if pending.load(Relaxed) {
             pending.store(false, Relaxed);
             match s {

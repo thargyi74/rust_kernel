@@ -8,9 +8,14 @@ use crate::fs::inode::Inode;
 use crate::mm::mmap::SharedMm;
 use alloc::sync::{Arc, Weak};
 use core::fmt;
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicU8, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use foundation::smp::NR_CPUS;
 use foundation::sync::SpinLock;
 use foundation::task::Thread;
+use klib::cpumask::CpuMask;
 use klib::fs::fdtable::FdTable;
 use klib::sched::NICE_0_WEIGHT;
 use klib::process::INIT_PID;
@@ -23,6 +28,10 @@ pub type Pid = u32;
 /// The size of a task's name, its NUL included (`TASK_COMM_LEN`,
 /// `sched.h:325`).
 pub const TASK_COMM_LEN: usize = 16;
+
+/// [`Task::cpu`] while a task is on its way from one CPU's run queue to
+/// another's. It is no CPU's number, so nothing may use it as an index.
+const MOVING: u32 = NR_CPUS as u32;
 
 /// What a task is doing (Linux `__state`: `TASK_RUNNING`,
 /// `TASK_INTERRUPTIBLE`, `TASK_DEAD`).
@@ -60,6 +69,12 @@ pub struct Task {
     /// A [`TaskState`]. A plain load and store: a task sets its own state,
     /// and a wake-up sets it under the run-queue lock.
     state: AtomicU8,
+    /// The CPU whose run queue the task belongs to (Linux `task_cpu`), or
+    /// [`MOVING`]. Written under that queue's lock.
+    cpu: AtomicU32,
+    /// The CPUs on which the task may run, as [`CpuMask::bits`] (Linux
+    /// `cpus_mask`).
+    cpus_allowed: AtomicU64,
     /// The task's EEVDF entity while it is not queued. While it is queued,
     /// the entity lives in the run queue and this is `None`.
     se: SpinLock<Option<Entity>>,
@@ -96,13 +111,17 @@ fn comm_bytes(name: &[u8]) -> [u8; TASK_COMM_LEN] {
 
 impl Task {
     /// A running, not yet queued task of nice 0, named `comm` (cut to 15
-    /// bytes, as `strscpy` cuts it), with no address space and no files. Its signals
-    /// all have the default action; PID 1 is safe from those.
-    pub fn new(pid: Pid, thread: Arc<Thread>, comm: &str) -> Task {
+    /// bytes, as `strscpy` cuts it), with no address space and no files, that
+    /// may run on the CPUs of `allowed`: its creator's mask, as in Linux. Its
+    /// signals all have the default action; PID 1 is safe from those.
+    pub fn new(pid: Pid, thread: Arc<Thread>, comm: &str, allowed: CpuMask) -> Task {
         Task {
             pid,
             thread,
             state: AtomicU8::new(TaskState::Running.to_u8()),
+            // Until its first queue, which sets it: nobody looks at it there.
+            cpu: AtomicU32::new(0),
+            cpus_allowed: AtomicU64::new(allowed.bits()),
             se: SpinLock::new(Some(Entity::new(NICE_0_WEIGHT))),
             comm: SpinLock::new(comm_bytes(comm.as_bytes())),
             mm: SpinLock::new(None),
@@ -119,6 +138,27 @@ impl Task {
 
     pub fn set_state(&self, s: TaskState) {
         self.state.store(s.to_u8(), Relaxed);
+    }
+
+    /// The CPU whose run queue the task belongs to, or `None` while it moves
+    /// to another one. `Acquire`: with the number come the entity and the
+    /// state that the last queue left. The answer may be old at once, so look
+    /// again under that queue's lock.
+    pub fn cpu(&self) -> Option<usize> {
+        match self.cpu.load(Acquire) {
+            MOVING => None,
+            cpu => Some(cpu as usize),
+        }
+    }
+
+    /// Under the lock of `cpu`'s run queue, which has just got the task.
+    pub(crate) fn set_cpu(&self, cpu: usize) {
+        self.cpu.store(cpu as u32, Release);
+    }
+
+    /// The CPUs on which the task may run.
+    pub fn allowed(&self) -> CpuMask {
+        CpuMask::from_bits(self.cpus_allowed.load(Relaxed))
     }
 
     /// The task's name.

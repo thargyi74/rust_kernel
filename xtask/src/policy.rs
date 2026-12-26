@@ -45,6 +45,9 @@ pub const ALLOWED_RMW: &[&str] = &[
     // `SpinLock`, which asserts the MMU is on first.
     "<core::sync::atomic::Atomic<u16>>::fetch_add",
     "core::sync::atomic::atomic_compare_exchange::<u16>",
+    // `foundation::smp::claim_panic`: which CPU reports a fatal error. With
+    // the MMU off it takes another path, of plain loads and stores.
+    "core::sync::atomic::atomic_compare_exchange::<u32>",
     // `Weak::upgrade`, the only code that compares and exchanges a `usize`:
     // a `Weak` that points at something exists only once the heap does,
     // after the MMU is on.

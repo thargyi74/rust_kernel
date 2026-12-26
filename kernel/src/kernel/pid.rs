@@ -5,7 +5,6 @@
 
 use crate::kernel::task::{Pid, Task};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use foundation::sync::SpinLock;
 use klib::process::ProcessTree;
 
@@ -14,8 +13,9 @@ use klib::process::ProcessTree;
 /// task's own locks. No interrupt handler takes it.
 pub static TASKLIST: SpinLock<ProcessTree<Arc<Task>>> = SpinLock::new(ProcessTree::new());
 
-/// The next PID to hand out.
-static NEXT_PID: AtomicU32 = AtomicU32::new(1);
+/// The next PID to hand out (Linux `pidmap_lock` and the IDR). A leaf lock:
+/// `kernel_thread` takes it under `TASKLIST`.
+static NEXT_PID: SpinLock<Pid> = SpinLock::new(1);
 
 /// A new PID.
 ///
@@ -23,11 +23,8 @@ static NEXT_PID: AtomicU32 = AtomicU32::new(1);
 ///
 /// When all 2^32 - 1 are used.
 pub fn alloc_pid() -> Pid {
-    // A plain load and store: tasks switch only inside `schedule()`, and no
-    // interrupt handler allocates a PID, so nothing runs between the two on
-    // the one CPU (until M7).
-    let pid = NEXT_PID.load(Relaxed);
-    let next = pid.checked_add(1).unwrap_or_else(|| panic!("alloc_pid: out of PIDs"));
-    NEXT_PID.store(next, Relaxed);
+    let mut next = NEXT_PID.lock();
+    let pid = *next;
+    *next = pid.checked_add(1).unwrap_or_else(|| panic!("alloc_pid: out of PIDs"));
     pid
 }

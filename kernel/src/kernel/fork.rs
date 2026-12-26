@@ -67,7 +67,7 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     };
     let newsp = (newsp != 0).then_some(newsp);
     let Some(thread) = foundation::task::fork_thread(newsp) else { return -ENOMEM };
-    let child = Arc::new(Task::new(pid, thread, ""));
+    let child = Arc::new(Task::new(pid, thread, "", me.allowed()));
     child.set_comm(me.comm().as_bytes());
     *child.mm.lock() = mm;
     // `copy_files` (`fork.c:1669`).

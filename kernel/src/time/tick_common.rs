@@ -4,10 +4,14 @@
 //! (`arch/arm64/kernel/time.c`) and `do_timer`
 //! (`kernel/time/timekeeping.c`).
 //!
+//! Every CPU has its own timer and its own tick. CPU 0 alone counts
+//! `jiffies` and looks at the sleepers (Linux's `tick_do_timer_cpu`, which
+//! may be any CPU).
+//!
 //! `JIFFIES`, `NEXT` and `PERIOD` have one writer each and use plain loads
 //! and stores: `time_init` writes `PERIOD` and `RATE` before the timer is
 //! enabled, and afterwards only the tick handler, which runs with
-//! interrupts masked, writes `JIFFIES` and `NEXT`.
+//! interrupts masked, writes `JIFFIES` (on CPU 0) and its CPU's `NEXT`.
 
 use crate::kernel::sched::core::sched_tick;
 use crate::pr_info;
@@ -15,14 +19,18 @@ use crate::time::timer::run_local_timers;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use foundation::boot::BootFdt;
 use foundation::irq::{enable_irq, request_irq, wait_for_interrupt};
+use foundation::per_cpu;
+use foundation::smp::{PerCpu, this_cpu};
 use foundation::time::{ack, read_counter, set_next_event};
 use klib::drivers::clocksource::arm_arch_timer::Rate;
 use klib::time::{HZ, advance, tick_period};
 
 /// Ticks since the tick started (Linux `jiffies_64`).
 static JIFFIES: AtomicU64 = AtomicU64::new(0);
-/// The counter value of the next tick.
-static NEXT: AtomicU64 = AtomicU64::new(0);
+/// The CPU that counts the time (`tick_do_timer_cpu`).
+const TIMEKEEPER: usize = 0;
+/// The counter value of each CPU's next tick.
+static NEXT: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 /// Counter ticks per kernel tick.
 static PERIOD: AtomicU64 = AtomicU64::new(0);
 /// The counter's rate in Hz.
@@ -48,7 +56,7 @@ pub fn time_init(fdt: &BootFdt) {
     RATE.store(timer.rate, Relaxed);
     request_irq(timer.intid, tick_handle_periodic).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
     let next = read_counter() + period;
-    NEXT.store(next, Relaxed);
+    NEXT.this().store(next, Relaxed);
     set_next_event(next);
     enable_irq(timer.intid).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
 }
@@ -70,7 +78,7 @@ pub fn jiffies() -> u64 {
 }
 
 /// `do_timer` (`timekeeping.c:2828-2831`): `jiffies_64 += ticks`. A load
-/// and a store, because only the tick handler calls it.
+/// and a store, because only the tick handler of CPU 0 calls it.
 fn do_timer(ticks: u64) {
     JIFFIES.store(JIFFIES.load(Relaxed) + ticks, Relaxed);
 }
@@ -79,17 +87,20 @@ fn do_timer(ticks: u64) {
 /// `tick-common.c:108-147`). It moves the deadline on before `handle_irq`
 /// writes the EOI, which also lowers the level-triggered line. It runs in
 /// interrupt context: no lock, no allocation. Last, `run_local_timers` and
-/// `sched_tick` (Linux calls both from `update_process_times`).
+/// `sched_tick` (Linux calls both from `update_process_times`). The jiffies
+/// and the sleepers are the work of one CPU (`tick_periodic`, `:86-102`).
 fn tick_handle_periodic() {
     if !ack() {
         return;
     }
-    do_timer(1);
-    let (next, extra) = advance(NEXT.load(Relaxed), PERIOD.load(Relaxed), read_counter());
-    do_timer(extra);
-    NEXT.store(next, Relaxed);
+    let deadline = NEXT.this();
+    let (next, extra) = advance(deadline.load(Relaxed), PERIOD.load(Relaxed), read_counter());
+    deadline.store(next, Relaxed);
     set_next_event(next);
-    run_local_timers();
+    if this_cpu() == TIMEKEEPER {
+        do_timer(1 + extra);
+        run_local_timers();
+    }
     sched_tick();
 }
 

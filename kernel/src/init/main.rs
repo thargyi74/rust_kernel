@@ -189,7 +189,8 @@ fn boot_params(fdt: &BootFdt) -> BootParams {
 
 /// The end of the boot (`rest_init`, `init/main.c:681-732`): start
 /// `kernel_init` as PID 1, the first task ever made, then become the idle
-/// task. The boot stack's use is final here: idle needs little more.
+/// task. PID 1 inherits idle's CPU mask, so it stays on CPU 0 (Linux pins it
+/// there too, `:698-707`), and so does all that it starts. The boot stack's use is final here: idle needs little more.
 pub fn rest_init() -> ! {
     let pid = kernel_thread(kernel_init, 0, "init", 0).unwrap_or_else(|e| panic!("rest_init: kernel_init: {e}"));
     if pid != INIT_PID {
