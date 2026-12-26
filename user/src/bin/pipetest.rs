@@ -2,7 +2,8 @@
 //! Pipes from user space: `pipe2`, blocking and `O_NONBLOCK` reads and
 //! writes, EOF, `-EPIPE`, what a failed `pipe2` leaves behind, a program
 //! with its output on a pipe, and atomic writes (M5 plan, Tasks 11-12; step
-//! 10 is M5's exit test); small `writev`s (M6 plan, Task 14). Each step prints `pipetest: <what> OK`, or
+//! 10 is M5's exit test); small `writev`s and `ppoll` (M6 plan, Tasks 14
+//! and 17). Each step prints `pipetest: <what> OK`, or
 //! `pipetest: FAIL step N` and returns N. With `argv[1] == "quiet"` it
 //! prints only failures. It must start with only fds 0-2 open; each step
 //! starts and ends that way too, so a new pipe is always fds 3 and 4.
@@ -18,8 +19,8 @@ mod sys;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
-    SIG_DFL, SIG_IGN, SIGPIPE, close, dup3, message_byte, piece, pipe2, pipe2_raw, read, sched_yield, spin_ms, write,
-    writev,
+    POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SIG_DFL, SIG_IGN, SIGPIPE, close, dup3, message_byte, piece,
+    pipe2, pipe2_raw, ppoll, read, sched_yield, spin_ms, write, writev,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -67,7 +68,8 @@ fn run() -> Result<(), u8> {
     two_processes()?;
     cat_through_a_pipe()?;
     atomic_writes()?;
-    small_writev()
+    small_writev()?;
+    poll_pipes()
 }
 
 /// Whether `pipe2(flags)` works and gives fds `R` and `W`.
@@ -324,5 +326,52 @@ fn small_writev() -> Result<(), u8> {
     check(writev(W, &[piece(&text[..40]), [0, 0], [UNMAPPED, 60]]) == -EFAULT, 12)?;
     check(read(R, &mut buf) == -EAGAIN && close_both(), 12)?;
     ok(b"a small writev is one record");
+    Ok(())
+}
+
+/// Whether `ppoll` on `fd`, asked for `events`, says `want` at once.
+fn polls(fd: u32, events: i16, want: i16) -> bool {
+    let mut fds = [PollFd::new(fd as i32, events)];
+    ppoll(&mut fds, Some(0)) == i64::from(want != 0) && fds[0].revents == want
+}
+
+/// Waits until the parent sleeps, then writes a byte.
+fn write_later() -> i32 {
+    if close(R) != 0 {
+        return 1;
+    }
+    spin_ms(20);
+    i32::from(write(W, b"x") != 1)
+}
+
+/// Step 13: `ppoll` on both ends, its bad arguments, and a wake-up.
+fn poll_pipes() -> Result<(), u8> {
+    let both = POLLIN | POLLOUT;
+    check(new_pipe(0) && polls(R, both, 0) && polls(W, both, POLLOUT), 13)?;
+    check(write(W, b"a") == 1 && polls(R, both, POLLIN) && polls(R, 0, 0), 13)?;
+    // One byte less than a whole record is free.
+    check(write(W, &[b'a'; PIPE_BUF]) == PIPE_BUF as i64 && polls(W, both, 0), 13)?;
+    check(read(R, &mut [0]) == 1 && polls(W, both, POLLOUT), 13)?;
+    // Four entries at once; a negative fd gives no answer.
+    let mut fds = [PollFd::new(R as i32, both), PollFd::new(-1, both), PollFd::new(60, both), PollFd::new(W as i32, both)];
+    check(ppoll(&mut fds, None) == 3, 13)?;
+    check(fds.map(|fd| fd.revents) == [POLLIN, 0, POLLNVAL, POLLOUT], 13)?;
+    // The other side goes: that is said without being asked for.
+    check(close(R) == 0 && polls(W, 0, POLLERR) && close(W) == 0, 13)?;
+    check(new_pipe(0) && close(W) == 0 && polls(R, 0, POLLHUP) && close(R) == 0, 13)?;
+
+    let mut many = [PollFd::new(-1, both); 65];
+    check(ppoll(&mut many, Some(0)) == -EINVAL && ppoll(&mut many[..64], Some(0)) == 0, 13)?;
+    check(sys::ppoll_raw(UNMAPPED, 1, 0, 0) == -EFAULT && sys::ppoll_raw(0, 0, UNMAPPED, 0) == -EFAULT, 13)?;
+    let blocked = sys::blocked();
+    check(sys::ppoll_mask(5, u64::MAX) == 0 && sys::blocked() == blocked, 13)?;
+
+    check(new_pipe(0), 13)?;
+    let mut fds = [PollFd::new(R as i32, POLLIN)];
+    check(ppoll(&mut fds, Some(5)) == 0, 13)?;
+    let child = spawn(write_later);
+    check(ppoll(&mut fds, None) == 1 && fds[0].revents == POLLIN && gives(b"x"), 13)?;
+    check(exits_0(child) && close_both(), 13)?;
+    ok(b"ppoll on pipes");
     Ok(())
 }

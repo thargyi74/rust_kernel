@@ -17,5 +17,6 @@ pub mod pipe;
 pub mod ramfs;
 pub mod read_write;
 pub mod readdir;
+pub mod select;
 pub mod selftest;
 pub mod stat;

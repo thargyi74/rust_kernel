@@ -3,6 +3,7 @@
 //! `struct file_operations`, and `fs/file_table.c`, which counts them.
 
 use crate::fs::inode::Inode;
+use crate::kernel::task::Task;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -11,6 +12,7 @@ use foundation::uaccess::UserPtr;
 use klib::fs::open::OpenFlags;
 use klib::uapi::errno::{ENFILE, ENOTTY};
 use klib::uapi::fcntl::{O_APPEND, O_LARGEFILE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
+use klib::uapi::poll::{POLLIN, POLLOUT};
 
 /// The most open files in the whole system (Linux `files_stat.max_files`).
 pub const NR_FILE_MAX: usize = 1024;
@@ -40,6 +42,22 @@ pub trait FileOps: Send + Sync {
     fn write_record(&self, _: &File, _: &[u8]) -> Option<Result<usize, i64>> {
         None
     }
+
+    /// What can be done now without sleeping: `POLLIN`, `POLLOUT`, `POLLERR`
+    /// and `POLLHUP`. A file that never makes anybody wait is always ready.
+    fn poll(&self) -> u16 {
+        POLLIN | POLLOUT
+    }
+
+    /// Puts `t`, the running task, into every queue whose waker makes
+    /// [`poll`](Self::poll) give more. A waker empties its queue, so call it
+    /// again before each sleep. `-ENOMEM` if there is no memory.
+    fn poll_wait(&self, _t: &Arc<Task>) -> Result<(), i64> {
+        Ok(())
+    }
+
+    /// Takes `t` out of those queues again.
+    fn poll_unwait(&self, _t: &Arc<Task>) {}
 
     /// Request `cmd` with argument `arg`, which may be an address: the call's
     /// result, or `-ENOTTY` if this file does not know `cmd`.

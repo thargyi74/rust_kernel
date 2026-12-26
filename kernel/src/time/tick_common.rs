@@ -11,6 +11,7 @@
 
 use crate::kernel::sched::core::sched_tick;
 use crate::pr_info;
+use crate::time::timer::run_local_timers;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use foundation::boot::BootFdt;
 use foundation::irq::{enable_irq, request_irq, wait_for_interrupt};
@@ -77,8 +78,8 @@ fn do_timer(ticks: u64) {
 /// The timer's interrupt handler (`timer_handler` → `tick_handle_periodic`,
 /// `tick-common.c:108-147`). It moves the deadline on before `handle_irq`
 /// writes the EOI, which also lowers the level-triggered line. It runs in
-/// interrupt context: no lock, no allocation. Last, `sched_tick` (Linux
-/// `update_process_times` → `sched_tick`).
+/// interrupt context: no lock, no allocation. Last, `run_local_timers` and
+/// `sched_tick` (Linux calls both from `update_process_times`).
 fn tick_handle_periodic() {
     if !ack() {
         return;
@@ -88,6 +89,7 @@ fn tick_handle_periodic() {
     do_timer(extra);
     NEXT.store(next, Relaxed);
     set_next_event(next);
+    run_local_timers();
     sched_tick();
 }
 

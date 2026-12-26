@@ -14,6 +14,7 @@ use crate::kernel::task::Pid;
 use crate::kernel::umh::call_usermodehelper;
 use crate::pr_info;
 use crate::time::tick_common::jiffies;
+use crate::time::timer::nr_sleepers;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -182,12 +183,20 @@ struct Live {
     pipes: usize,
     scratch_inodes: usize,
     scratch_bytes: usize,
+    sleepers: usize,
 }
 
 impl Live {
     fn now() -> Live {
         let (scratch_inodes, scratch_bytes) = scratch_usage();
-        Live { pages: nr_free_pages(), files: nr_files(), pipes: nr_pipes(), scratch_inodes, scratch_bytes }
+        Live {
+            pages: nr_free_pages(),
+            files: nr_files(),
+            pipes: nr_pipes(),
+            scratch_inodes,
+            scratch_bytes,
+            sleepers: nr_sleepers(),
+        }
     }
 }
 

@@ -29,6 +29,7 @@ use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use klib::drivers::tty::n_tty::{N_TTY_BUF_SIZE, NTty};
 use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{EAGAIN, EFAULT, EIO};
+use klib::uapi::poll::{POLLIN, POLLOUT};
 
 /// How much a write copies from user memory at a time, on the stack.
 const CHUNK: usize = 256;
@@ -196,6 +197,20 @@ impl FileOps for ConsoleFile {
             done += n;
         }
         Ok(count)
+    }
+
+    /// `n_tty_poll` (`n_tty.c:2433-2458`). A write never sleeps for long.
+    fn poll(&self) -> u16 {
+        let readable = with_tty(|tty| tty.ldisc.readable()).unwrap_or(false);
+        POLLOUT | if readable { POLLIN } else { 0 }
+    }
+
+    fn poll_wait(&self, t: &Arc<Task>) -> Result<(), i64> {
+        with_tty(|tty| tty.read_wait.add(t))?
+    }
+
+    fn poll_unwait(&self, t: &Arc<Task>) {
+        let _ = with_tty(|tty| tty.read_wait.remove(t));
     }
 
     fn ioctl(&self, _: &File, cmd: u32, arg: u64) -> Result<i64, i64> {

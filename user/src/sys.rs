@@ -22,7 +22,8 @@ use core::sync::atomic::AtomicU32;
 /// `:165-176`; `getcwd`, `chdir`, `getdents64`, `newfstatat` and `fstat` at
 /// `:29`, `:67`, `:79`, `:102`, `:104`; `fcntl`, `sendfile`, `writev`,
 /// `sync`, `set_tid_address`, `uname` and `getuid` at `:38`, `:91`, `:85`,
-/// `:105`, `:123`, `:197`, `:215`; `ioctl` at `:42`).
+/// `:105`, `:123`, `:197`, `:215`; `ioctl`,
+/// `ppoll` and `nanosleep` at `:42`, `:95`, `:130`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_FCNTL: u64 = 25;
@@ -37,12 +38,14 @@ const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
 const NR_WRITEV: u64 = 66;
 pub const NR_SENDFILE: u64 = 71;
+const NR_PPOLL: u64 = 73;
 const NR_NEWFSTATAT: u64 = 79;
 const NR_FSTAT: u64 = 80;
 pub const NR_SYNC: u64 = 81;
 const NR_EXIT: u64 = 93;
 const NR_EXIT_GROUP: u64 = 94;
 pub const NR_SET_TID_ADDRESS: u64 = 96;
+const NR_NANOSLEEP: u64 = 101;
 const NR_SCHED_YIELD: u64 = 124;
 pub const NR_KILL: u64 = 129;
 const NR_TKILL: u64 = 130;
@@ -135,6 +138,13 @@ pub const TIOCGWINSZ: u32 = 0x5413;
 pub const ISIG: u32 = 1;
 pub const ICANON: u32 = 2;
 pub const ECHO: u32 = 8;
+
+/// `poll`'s events (`asm-generic/poll.h:6-11`).
+pub const POLLIN: i16 = 1;
+pub const POLLOUT: i16 = 4;
+pub const POLLERR: i16 = 8;
+pub const POLLHUP: i16 = 0x10;
+pub const POLLNVAL: i16 = 0x20;
 
 /// `mmap`'s rights and flags (`asm-generic/mman-common.h:10-31`,
 /// `linux/mman.h:17-18`).
@@ -666,6 +676,11 @@ pub fn read_cntfrq() -> u64 {
     v
 }
 
+/// The milliseconds of counter time since `start`, from [`read_cntvct`].
+pub fn ms_since(start: u64) -> u64 {
+    read_cntvct().wrapping_sub(start) * 1000 / read_cntfrq()
+}
+
 /// Spins for `ms` milliseconds of counter time (M4 plan: spins are timed,
 /// not counted).
 pub fn spin_ms(ms: u64) {
@@ -812,6 +827,52 @@ pub fn window_size(fd: u32) -> Result<[u8; 8], i64> {
         0 => Ok(size),
         e => Err(e),
     }
+}
+
+/// One entry for [`ppoll`] (`struct pollfd`, `asm-generic/poll.h:36-40`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    fd: i32,
+    events: i16,
+    /// The kernel's answer.
+    pub revents: i16,
+}
+
+impl PollFd {
+    pub fn new(fd: i32, events: i16) -> PollFd {
+        // The kernel must write the answer, also a 0.
+        PollFd { fd, events, revents: 0x7fff }
+    }
+}
+
+/// `ppoll(fds, len, limit, NULL, 0)`: how many entries have an answer, 0 once
+/// `limit_ms` milliseconds are over, or a negative errno. `None` is no limit.
+pub fn ppoll(fds: &mut [PollFd], limit_ms: Option<u64>) -> i64 {
+    // The kernel writes the time that is left.
+    let mut limit = limit_ms.map(|ms| [ms / 1000, ms % 1000 * 1_000_000]);
+    let limit = limit.as_mut().map_or(0, |l| l.as_mut_ptr() as u64);
+    ppoll_raw(fds.as_mut_ptr() as u64, fds.len() as u64, limit, 0)
+}
+
+/// `ppoll` with no entries: sleeps for `limit_ms` milliseconds with only the
+/// signals in `mask` blocked. 0, or a negative errno.
+pub fn ppoll_mask(limit_ms: u64, mask: u64) -> i64 {
+    let mut limit = [limit_ms / 1000, limit_ms % 1000 * 1_000_000];
+    ppoll_raw(0, 0, limit.as_mut_ptr() as u64, (&raw const mask) as u64)
+}
+
+/// `ppoll` with any addresses, so a program can hand the kernel bad ones.
+/// They must not be those of Rust objects: use [`ppoll`] for those.
+pub fn ppoll_raw(fds: u64, n: u64, limit: u64, mask: u64) -> i64 {
+    syscall6(NR_PPOLL, [fds, n, limit, mask, 8, 0])
+}
+
+/// `nanosleep([sec, nsec], rem)`: 0, or a negative errno; after `-EINTR`,
+/// `rem` is the time that was left.
+pub fn nanosleep(sec: i64, nsec: i64, rem: &mut [i64; 2]) -> i64 {
+    let time = [sec, nsec];
+    syscall3(NR_NANOSLEEP, time.as_ptr() as u64, rem.as_mut_ptr() as u64, 0)
 }
 
 /// `writev(fd, pieces)`: the bytes written, or a negative errno. A piece is

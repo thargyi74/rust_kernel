@@ -7,17 +7,20 @@
 
 use crate::drivers::tty::tty_io::wake_ttyd;
 use crate::kernel::sched::core::set_need_resched;
+use crate::time::timer::run_timers;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// What can be left for later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Softirq {
+    /// The time of a sleeping task has come.
+    Timer,
     /// Keys have come in for the terminal's thread.
     Tty,
 }
 
 /// Every kind, in the order they run.
-const ALL: [Softirq; 1] = [Softirq::Tty];
+const ALL: [Softirq; 2] = [Softirq::Timer, Softirq::Tty];
 
 /// Which kinds are waiting. Plain loads and stores, with IRQs masked.
 static PENDING: [AtomicBool; ALL.len()] = [const { AtomicBool::new(false) }; ALL.len()];
@@ -38,6 +41,7 @@ pub fn run_pending() {
         if pending.load(Relaxed) {
             pending.store(false, Relaxed);
             match s {
+                Softirq::Timer => run_timers(),
                 Softirq::Tty => wake_ttyd(),
             }
         }

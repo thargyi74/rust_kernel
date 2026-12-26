@@ -29,6 +29,8 @@ pub const NR_READ: u64 = 63;
 pub const NR_WRITE: u64 = 64;
 /// `writev(fd, vec, vlen)` (`syscall.tbl:85`).
 pub const NR_WRITEV: u64 = 66;
+/// `ppoll(ufds, nfds, tsp, sigmask, sigsetsize)` (`syscall.tbl:95`).
+pub const NR_PPOLL: u64 = 73;
 /// `newfstatat(dfd, filename, statbuf, flag)` (`syscall.tbl:102`).
 pub const NR_NEWFSTATAT: u64 = 79;
 /// `fstat(fd, statbuf)` (`syscall.tbl:104`).
@@ -41,6 +43,8 @@ pub const NR_EXIT: u64 = 93;
 pub const NR_EXIT_GROUP: u64 = 94;
 /// `set_tid_address(tidptr)` (`syscall.tbl:123`).
 pub const NR_SET_TID_ADDRESS: u64 = 96;
+/// `nanosleep(rqtp, rmtp)` (`syscall.tbl:130`).
+pub const NR_NANOSLEEP: u64 = 101;
 /// `sched_yield()` (`syscall.tbl:159`).
 pub const NR_SCHED_YIELD: u64 = 124;
 /// `kill(pid, sig)` (`syscall.tbl:165`).

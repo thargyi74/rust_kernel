@@ -28,7 +28,7 @@ use klib::uapi::signal::{
 };
 
 /// The size of a signal set, which every `rt_` call must give.
-const SIGSET_SIZE: u64 = 8;
+pub const SIGSET_SIZE: u64 = 8;
 /// The size of the `svc` instruction, to run it again.
 const SVC_SIZE: u64 = 4;
 /// Where `ucontext` is in the signal frame (after `siginfo_t`).

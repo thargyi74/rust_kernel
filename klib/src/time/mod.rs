@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The tick rate and the arithmetic of the periodic tick. Linux
-//! counterpart: `kernel/Kconfig.hz` and `tick_handle_periodic` in
-//! `kernel/time/tick-common.c`.
+//! The tick rate, the arithmetic of the periodic tick, and (in [`timer`])
+//! sleeps that end at a time. Linux counterpart: `kernel/Kconfig.hz` and
+//! `tick_handle_periodic` in `kernel/time/tick-common.c`.
+
+pub mod timer;
 
 /// Ticks per second (`CONFIG_HZ_250`, `kernel/Kconfig.hz:8`).
 pub const HZ: u64 = 250;

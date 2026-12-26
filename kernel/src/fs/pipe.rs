@@ -21,6 +21,7 @@ use klib::fs::open::{OpenFlags, pipe2_flags};
 use klib::fs::pipe::{PIPE_BUF, PipeRing, writable_now};
 use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{EAGAIN, EBADF, EFAULT, ENFILE, ENOMEM, EPIPE};
+use klib::uapi::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 
 /// The most pipes in the whole system.
 pub const PIPE_MAX: usize = 64;
@@ -156,6 +157,21 @@ impl FileOps for PipeReader {
     fn write(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
         Err(-EBADF)
     }
+
+    /// `pipe_poll` (`pipe.c:733-789`).
+    fn poll(&self) -> u16 {
+        let inner = self.0.inner.lock();
+        let bytes = if inner.ring.is_empty() { 0 } else { POLLIN };
+        bytes | if inner.writers == 0 { POLLHUP } else { 0 }
+    }
+
+    fn poll_wait(&self, t: &Arc<Task>) -> Result<(), i64> {
+        self.0.inner.lock().rd_wait.add(t)
+    }
+
+    fn poll_unwait(&self, t: &Arc<Task>) {
+        self.0.inner.lock().rd_wait.remove(t);
+    }
 }
 
 impl PipeWriter {
@@ -234,6 +250,22 @@ impl FileOps for PipeWriter {
         debug_assert!(bytes.len() <= PIPE_BUF);
         let (n, stopped) = self.push(file, &current(), bytes, bytes.len());
         Some(stopped.map(|()| n))
+    }
+
+    /// `pipe_poll`. There must be room for the largest atomic write, so that
+    /// one of any size does not sleep, or does not give `-EAGAIN`.
+    fn poll(&self) -> u16 {
+        let inner = self.0.inner.lock();
+        let room = if inner.ring.space() >= PIPE_BUF { POLLOUT } else { 0 };
+        room | if inner.readers == 0 { POLLERR } else { 0 }
+    }
+
+    fn poll_wait(&self, t: &Arc<Task>) -> Result<(), i64> {
+        self.0.inner.lock().wr_wait.add(t)
+    }
+
+    fn poll_unwait(&self, t: &Arc<Task>) {
+        self.0.inner.lock().wr_wait.remove(t);
     }
 }
 

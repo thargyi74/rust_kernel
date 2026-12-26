@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The terminal (M6 plan, Task 16): lines and their editing, Ctrl-D, a line
 //! that is too long, raw mode, keys that come early, the `ioctl`s and
-//! nonblocking reads. It runs as PID 1 (`rdinit=/ttytest`), and somebody must
+//! nonblocking reads; `ppoll` on it, and `nanosleep` (Task 17). It runs as PID 1 (`rdinit=/ttytest`), and somebody must
 //! type: `cargo xtask test` does it in the scenario `tty`, one answer for each
 //! `ttytest: ready N`. Each step prints `ttytest: <what> OK`, or
 //! `ttytest: FAIL step N`; then it powers the machine off. Linux counterpart:
@@ -14,9 +14,10 @@
 #[path = "../sys.rs"]
 mod sys;
 
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, EAGAIN, EBADF, ECHO, EFAULT, ENOTTY, F_GETFL, F_SETFL, ICANON, ISIG, Line, O_NONBLOCK, O_RDONLY, TCGETS,
-    TCSETS, TCSETSF, TIOCSTI,
+    AT_FDCWD, EAGAIN, EBADF, ECHO, EFAULT, EINTR, EINVAL, ENOTTY, F_GETFL, F_SETFL, ICANON, ISIG, Line, O_NONBLOCK,
+    O_RDONLY, POLLIN, POLLOUT, PollFd, SIG_DFL, SIGCHLD, TCGETS, TCSETS, TCSETSF, TIOCSTI, nanosleep, ppoll,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -26,6 +27,12 @@ const UNMAPPED: u64 = 0x50_0000;
 const LONGEST: usize = 4095;
 /// How long step 6 lets keys come in before it looks.
 const EARLY_MS: u64 = 100;
+/// How long the child of step 10 runs, so that its parent surely sleeps when
+/// it ends.
+const CHILD_MS: u64 = 40;
+
+/// How many `SIGCHLD`s have come.
+static CHILDREN: AtomicU32 = AtomicU32::new(0);
 
 fn main(_: &sys::Args) -> i32 {
     if let Err(step) = run() {
@@ -43,7 +50,9 @@ fn run() -> Result<(), u8> {
     raw_mode(&normal)?;
     keys_typed_early(&normal)?;
     ioctl_errors(&normal)?;
-    nonblocking()
+    nonblocking()?;
+    poll_the_terminal(&normal)?;
+    sleeping()
 }
 
 fn ok(what: &[u8]) {
@@ -173,5 +182,53 @@ fn nonblocking() -> Result<(), u8> {
     check(sys::read(0, &mut buf) == -EAGAIN, 8)?;
     check(sys::fcntl(0, F_SETFL, flags as u32) == 0, 8)?;
     ok(b"a nonblocking read gives -EAGAIN");
+    Ok(())
+}
+
+/// Step 9: a time limit ends `ppoll`, not too early; and so does a key.
+fn poll_the_terminal(normal: &[u8; 36]) -> Result<(), u8> {
+    check(sys::tcsets(0, TCSETS, &without(normal, ICANON | ECHO)) == 0, 9)?;
+    let mut fds = [PollFd::new(0, POLLIN)];
+    let start = sys::read_cntvct();
+    check(ppoll(&mut fds, Some(50)) == 0 && fds[0].revents == 0, 9)?;
+    check(sys::ms_since(start) >= 50, 9)?;
+    // Output never has to wait.
+    let mut out = [PollFd::new(1, POLLIN | POLLOUT)];
+    check(ppoll(&mut out, None) == 1 && out[0].revents == POLLOUT, 9)?;
+    ready(b"9");
+    check(ppoll(&mut fds, None) == 1 && fds[0].revents == POLLIN, 9)?;
+    // It is still there: `ppoll` only looks.
+    check(ppoll(&mut fds, Some(0)) == 1, 9)?;
+    read_gives(b"k", 9)?;
+    check(sys::tcsets(0, TCSETS, normal) == 0, 9)?;
+    ok(b"ppoll on the terminal");
+    Ok(())
+}
+
+extern "C" fn on_child(_: i32, _: u64, _: u64) {
+    CHILDREN.store(CHILDREN.load(Relaxed) + 1, Relaxed);
+}
+
+/// Step 10: a sleep is not too short, and a handler ends it.
+fn sleeping() -> Result<(), u8> {
+    let mut rem = [-1; 2];
+    let start = sys::read_cntvct();
+    check(nanosleep(0, 30_000_000, &mut rem) == 0, 10)?;
+    check((30..=100).contains(&sys::ms_since(start)), 10)?;
+    check(nanosleep(0, 1_000_000_000, &mut rem) == -EINVAL && nanosleep(-1, 0, &mut rem) == -EINVAL, 10)?;
+    check(rem == [-1; 2], 10)?;
+
+    check(sys::sigaction(SIGCHLD as i32, sys::handler(on_child), 0, 0) == 0, 10)?;
+    let pid = sys::fork();
+    if pid == 0 {
+        sys::spin_ms(CHILD_MS);
+        sys::exit(0);
+    }
+    check(pid > 0 && nanosleep(10, 0, &mut rem) == -EINTR, 10)?;
+    check(CHILDREN.load(Relaxed) == 1 && rem[0] == 9 && (0..1_000_000_000).contains(&rem[1]), 10)?;
+    let mut status = -1;
+    check(sys::wait4(pid as i32, &mut status, 0) == pid && status == 0, 10)?;
+    check(sys::sigaction(SIGCHLD as i32, SIG_DFL, 0, 0) == 0, 10)?;
+    ok(b"nanosleep");
     Ok(())
 }

@@ -180,6 +180,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "pipetest: cat /etc/message through a pipe: 12288 bytes, then EOF OK",
                 "pipetest: two writers' 4096-byte records stay whole OK",
                 "pipetest: a small writev is one record OK",
+                "pipetest: ppoll on pipes OK",
                 "init: pipetest[",
                 "] exited with code 0",
                 // FP/SIMD registers per process (M6 plan, Task 6).
@@ -568,6 +569,7 @@ pub const SCENARIOS: &[Scenario] = &[
             Step { wait: "ttytest: ready 5", send: b"q" },
             Step { wait: "ttytest: ready 5b", send: b"\x03" },
             Step { wait: "ttytest: ready 6", send: b"half" },
+            Step { wait: "ttytest: ready 9", send: b"k" },
         ],
         expect: Expect {
             must_contain: &[
@@ -583,6 +585,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 "ttytest: keys typed early OK",
                 "ttytest: ioctl errors OK",
                 "ttytest: a nonblocking read gives -EAGAIN OK",
+                "ttytest: ppoll on the terminal OK",
+                "ttytest: nanosleep OK",
                 "reboot: Power down",
             ],
             must_contain_anywhere: &[],
