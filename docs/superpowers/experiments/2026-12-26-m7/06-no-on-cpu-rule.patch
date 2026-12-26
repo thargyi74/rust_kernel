@@ -1,0 +1,25 @@
+--- a/kernel/src/kernel/sched/core.rs
++++ b/kernel/src/kernel/sched/core.rs
+@@ -100,9 +100,6 @@
+             if !task.allowed().contains(to) {
+                 panic!("BUG: PID {} moves to CPU {to}, but may run on CPUs {}", task.pid, task.allowed());
+             }
+-            if task.thread.on_cpu() {
+-                panic!("BUG: PID {} moves to CPU {to}, but still runs on another one", task.pid);
+-            }
+             rq.enqueue(task, false);
+             rq.resched_if_idle();
+         });
+@@ -210,11 +207,7 @@
+         // While this CPU saves its registers, no other CPU may run it (Linux
+         // waits for the end of that, `core.c:4414`). With `false` come the
+         // saved registers.
+-        let to = if t.thread.on_cpu() {
+-            self.cpu
+-        } else {
+-            select_cpu_wake(self.cpu, t.allowed().and(online()), &loads())
+-        };
++        let to = select_cpu_wake(self.cpu, t.allowed().and(online()), &loads());
+         if to != self.cpu {
+             return WakeUp::Moves(Transfer::claim(t.clone(), to));
+         }

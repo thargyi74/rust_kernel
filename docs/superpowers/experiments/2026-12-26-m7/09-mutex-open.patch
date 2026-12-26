@@ -1,0 +1,11 @@
+--- a/kernel/src/kernel/locking/mutex.rs
++++ b/kernel/src/kernel/locking/mutex.rs
+@@ -48,7 +48,7 @@
+         let me = current();
+         loop {
+             let mut state = self.state.lock();
+-            if !state.locked {
++            if !state.locked || true {
+                 state.locked = true;
+                 // A signal may have woken it, so it may still be there.
+                 state.waiters.remove(&me);

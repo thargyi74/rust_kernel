@@ -14,6 +14,13 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 2 | `06-wait-for-stopped-owner` | The report waits for the console for an hour, not for 100 ms | `cargo xtask scenario smp-panic-console` fails with a timeout, and the log has no report |
 | 2 | `07-report-in-open-line` | After the stop, the report goes on in the line that the stopped CPU has left open (the code of `555c49e`) | `cargo xtask scenario smp-panic-console --times 20` fails: the first line of the report comes right after a dot |
 | 2 | `08-late-stop` | The first line of the report comes before the stop, and the other CPUs still begin new messages until then | `cargo xtask scenario smp-panic --times 20` fails: a line with `works` is inside the report |
+| 3 | `06-no-on-cpu-rule` | A wake-up may send a task to another CPU while the last one still saves its registers | `cargo xtask scenario smp` fails in the forced wake-up test: `the CPU of a wake-up during a switch`, or `another CPU still uses the next thread` |
+| 3 | `07-lost-wakeup` | In the wake-up test, a thread looks at its turn first and only then says that it will sleep | `cargo xtask scenario smp --times 20` fails: `no progress: pair ... stands still` |
+| 3 | `08-no-pull` | An idle CPU takes no task from another one | `cargo xtask scenario smp` fails: `balance self-test: only CPUs 0 have run a task` |
+| 3 | `09-mutex-open` | The mutex never makes anybody wait | `cargo xtask scenario smp` fails: `two threads had the lock at once` |
+| 3 | `10-pull-during-switch` | An idle CPU may take a task while the last CPU still saves its registers | `cargo xtask scenario smp` fails in the forced wake-up test: `moves to CPU 1, but still runs on another one` |
+
+The numbers 06 to 08 are used twice, because the M7 plan had fixed the names for Part 3 before Part 2 needed more patches. Always use the full name.
 
 From Part 2 on, run the scenario that the table names, not all of them: `cargo xtask test` stops at the first one that fails, and with patch 04 that may be `smp-panic`.
 

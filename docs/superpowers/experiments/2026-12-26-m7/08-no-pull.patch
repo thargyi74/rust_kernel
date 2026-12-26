@@ -1,0 +1,11 @@
+--- a/kernel/src/kernel/sched/core.rs
++++ b/kernel/src/kernel/sched/core.rs
+@@ -442,7 +442,7 @@
+     let flags = local_irq_save();
+     softirq::run_pending();
+     let (leaving, empty) = with_rq(|rq| (rq.put_prev(new_mask), rq.fair.is_empty()));
+-    if empty {
++    if empty && false {
+         // The queue is free meanwhile. If the running task is woken now, it
+         // comes back into this queue, because `on_cpu` is set, and may be the
+         // one that is picked.

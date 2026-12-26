@@ -1,0 +1,11 @@
+--- a/kernel/src/kernel/sched/core.rs
++++ b/kernel/src/kernel/sched/core.rs
+@@ -234,7 +234,7 @@
+         // used by now (`update_curr` in `dequeue_entity`).
+         self.charge_curr();
+         let i = self.fair.position(|t| {
+-            !Arc::ptr_eq(t, &self.curr) && !t.thread.on_cpu() && t.allowed().contains(to)
++            !Arc::ptr_eq(t, &self.curr) && t.allowed().contains(to)
+         })?;
+         Some(Transfer::claim(self.dequeue(i), to))
+     }
