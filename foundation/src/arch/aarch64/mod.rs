@@ -76,7 +76,7 @@ pub(crate) fn halt() -> ! {
 /// `caches_clean_inval_pou` (`arch/arm64/mm/cache.S:28-43`, `:55-58`) does
 /// the same but invalidates the instruction cache line by line (`ic ivau`);
 /// we invalidate all of it once, on every CPU (`ic ialluis`), as
-/// `icache_inval_all_pou` does (`asm/cacheflush.h:134-141`): the program may
+/// `icache_inval_all_pou` does (`asm/cacheflush.h:135-142`): the program may
 /// run on another CPU next.
 ///
 /// QEMU models no caches, so no scenario can catch a missing step here.

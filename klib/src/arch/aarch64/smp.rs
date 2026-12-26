@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Which CPUs the machine has, from the device tree. Linux counterpart:
-//! `of_parse_and_init_cpus` (`arch/arm64/kernel/smp.c:682-745`).
+//! `of_parse_and_init_cpus` (`arch/arm64/kernel/smp.c:682-733`).
 
 use crate::cpumask::NR_CPUS;
 use crate::fdt::{Fdt, Node};
@@ -20,7 +20,7 @@ pub struct CpuList {
 
 /// The boot CPU as number 0, then the other usable CPUs in the order of
 /// the tree. A tree that does not list the boot CPU is not to be trusted
-/// about the others: then there is only the boot CPU (`smp.c:753-757`).
+/// about the others: then there is only the boot CPU (`smp.c:749-752`).
 pub fn possible_cpus(fdt: &Fdt<'_>, boot_mpidr: u64) -> CpuList {
     let boot = boot_mpidr & MPIDR_HWID_BITMASK;
     let mut list = CpuList { hwid: [0; NR_CPUS], len: 1 };

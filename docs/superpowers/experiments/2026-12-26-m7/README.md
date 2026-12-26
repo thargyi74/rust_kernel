@@ -7,6 +7,8 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | Part | Patch | What it breaks | What must happen |
 |---|---|---|---|
 | 1 | `01-lock-held-unnoticed` | `schedule()` does not look at the count of held locks | Scenario `sched-locked` fails: the panic is missing |
-| 1 | `02-one-overflow-stack-offset` | The overflow stack's size is not added, so CPU 0 reports from below its own stack | Scenario `stack-overflow` fails: `BUG: the stack report runs on the wrong stack` |
+| 1 | `02-one-overflow-stack-offset` | The overflow stack's size is not added, so CPU 0 reports from below its own stack | Scenario `stack-overflow` fails, and only that one. Most likely with `BUG: the stack report runs on the wrong stack`; a silent end or a timeout counts too (see below) |
+
+With patch 02 the report writes over whatever lies below the overflow stacks in `.bss`. That may be the panic's own flags or the console's, and then the panic cannot say anything. Which data lies there is the linker's choice.
 
 **Result: not run yet.**

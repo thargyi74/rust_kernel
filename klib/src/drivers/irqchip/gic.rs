@@ -114,7 +114,7 @@ pub fn sgi_to_self(sgi: u8) -> Option<u32> {
 }
 
 /// The `GICD_SGIR` value that sends SGI `sgi` to the CPUs of `mask`, in
-/// the GIC's own numbering (`gic_ipi_send_mask`, `irq-gic.c:824-848`).
+/// the GIC's own numbering (`gic_ipi_send_mask`, `irq-gic.c:820-848`).
 /// `None` if there is no such SGI or nobody to send it to.
 pub fn sgi_to_mask(mask: u8, sgi: u8) -> Option<u32> {
     (sgi < 16 && mask != 0).then_some((u32::from(mask) << 16) | u32::from(sgi))
