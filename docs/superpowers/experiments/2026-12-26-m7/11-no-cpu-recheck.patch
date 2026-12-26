@@ -1,0 +1,22 @@
+--- a/kernel/src/kernel/sched/core.rs
++++ b/kernel/src/kernel/sched/core.rs
+@@ -196,9 +196,6 @@
+     /// Wakes `t`, which belonged to this queue a moment ago, if it is
+     /// `Interruptible` (the part of `try_to_wake_up` under a lock).
+     fn try_to_wake_up(&mut self, t: &Arc<Task>) -> WakeUp {
+-        if t.cpu() != Some(self.cpu) {
+-            return WakeUp::Elsewhere;
+-        }
+         if t.state() != TaskState::Interruptible {
+             return WakeUp::Awake;
+         }
+@@ -581,6 +578,9 @@
+     loop {
+         // It moves, so it is awake already, and its mover queues it.
+         let Some(cpu) = t.cpu() else { return false };
++        for _ in 0..1000 {
++            core::hint::spin_loop();
++        }
+         match with_rq_of(cpu, |rq| rq.try_to_wake_up(t)) {
+             WakeUp::Elsewhere => {}
+             WakeUp::Awake => return false,

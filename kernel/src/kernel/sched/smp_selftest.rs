@@ -171,12 +171,46 @@ fn cpu_of_player(i: usize) -> usize {
     (i / 2 + i % 2) % 4
 }
 
-/// Four pairs of threads, the two of a pair on different CPUs. They pass a
-/// turn back and forth; who has no turn sleeps. One lost wake-up, and the
-/// pair stands still for good.
+/// In the second pass, each thread moves itself after so many turns.
+const MOVE_EVERY: u32 = 100;
+/// How often each thread woke up on another CPU than it fell asleep on. One
+/// writer each.
+static WOKE_ELSEWHERE: [AtomicU32; 2 * PAIRS] = [const { AtomicU32::new(0) }; 2 * PAIRS];
+
+/// Four pairs of threads. They pass a turn back and forth; who has no turn
+/// sleeps. One lost wake-up, and the pair stands still for good.
+///
+/// In the first pass each thread is held on one CPU, and the two of a pair on
+/// different ones. In the second one all may run anywhere: wake-ups, idle CPUs
+/// that take work, and threads that move themselves meet by chance.
 fn wake_selftest() {
+    wake_pass(false);
+    pr_info!("rust_kernel: wake-up self-test OK ({} pairs, {} turns)", PAIRS, turns_had());
+    wake_pass(true);
+    let elsewhere: u32 = WOKE_ELSEWHERE.iter().map(|n| n.load(Relaxed)).sum();
+    assert!(elsewhere > 0, "wake-up self-test: no thread ever woke up on another CPU");
+    pr_info!(
+        "rust_kernel: wake-up self-test OK ({} pairs that move, {} turns), {} times on another CPU",
+        PAIRS,
+        turns_had(),
+        elsewhere
+    );
+}
+
+fn turns_had() -> u32 {
+    HAD.iter().map(|had| had.load(Relaxed)).sum()
+}
+
+fn wake_pass(moves: bool) {
+    for n in TURN.iter().chain(&HAD) {
+        n.store(0, Relaxed);
+    }
     for i in 0..2 * PAIRS {
-        start(CpuMask::of(cpu_of_player(i)), player, i, "wake-pair");
+        if moves {
+            start(online(), moving_player, i, "wake-pair");
+        } else {
+            start(CpuMask::of(cpu_of_player(i)), player, i, "wake-pair");
+        }
     }
     let mut seen = [(0, jiffies()); PAIRS];
     loop {
@@ -186,8 +220,9 @@ fn wake_selftest() {
             if turn != *last {
                 (*last, *since) = (turn, jiffies());
             } else if turn < 2 * TURNS && jiffies() - *since >= STUCK_TICKS {
-                let (a, b) = (cpu_of_player(2 * p), cpu_of_player(2 * p + 1));
-                panic!("wake-up self-test: no progress: pair {p} on CPUs {a} and {b} stands still at turn {turn}");
+                let at = |i: usize| PLAYERS[i].lock().as_ref().map(|t| (t.state(), t.cpu()));
+                let (a, b) = (at(2 * p), at(2 * p + 1));
+                panic!("wake-up self-test: no progress: pair {p} stands still at turn {turn}: {a:?} and {b:?}");
             }
         }
         if seen.iter().all(|&(turn, _)| turn == 2 * TURNS) {
@@ -201,11 +236,17 @@ fn wake_selftest() {
         drop(task);
     }
     assert_eq!(moves_left(), 0, "wake-up self-test: tasks that never arrived");
-    let turns: u32 = HAD.iter().map(|had| had.load(Relaxed)).sum();
-    pr_info!("rust_kernel: wake-up self-test OK ({} pairs, {} turns)", PAIRS, turns);
 }
 
 fn player(i: usize) {
+    play(i, false)
+}
+
+fn moving_player(i: usize) {
+    play(i, true)
+}
+
+fn play(i: usize, moves: bool) -> ! {
     *PLAYERS[i].lock() = Some(current());
     let turn = &TURN[i / 2];
     let other = loop {
@@ -215,7 +256,7 @@ fn player(i: usize) {
         }
         cond_resched();
     };
-    for _ in 0..TURNS {
+    for n in 0..TURNS {
         let now = loop {
             // Before the look at the turn, so that a wake-up after it is not
             // lost.
@@ -224,9 +265,18 @@ fn player(i: usize) {
             if now as usize % 2 == i % 2 {
                 break now;
             }
+            let cpu = this_cpu();
             schedule();
+            if this_cpu() != cpu {
+                count(&WOKE_ELSEWHERE[i]);
+            }
         };
         set_current_state(TaskState::Running);
+        if moves && n.is_multiple_of(MOVE_EVERY) {
+            // The other one may still be in its wake-up of this thread.
+            set_cpus_allowed_current(CpuMask::of((n / MOVE_EVERY) as usize % 4));
+            set_cpus_allowed_current(online());
+        }
         count(&HAD[i]);
         turn.store(now + 1, Release);
         wake_up_process(&other);
@@ -432,7 +482,9 @@ pub fn in_move(task: &Arc<Task>) {
 // --- Idle CPUs that take work ---
 
 const SPINNERS: usize = 8;
-const BALANCE_TICKS: u64 = 100;
+/// A whole second. While the PC stops CPU 0, the task that runs there is
+/// charged for that time, and the others lose it; so this must be long.
+const BALANCE_TICKS: u64 = 250;
 /// The most run time may be this many times the least. With 4 CPUs it is
 /// about 5: three tasks get a CPU each, and five stay on CPU 0, because only
 /// an idle CPU takes a task.

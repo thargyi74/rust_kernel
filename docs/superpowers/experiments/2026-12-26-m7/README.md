@@ -19,6 +19,7 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 3 | `08-no-pull` | An idle CPU takes no task from another one | `cargo xtask scenario smp` fails: `balance self-test: only CPUs 0 have run a task` |
 | 3 | `09-mutex-open` | The mutex never makes anybody wait | `cargo xtask scenario smp` fails: `two threads had the lock at once` |
 | 3 | `10-pull-during-switch` | An idle CPU may take a task while the last CPU still saves its registers | `cargo xtask scenario smp` fails in the forced wake-up test: `moves to CPU 1, but still runs on another one` |
+| 3 | `11-no-cpu-recheck` | A wake-up does not look again, under the lock, whether the task still belongs to that CPU. A short wait before the lock makes the race more likely | `cargo xtask scenario smp --times 20` fails in the pass with pairs that move, most likely with `enqueue of PID ..., which is already queued`. The pass with pairs that stay cannot see it |
 
 The numbers 06 to 08 are used twice, because the M7 plan had fixed the names for Part 3 before Part 2 needed more patches. Always use the full name.
 

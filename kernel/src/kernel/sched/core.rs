@@ -13,7 +13,8 @@
 //! empty.
 //!
 //! The tick takes no lock (M4 plan, Decision 4): it only sets
-//! [`NEED_RESCHED`] when two or more tasks are queued on its CPU.
+//! [`NEED_RESCHED`], when two or more tasks are queued on its CPU, or when its
+//! CPU is idle and a task waits on another one.
 //! `schedule()` charges the running task from a clock delta. A tick (4 ms)
 //! is longer than a slice (0.7 ms), so every tick ends the slice; only where
 //! the charge happens differs from Linux. A wake-up never preempts a fair task

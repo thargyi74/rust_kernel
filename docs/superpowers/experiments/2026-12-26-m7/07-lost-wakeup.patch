@@ -1,8 +1,8 @@
 --- a/kernel/src/kernel/sched/smp_selftest.rs
 +++ b/kernel/src/kernel/sched/smp_selftest.rs
-@@ -217,13 +217,11 @@
+@@ -258,13 +258,11 @@
      };
-     for _ in 0..TURNS {
+     for n in 0..TURNS {
          let now = loop {
 -            // Before the look at the turn, so that a wake-up after it is not
 -            // lost.
@@ -12,6 +12,6 @@
                  break now;
              }
 +            set_current_state(TaskState::Interruptible);
+             let cpu = this_cpu();
              schedule();
-         };
-         set_current_state(TaskState::Running);
+             if this_cpu() != cpu {
