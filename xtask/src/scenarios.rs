@@ -20,6 +20,9 @@ pub struct Scenario {
     /// What to type, and when. With an empty script stdin is closed.
     pub script: &'static [Step],
     pub expect: Expect,
+    /// The system calls that the kernel may report as unknown; `None` if
+    /// that is not checked.
+    pub allowed_unknown: Option<&'static [&'static str]>,
     /// A run longer than this is a hang, and fails.
     pub timeout: Duration,
 }
@@ -35,6 +38,55 @@ const LONG_LINE: [u8; 5001] = {
     }
     line
 };
+
+/// The names in the kernel's lines about unknown system calls, in order; for
+/// a call that Linux does not have either, its number.
+pub fn unknown_calls(output: &str) -> Vec<String> {
+    let calls = output.lines().filter_map(|line| line.split_once("rust_kernel: unknown system call "));
+    calls
+        .map(|(_, call)| match call.split_once('(') {
+            Some((_, name)) => name.trim_end().trim_end_matches(')').to_string(),
+            None => call.trim_end().to_string(),
+        })
+        .collect()
+}
+
+/// A step that only waits.
+const fn wait(wait: &'static str) -> Step {
+    Step { wait, send: b"" }
+}
+
+/// The scenario `busybox`. Quotes split a word in each line that is typed, so
+/// its echo is never taken for the answer. The prompt is the directory, then
+/// ` # `. Enter sends `\r`, as a keyboard does.
+const BUSYBOX_SCRIPT: &[Step] = &[
+    Step { wait: "/ # ", send: b"echo he''llo\r" },
+    wait("hello"),
+    Step { wait: "/ # ", send: b"ls /; echo \"ls=$?\"\r" },
+    wait("etc"),
+    wait("pipetest"),
+    wait("ls=0"),
+    Step { wait: "/ # ", send: b"cat /etc/link-a -\r" },
+    // Now `cat` runs, so the terminal is in line mode.
+    Step { wait: "linked", send: b"typed line\r" },
+    // The echo, and then the line from `cat`.
+    wait("typed line"),
+    Step { wait: "typed line", send: b"\x04" },
+    Step { wait: "/ # ", send: b"false; echo \"st=$?\"\r" },
+    wait("st=1"),
+    Step { wait: "/ # ", send: b"echo \"n=$(ls / | grep et''c | wc -l)\"\r" },
+    wait("n=1"),
+    Step { wait: "/ # ", send: b"echo da''ta > /tmp/f; echo mo''re >> /tmp/f; cat /tmp/f\r" },
+    wait("data"),
+    wait("more"),
+    Step { wait: "/ # ", send: b"cd /e''tc; pwd; /bin/busybox uname -m\r" },
+    wait("/etc"),
+    wait("aarch64"),
+    Step { wait: "/etc # ", send: b"(sleep 1; echo sl''ept) & wait; echo \"w=$?\"\r" },
+    wait("slept"),
+    wait("w=0"),
+    Step { wait: "/etc # ", send: b"poweroff -f\r" },
+];
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -299,6 +351,7 @@ pub const SCENARIOS: &[Scenario] = &[
         },
         // The debug boot takes about 2 s on QEMU TCG; a run over 30 s means
         // the timed spins need shortening (M4 plan, Task 17).
+        allowed_unknown: None,
         timeout: Duration::from_secs(60),
     },
     Scenario {
@@ -317,6 +370,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -335,6 +389,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -353,6 +408,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -369,6 +425,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -397,6 +454,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -413,6 +471,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["MMU on"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -429,6 +488,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -445,6 +505,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -468,6 +529,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -488,6 +550,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -505,6 +568,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain: &["reboot: Power down"],
         },
         // The whole boot runs first, the leak test included.
+        allowed_unknown: None,
         timeout: Duration::from_secs(60),
     },
     Scenario {
@@ -526,6 +590,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -547,6 +612,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["Unable to handle kernel", "reboot: Power down"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(10),
     },
     Scenario {
@@ -570,6 +636,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["Kernel panic", "pie: FAIL", "Hello from EL0!"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(60),
     },
     Scenario {
@@ -612,6 +679,54 @@ pub const SCENARIOS: &[Scenario] = &[
             must_contain_anywhere: &[],
             must_not_contain: &["Kernel panic", "ttytest: FAIL"],
         },
+        allowed_unknown: None,
         timeout: Duration::from_secs(60),
     },
+    Scenario {
+        // The M6 exit test: PID 1 is the shell of a real Linux program.
+        name: "busybox",
+        features: &[],
+        archive: Archive::Busybox,
+        machine: "virt",
+        cmdline: "rdinit=/bin/sh",
+        script: BUSYBOX_SCRIPT,
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/bin/sh",
+                // As on Linux: `/dev/console` is no controlling terminal.
+                "can't access tty; job control turned off",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            must_not_contain: &["Kernel panic", "Out of memory", "unhandled exception", "panicked"],
+        },
+        // `cat` tries `sendfile` first, and then reads and writes.
+        allowed_unknown: Some(&["sendfile"]),
+        timeout: Duration::from_secs(120),
+    },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_calls_are_named() {
+        let output = "hello\r\nrust_kernel: unknown system call 71 (sendfile)\r\n\
+                      / # rust_kernel: unknown system call 9999\r\n\
+                      an unknown system call\r\nrust_kernel: unknown system call 113 (clock_gettime)";
+        assert_eq!(unknown_calls(output), ["sendfile", "9999", "clock_gettime"]);
+        assert!(unknown_calls("").is_empty());
+    }
+
+    /// No answer that a step waits for may be in a line that is typed, or
+    /// the echo would match it.
+    #[test]
+    fn busybox_answers_are_not_in_the_typing() {
+        let typed: Vec<&str> = BUSYBOX_SCRIPT.iter().map(|s| std::str::from_utf8(s.send).unwrap()).collect();
+        for answer in ["hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "aarch64", "slept", "w=0"] {
+            assert!(BUSYBOX_SCRIPT.iter().any(|s| s.wait == answer), "{answer}");
+            assert!(typed.iter().all(|line| !line.contains(answer)), "{answer}");
+        }
+    }
+}

@@ -381,6 +381,13 @@ fn test() -> Result<(), String> {
             ));
         }
         bootlog::check(&out.output, &s.expect).map_err(|e| format!("scenario {}: {e}", s.name))?;
+        if let Some(allowed) = s.allowed_unknown {
+            let mut calls = scenarios::unknown_calls(&out.output);
+            calls.retain(|call| !allowed.contains(&call.as_str()));
+            if !calls.is_empty() {
+                return Err(format!("scenario {}: system calls that the kernel does not have: {calls:?}", s.name));
+            }
+        }
         println!("xtask: scenario {}: ok", s.name);
     }
     println!("xtask: all checks passed");
