@@ -113,9 +113,9 @@ impl AddressSpace {
     /// mapped: the first access to each does that. An error changes nothing.
     pub fn mmap(&mut self, r: &MmapRequest) -> Result<u64, i64> {
         // `check_mmap` made sure that `addr + len <= TASK_SIZE`.
-        let start = if r.fixed {
-            r.addr
-        } else if r.addr != 0 && r.addr + r.len <= MMAP_TOP && self.vmas.is_free(r.addr, r.addr + r.len) {
+        let start = if r.fixed
+            || (r.addr != 0 && r.addr + r.len <= MMAP_TOP && self.vmas.is_free(r.addr, r.addr + r.len))
+        {
             r.addr
         } else {
             self.vmas.find_gap(r.len, MMAP_MIN_ADDR, MMAP_TOP).ok_or(-ENOMEM)?
