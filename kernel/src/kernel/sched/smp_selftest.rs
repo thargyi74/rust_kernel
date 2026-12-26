@@ -393,7 +393,10 @@ fn second_waker(_: usize) {
 /// round's first step then.
 fn armed(task: &Arc<Task>, arm: u32) -> Option<u32> {
     let step = STEP.load(Acquire);
-    (step % STEPS == arm && SLEEPER_PID.load(Relaxed) == task.pid).then_some(step - arm)
+    if step % STEPS != arm || SLEEPER_PID.load(Relaxed) != task.pid {
+        return None;
+    }
+    Some(step - arm)
 }
 
 /// From `schedule()`, before the switch from `prev` to `next`: `prev` is out
