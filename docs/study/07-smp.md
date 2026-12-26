@@ -118,9 +118,27 @@ The check is in `foundation`, so a scheduler bug gives a panic and never two CPU
 
 ### When may a page table be loaded?
 
-One rule makes our simple TLB code correct on several CPUs: **a user table is loaded only on the CPU that runs its process.** `schedule()` already loads the next task's table, or the kernel's own, and that flushes this CPU's TLB. Threads do not exist yet. The one case of two processes in one address space is `vfork`, and there the parent sleeps.
+`schedule()` loads the next task's table, or the kernel's own, and that flushes this CPU's TLB. So a user table is normally loaded only on the CPU that runs its process. Threads do not exist yet. The one case of two processes in one address space is `vfork`, and there the simple picture is wrong in three places. On one CPU all three are fine.
 
-**I found one place that breaks the rule.** When a `vfork` child exits, `do_exit` drops its share of the address space and wakes the parent. The parent's table stays loaded until the child calls `schedule()`. On one CPU this is fine. On two, the parent may already run elsewhere and unmap a page, while the first CPU can still use the old entry. If the parent then comes back to that CPU, `activate()` sees "already loaded" and flushes nothing. **Fix:** `do_exit` loads the kernel's table before `mm_release`.
+1. **Parent to child.** `sys_clone` calls `wake_up_new_task` first, and the parent goes to sleep after that (`kernel/src/kernel/fork.rs`). On two CPUs the child can run, unmap a page and exit before the parent sleeps. `wait_for_vfork_done` then returns without a `schedule()`. The parent's CPU never flushed, so it can still use the page that the child gave back. (The first version of this note missed this one. The user asked for both directions on 2026-12-26.)
+2. **Child to parent.** `do_exit` drops the child's share of the address space and wakes the parent. The table stays loaded on the child's CPU until the child calls `schedule()`. The parent may already run elsewhere and unmap a page. If it then comes back to that CPU, `activate()` sees "already loaded" and flushes nothing.
+3. **The parent is killed while the child goes on.** The parent drops its share, with the table still loaded on its CPU. If the child then calls `execve`, it is the last user, and it frees the table. `UserPageTable::drop` looks only at its own CPU, so another CPU could still walk freed pages.
+
+`execve` itself is right: it loads the new table before it drops the old space and wakes the parent.
+
+**The rules for M7:**
+
+- **A task gives up its share only after its CPU has unloaded the table.** `do_exit` loads the kernel's table first, for every process and not only after `vfork`. This closes cases 2 and 3.
+- **An unmap tells every CPU:** `tlbi vale1is` in place of `vale1` in `flush_tlb_user_page`. This closes case 1.
+- **`foundation` checks it.** The record of the loaded table is kept per CPU, and `UserPageTable::drop` panics if any other CPU still has this table. A mistake in the kernel is then a clear stop, and never a use of freed memory.
+
+**This is a gate (the user's requirement, 2026-12-26):** no user process runs on a second CPU before these rules are built and their tests pass. The tests, each many times, with parent and child held on different CPUs by a test hook:
+
+- the child unmaps a page and exits at once; then a `read` by the parent into that page must give `-EFAULT`;
+- the child exits; the parent unmaps a page and moves to the child's CPU; the same check;
+- the parent is killed, and the child then calls `execve`; the leak test's counts must not change.
+
+Each test must be seen to fail once with its fix taken out. QEMU keeps a TLB for each CPU, so I expect the first two to catch an old entry, but only those experiments can show it.
 
 ## Our Rust design and why it differs
 
@@ -138,34 +156,43 @@ One rule makes our simple TLB code correct on several CPUs: **a user table is lo
 
 1. Per-CPU data and the race fixes, still with one CPU. All old scenarios must pass.
 2. Start the CPUs, each in its idle loop. New scenario `smp`: "4 CPUs online"; and a panic on one stops all.
-3. A run queue for each CPU, wake-ups across CPUs, and idle CPUs that take work.
+3. A run queue for each CPU and wake-ups across CPUs, with kernel threads only.
 4. Sleeping locks for files and pipes.
-5. Load tests: the M4–M6 tests in several copies at once, with `-smp 4`, many times.
+5. **The gate:** who may have an address space loaded, with the three `vfork` tests above.
+6. User processes on every CPU, and idle CPUs that take work.
+7. Load tests: the M4–M6 tests in several copies at once, with `-smp 4`, many times.
+8. The leftovers of M6 (question 6).
 
 **What our tests cannot show.** The test PC has an x86 processor. QEMU runs ARM code there with x86's stricter memory order. A missing barrier may never show up. Races between locks do show up, if the tests run long enough. So each ordering needs a written reason in the code, and a review.
 
 ## Open questions
 
-Each has a recommendation. Please answer with the letters.
+The user answered on 2026-12-26: option A for all six questions, with one more requirement: the `vfork` rules above come before any user process runs on a second CPU. All open M6 checks on the PC come before the plan for M7, too. Correctness and isolation come first; scheduling, ASIDs and preemption are improved later, from measurements.
 
 1. **Do we build M7 before M6 has run on the PC?**
    - **A (recommended).** No. First M2 to M6 pass on the PC, then we plan and build M7. Today 18 tasks (6 to 23) have never been compiled. A second CPU makes every bug harder to find, and we could not tell an old bug from a new one.
    - B. Plan M7 now, build it after the PC test.
    - C. Write M7 on the Mac too, untested.
+   - **Answer (user, 2026-12-26): A.**
 2. **Where does a task run?**
    - **A (recommended).** A new task goes to the CPU with the fewest tasks. A wake-up goes to the task's last CPU if that is idle, else to an idle one, else to the last one. A CPU with nothing to do takes a task from the fullest one.
    - B. The same, and also a timer that balances busy CPUs.
    - C. One run queue for all CPUs. It is the simplest, but the roadmap says one for each.
+   - **Answer (user, 2026-12-26): A.**
 3. **How do we protect a pipe and a file position across a user copy?**
    - **A (recommended).** A small sleeping `Mutex` in the kernel, with our wait queue. Linux does the same.
    - B. Take the bytes out first, then copy them. Simpler, but a bad address loses data.
+   - **Answer (user, 2026-12-26): A.**
 4. **TLB: do we build ASIDs now?**
-   - **A (recommended).** No. Keep the full flush at each switch, with the rule "loaded only where the process runs". Measure the cost first.
+   - **A (recommended).** No. Keep the full flush at each switch, with the rules above. Measure the cost first.
    - B. Yes, now.
+   - **Answer (user, 2026-12-26): A.**
 5. **Kernel preemption?**
    - **A (recommended).** Not in M7. The kernel keeps its CPU until it sleeps or returns.
    - B. Yes, with a preempt count in every lock.
+   - **Answer (user, 2026-12-26): A.**
 6. **You moved some M6 leftovers to M7** on 2026-12-24: Ctrl-Z ("stop"), `readv`, `sendfile`, `lseek`, `mkdir`, `/dev/tty`, `/proc` and clocks.
    - **A (recommended).** They become their own last parts of M7, after the CPUs work. They do not depend on several CPUs.
    - B. They become a small milestone of their own.
    - C. They come first, before the CPUs.
+   - **Answer (user, 2026-12-26): A.**
