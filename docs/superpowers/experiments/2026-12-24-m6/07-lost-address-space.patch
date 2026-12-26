@@ -1,0 +1,12 @@
+diff --git a/kernel/src/kernel/fork.rs b/kernel/src/kernel/fork.rs
+index 174555d..70b3d4c 100644
+--- a/kernel/src/kernel/fork.rs
++++ b/kernel/src/kernel/fork.rs
+@@ -120,6 +120,7 @@ fn wait_for_vfork_done(child: &Task) {
+ /// `complete_vfork_done`, `fork.c:1432-1509`). Called only by `exec_file`,
+ /// once the new space is in place, and by `do_exit`, once there is none.
+ pub fn mm_release(t: &Task) {
++    core::mem::forget(t.mm.lock().clone());
+     let parent = t.vfork_parent.lock().take();
+     if let Some(parent) = parent.and_then(|p| p.upgrade()) {
+         wake_up_process(&parent);

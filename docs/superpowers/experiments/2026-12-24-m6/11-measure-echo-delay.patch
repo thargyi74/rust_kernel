@@ -1,0 +1,42 @@
+diff --git a/kernel/src/drivers/tty/tty_io.rs b/kernel/src/drivers/tty/tty_io.rs
+index 7d04a43..bec1bca 100644
+--- a/kernel/src/drivers/tty/tty_io.rs
++++ b/kernel/src/drivers/tty/tty_io.rs
+@@ -26,6 +26,8 @@ use foundation::boot::BootFdt;
+ use foundation::console;
+ use foundation::irq::{enable_irq, request_irq};
+ use foundation::mm::MmuOn;
++use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use crate::time::tick_common::sched_clock;
+ use foundation::sync::SpinLock;
+ use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
+ use klib::drivers::tty::n_tty::{N_TTY_BUF_SIZE, NTty};
+@@ -89,10 +91,16 @@ pub fn tty_init(fdt: &BootFdt, mmu: &MmuOn) {
+     enable_irq(intid).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
+ }
+ 
++/// When the first key came that has no echo yet; 0 is none.
++static RX_AT: AtomicU64 = AtomicU64::new(0);
++
+ /// The UART's interrupt handler. Interrupt context: no lock, no allocation,
+ /// no wake-up.
+ fn uart_interrupt() {
+     if console::rx_interrupt() {
++        if RX_AT.load(Relaxed) == 0 {
++            RX_AT.store(sched_clock(), Relaxed);
++        }
+         raise(Softirq::Tty);
+     }
+ }
+@@ -133,6 +141,11 @@ fn ttyd(_: usize) {
+         for &key in &keys[..n] {
+             receive(key);
+         }
++        let from = RX_AT.load(Relaxed);
++        RX_AT.store(0, Relaxed);
++        if from != 0 {
++            crate::pr_info!("echo delay: {} us", (sched_clock() - from) / 1000);
++        }
+         cond_resched();
+     }
+ }

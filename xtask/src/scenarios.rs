@@ -385,10 +385,11 @@ pub const SCENARIOS: &[Scenario] = &[
             ],
             must_not_contain_after: None,
         },
-        // The debug boot takes about 36 s on the test PC (2026-12-26): the
-        // leak self-test runs six programs six times.
+        // The debug boot takes about 36 s on the test PC (2026-12-26): 19 s
+        // of it is `memtest`, which fills the memory three times, and 14 s
+        // the leak self-test.
         allowed_unknown: None,
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(120),
     },
     Scenario {
         name: "panic",

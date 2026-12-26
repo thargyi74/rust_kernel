@@ -1,0 +1,12 @@
+diff --git a/kernel/src/kernel/exit.rs b/kernel/src/kernel/exit.rs
+index 365a66e..747fa94 100644
+--- a/kernel/src/kernel/exit.rs
++++ b/kernel/src/kernel/exit.rs
+@@ -197,6 +197,7 @@ pub fn sys_wait4(pid: i32, wstatus: u64, options: i32, rusage: u64) -> i64 {
+ 
+ /// `getpid()`.
+ pub fn sys_getpid() -> i64 {
++    core::mem::forget(alloc::boxed::Box::new(0u64));
+     i64::from(current().pid)
+ }
+ 

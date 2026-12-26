@@ -1,0 +1,13 @@
+diff --git a/foundation/src/console.rs b/foundation/src/console.rs
+index 0e9fd1a..d55b787 100644
+--- a/foundation/src/console.rs
++++ b/foundation/src/console.rs
+@@ -38,7 +38,7 @@ static UART_SIZE: AtomicUsize = AtomicUsize::new(0);
+ 
+ /// How many bytes the receive ring holds; a power of two, so that the
+ /// counters may wrap.
+-const RX_SIZE: usize = 1024;
++const RX_SIZE: usize = 16;
+ /// The receive ring. The byte with number `n` is at `n % RX_SIZE`; the bytes
+ /// from number `RX_TAIL` up to `RX_HEAD` are in it.
+ static RX: [AtomicU8; RX_SIZE] = [const { AtomicU8::new(0) }; RX_SIZE];

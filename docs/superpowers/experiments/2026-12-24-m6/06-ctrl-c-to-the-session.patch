@@ -1,0 +1,27 @@
+diff --git a/kernel/src/drivers/tty/tty_jobctrl.rs b/kernel/src/drivers/tty/tty_jobctrl.rs
+index 77bd318..0e93800 100644
+--- a/kernel/src/drivers/tty/tty_jobctrl.rs
++++ b/kernel/src/drivers/tty/tty_jobctrl.rs
+@@ -10,7 +10,7 @@ use crate::drivers::tty::tty_io::with_tty;
+ use crate::fs::file_table::File;
+ use crate::kernel::pid::TASKLIST;
+ use crate::kernel::sched::core::current;
+-use crate::kernel::signal::kill_pgrp;
++use crate::kernel::signal::send_signal;
+ use crate::kernel::task::Pid;
+ use foundation::uaccess::{UserPtr, copy_from_user, put_user_i32};
+ use klib::signal::{SigFields, SigInfo};
+@@ -27,8 +27,11 @@ fn my_group_and_session() -> (Pid, Pid) {
+ /// Sends signal `signo` from the kernel to group `pgrp`; 0 is nobody.
+ pub fn signal_front_group(pgrp: Pid, signo: u8) {
+     if pgrp != 0 {
+-        // `-ESRCH`: the group has ended, and the terminal still names it.
+-        let _ = kill_pgrp(pgrp, SigInfo { signo, code: SI_KERNEL, fields: SigFields::None });
++        let tree = TASKLIST.lock();
++        let sid = tree.sid(pgrp);
++        for t in tree.iter().filter(|t| tree.sid(t.pid) == sid) {
++            send_signal(t, SigInfo { signo, code: SI_KERNEL, fields: SigFields::None });
++        }
+     }
+ }
+ 

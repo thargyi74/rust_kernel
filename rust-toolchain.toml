@@ -1,5 +1,5 @@
 # Uses the "stable" toolchain already on this Mac instead of a second, pinned
-# copy (saves ~0.7 GB; decided 2026-11-25). Tested with rustc 1.100.0; a newer
+# copy (saves ~0.7 GB; decided 2026-11-25). Tested with rustc 1.101.0; a newer
 # stable release could change warnings or behaviour.
 [toolchain]
 channel = "stable"

@@ -1,0 +1,15 @@
+diff --git a/kernel/src/drivers/tty/tty_io.rs b/kernel/src/drivers/tty/tty_io.rs
+index 7d04a43..a30da66 100644
+--- a/kernel/src/drivers/tty/tty_io.rs
++++ b/kernel/src/drivers/tty/tty_io.rs
+@@ -188,7 +188,9 @@ impl FileOps for ConsoleFile {
+             }
+             let slept = sleep_interruptible();
+             // Something else may have woken it.
+-            with_tty(|tty| tty.read_wait.remove(&me))?;
++            if slept.is_ok() {
++                with_tty(|tty| tty.read_wait.remove(&me))?;
++            }
+             slept.map_err(|_| -ERESTARTSYS)?;
+         };
+         copy_to_user(buf, &stage[..n]).map_err(|_| -EFAULT)?;

@@ -1,0 +1,13 @@
+diff --git a/klib/src/arch/aarch64/signal.rs b/klib/src/arch/aarch64/signal.rs
+index bbeee7f..ae5ae8d 100644
+--- a/klib/src/arch/aarch64/signal.rs
++++ b/klib/src/arch/aarch64/signal.rs
+@@ -165,7 +165,7 @@ pub fn build_frame(out: &mut [u8; FRAME_SIZE], info: &SigInfo, ctx: &SigContext)
+ /// `SIGKILL` or `SIGSTOP`.
+ pub fn parse_frame(frame: &[u8; FRAME_SIZE]) -> Result<SigContext, FrameError> {
+     let pstate = get_u64(frame, PSTATE);
+-    if pstate & (PSR_MODE_MASK | PSR_MODE32_BIT | PSR_DAIF) != 0 {
++    if false && pstate & (PSR_MODE_MASK | PSR_MODE32_BIT | PSR_DAIF) != 0 {
+         return Err(FrameError::Pstate);
+     }
+     Ok(SigContext {

@@ -1,0 +1,15 @@
+diff --git a/kernel/src/time/timer.rs b/kernel/src/time/timer.rs
+index d0bb3af..ae3c0e7 100644
+--- a/kernel/src/time/timer.rs
++++ b/kernel/src/time/timer.rs
+@@ -74,7 +74,9 @@ pub fn sleep_until(expires: Option<u64>) -> Result<(), Interrupted> {
+     };
+     let slept = sleep_interruptible();
+     // Something else may have woken it.
+-    with_sleepers(|s| s.remove(id));
++    if slept.is_ok() {
++        with_sleepers(|s| s.remove(id));
++    }
+     slept
+ }
+ 

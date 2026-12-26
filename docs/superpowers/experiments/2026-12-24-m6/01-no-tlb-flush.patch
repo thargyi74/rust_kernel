@@ -1,0 +1,12 @@
+diff --git a/foundation/src/mm/user_pt.rs b/foundation/src/mm/user_pt.rs
+index dd25f02..30f4165 100644
+--- a/foundation/src/mm/user_pt.rs
++++ b/foundation/src/mm/user_pt.rs
+@@ -185,7 +185,6 @@ impl UserPageTable {
+                 // Before the page is freed: until then the program could
+                 // still reach it through the TLB, and the next owner's data
+                 // with it.
+-                arch::flush_tlb_user_page(va);
+                 free_page_at(pa);
+             }
+             va += PAGE_SIZE;

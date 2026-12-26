@@ -1,0 +1,12 @@
+diff --git a/kernel/src/fs/exec.rs b/kernel/src/fs/exec.rs
+index 3cd9a2f..1c4312f 100644
+--- a/kernel/src/fs/exec.rs
++++ b/kernel/src/fs/exec.rs
+@@ -121,6 +121,7 @@ pub fn sys_execve(filename: u64, argv: u64, envp: u64) -> i64 {
+ }
+ 
+ fn do_execve(filename: u64, argv: u64, envp: u64) -> Result<(), i64> {
++    mm_release(&current());
+     let path = getname(filename)?;
+     // Before the strings, as `alloc_bprm` opens the file before
+     // `do_execveat_common` counts and copies them.

@@ -1,0 +1,13 @@
+diff --git a/kernel/src/kernel/fork.rs b/kernel/src/kernel/fork.rs
+index 174555d..58107ca 100644
+--- a/kernel/src/kernel/fork.rs
++++ b/kernel/src/kernel/fork.rs
+@@ -50,7 +50,7 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
+     }
+     // For `vfork` too, which copies no page: otherwise a program could use up
+     // the reserve with children that it never reaps.
+-    if !user_pages_available(CHILD_PAGES) {
++    if !vfork && !user_pages_available(CHILD_PAGES) {
+         return -ENOMEM;
+     }
+     let me = current();
