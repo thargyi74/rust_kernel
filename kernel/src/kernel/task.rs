@@ -74,7 +74,8 @@ pub struct Task {
     /// [`MOVING`]. Written under that queue's lock.
     cpu: AtomicU32,
     /// The CPUs on which the task may run, as [`CpuMask::bits`] (Linux
-    /// `cpus_mask`).
+    /// `cpus_mask`). Only the task itself changes it, while it runs, under
+    /// the lock of its run queue.
     cpus_allowed: AtomicU64,
     /// The task's EEVDF entity while it is not queued. While it is queued,
     /// the entity lives in the run queue and this is `None`.
@@ -173,6 +174,17 @@ impl Task {
     /// Under the lock of `cpu`'s run queue, which has just got the task.
     pub(crate) fn set_cpu(&self, cpu: usize) {
         self.cpu.store(cpu as u32, Release);
+    }
+
+    /// Under the lock of the run queue that the task has left: it is on its
+    /// way to another one. `Release`, for [`cpu`](Self::cpu).
+    pub(crate) fn set_moving(&self) {
+        self.cpu.store(MOVING, Release);
+    }
+
+    /// Under the lock of the task's run queue, for the running task.
+    pub(crate) fn set_allowed(&self, mask: CpuMask) {
+        self.cpus_allowed.store(mask.bits(), Relaxed);
     }
 
     /// The CPUs on which the task may run.

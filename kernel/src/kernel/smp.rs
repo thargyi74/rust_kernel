@@ -25,16 +25,16 @@ const SELFTEST_IPIS: u64 = 100;
 /// The end of a waiting time, by the hardware counter, which goes on whatever
 /// happens to the ticks.
 #[derive(Clone, Copy)]
-struct Deadline(u64);
+pub struct Deadline(u64);
 
 impl Deadline {
-    fn after_ms(ms: u64) -> Deadline {
+    pub fn after_ms(ms: u64) -> Deadline {
         Deadline(sched_clock() + ms * 1_000_000)
     }
 
     /// Waits until `done()`, or until the time is over. Returns whether it is
     /// done. It does not sleep.
-    fn wait_until(self, done: impl Fn() -> bool) -> bool {
+    pub fn wait_until(self, done: impl Fn() -> bool) -> bool {
         loop {
             if done() {
                 return true;

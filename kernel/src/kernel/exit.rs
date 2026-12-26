@@ -79,6 +79,10 @@ pub fn do_exit(status: u32) -> ! {
     check_stack_usage();
     // Dropped here, after the `TASKLIST` guard.
     drop(exit_notify(pid, status));
+    // This takes the run-queue lock before it stores the state. So a wake-up
+    // that has seen an older `Interruptible` has stored its `Running` by now,
+    // and none can overwrite `Dead` (Linux: `set_special_state`,
+    // `core.c:7297`).
     set_current_state(TaskState::Dead);
     // Nothing of this task is left on its stack. The tree holds its `Task`
     // until the parent reaps it; if it has left the tree, the run queue holds

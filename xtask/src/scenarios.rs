@@ -711,6 +711,9 @@ pub const SCENARIOS: &[Scenario] = &[
                 "CPU3: Booted secondary processor 0x0000000003 [0x410fd083]",
                 "smp: Brought up 1 node, 4 CPUs",
                 "rust_kernel: smp self-test OK (4 CPUs answered)",
+                "rust_kernel: spinlock contention self-test OK (32 rounds, over the wrap of the tickets)",
+                "rust_kernel: wake-up self-test OK (4 pairs, 80000 turns)",
+                "rust_kernel: forced wake-up self-test OK (100 during a switch, 100 during a move)",
                 "reboot: Power down",
             ],
             must_contain_anywhere: &[],
@@ -719,7 +722,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(20),
+        timeout: Duration::from_secs(60),
     },
     Scenario {
         // As many CPUs as a GICv2 can name.
@@ -742,6 +745,9 @@ pub const SCENARIOS: &[Scenario] = &[
                 "CPU7: Booted secondary processor 0x0000000007 [0x410fd083]",
                 "smp: Brought up 1 node, 8 CPUs",
                 "rust_kernel: smp self-test OK (8 CPUs answered)",
+                "rust_kernel: spinlock contention self-test OK (32 rounds, over the wrap of the tickets)",
+                "rust_kernel: wake-up self-test OK (4 pairs, 80000 turns)",
+                "rust_kernel: forced wake-up self-test OK (100 during a switch, 100 during a move)",
                 "reboot: Power down",
             ],
             must_contain_anywhere: &[],
@@ -750,7 +756,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(20),
+        timeout: Duration::from_secs(60),
     },
     Scenario {
         // CPU 2 comes five seconds late. CPU 0 gives it up and does not try

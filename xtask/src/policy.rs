@@ -54,6 +54,10 @@ pub const ALLOWED_RMW: &[&str] = &[
     // - `foundation::smp::try_set_online` and `cancel_start` (whether a CPU
     //   came in time): both CPUs have their MMU on by then.
     "core::sync::atomic::atomic_compare_exchange::<u32>",
+    // `foundation::task::switch_to`, the only caller: it claims the next
+    // thread (`on_cpu`). A thread exists only once the heap does, after the
+    // MMU is on.
+    "<core::sync::atomic::Atomic<bool>>::swap",
     // `Weak::upgrade`, the only code that compares and exchanges a `usize`:
     // a `Weak` that points at something exists only once the heap does,
     // after the MMU is on.

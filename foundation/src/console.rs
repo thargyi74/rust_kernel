@@ -269,7 +269,13 @@ fn receive(base: usize) -> bool {
 /// Takes the oldest bytes out of the receive ring, as many as fit into
 /// `buf`; returns how many. Only one thread may call it. After a 0 the next
 /// byte raises the interrupt.
+///
+/// # Panics
+///
+/// On another CPU than the boot CPU, which takes the UART's interrupt: the
+/// ring and its pause need a writer and a reader that never run at once.
 pub fn read_bytes(buf: &mut [u8]) -> usize {
+    assert_eq!(this_cpu(), 0, "console::read_bytes on the wrong CPU");
     let tail = RX_TAIL.load(Relaxed);
     let there = RX_HEAD.load(Acquire).wrapping_sub(tail) as usize;
     let n = there.min(buf.len());

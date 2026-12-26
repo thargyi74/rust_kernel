@@ -16,7 +16,7 @@ use crate::drivers::tty::tty_ioctl::tty_ioctl;
 use crate::drivers::tty::tty_jobctrl::{signal_front_group, tty_check_change};
 use crate::fs::file_table::{File, FileOps};
 use crate::kernel::sched::core::{cond_resched, current, schedule, set_current_state, wake_up_process};
-use crate::kernel::sched::kernel_thread;
+use crate::kernel::sched::kernel_thread_on;
 use crate::kernel::sched::wait::{WaitQueue, sleep_interruptible, wake_all};
 use crate::kernel::softirq::{Softirq, raise};
 use crate::kernel::task::{Pid, Task, TaskState};
@@ -28,6 +28,7 @@ use foundation::irq::{enable_irq, request_irq};
 use foundation::mm::MmuOn;
 use foundation::sync::SpinLock;
 use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
+use klib::cpumask::CpuMask;
 use klib::drivers::tty::n_tty::{N_TTY_BUF_SIZE, NTty};
 use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{EAGAIN, EFAULT, EIO};
@@ -103,7 +104,9 @@ fn uart_interrupt() {
 ///
 /// If there is no kernel stack left.
 pub fn start_ttyd() {
-    kernel_thread(ttyd, 0, "ttyd", 0).unwrap_or_else(|e| panic!("start_ttyd: {e}"));
+    // The keyboard interrupts CPU 0, so the ring that the interrupt fills has
+    // its writer and its reader on one CPU (M7 plan, Decision 8).
+    kernel_thread_on(CpuMask::of(0), ttyd, 0, "ttyd", 0).unwrap_or_else(|e| panic!("start_ttyd: {e}"));
 }
 
 /// Wakes `ttyd`, for `kernel::softirq`. Before it has started, nothing is

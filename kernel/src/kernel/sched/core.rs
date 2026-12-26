@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The run queue and `schedule()`. Linux counterpart:
-//! `kernel/sched/core.c` (`__schedule` at `:7111`, `wake_up_process` at
-//! `:4568`, `wake_up_new_task` at `:4964`, `sched_tick` at `:5782`,
-//! `sched_init` at `:8981`), with the fair class's pick from
-//! `klib::sched::fair`.
+//! `kernel/sched/core.c` (`__schedule` at `:7111`, `try_to_wake_up` at
+//! `:4274`, `wake_up_process` at `:4568`, `wake_up_new_task` at `:4964`,
+//! `sched_tick` at `:5782`, `sched_init` at `:8981`), with the fair class's
+//! pick from `klib::sched::fair`.
 //!
 //! One run queue for each CPU, under its [`RQ`], always taken with
 //! `lock_irqsave`, and never two of them at once. It holds the queued fair
@@ -17,7 +17,22 @@
 //! is longer than a slice (0.7 ms), so every tick ends the slice; only where
 //! the charge happens differs from Linux. A wake-up never preempts a fair task
 //! (Decision 17): it sets `NEED_RESCHED` only when idle runs.
+//!
+//! **A task that changes its CPU** (M7 plan, Decision 6). Three facts about it
+//! are easy to mix up: whether it is runnable (`Task::state`), in whose queue
+//! it belongs (`Task::cpu`), and whether a CPU still uses its stack and its
+//! registers (`Thread::on_cpu`).
+//! - Only the lock of the queue that `Task::cpu` names lets anyone queue it
+//!   or take it out. A move is two steps, each under one lock: a
+//!   [`Transfer`] takes it away from the one queue, and its owner puts it into
+//!   the other. In between the task is runnable, but nobody else may queue it.
+//! - While `on_cpu` is set, the task stays where it is. So a wake-up during
+//!   the switch away from it queues it on the same CPU, which can only pick
+//!   it after that switch.
+//! - A running task moves itself: it leaves its queue in `schedule()`, and the
+//!   task that runs next finishes the move ([`finish_switch`]).
 
+use super::smp_selftest;
 use crate::kernel::softirq;
 use crate::kernel::task::{Task, TaskState};
 use crate::time::sched_clock;
@@ -35,7 +50,7 @@ use foundation::smp::{Ipi, PerCpu, online, send_ipi, this_cpu};
 use foundation::sync::{SpinLock, locks_held};
 use foundation::task::Thread;
 use klib::cpumask::CpuMask;
-use klib::sched::balance::{Load, select_cpu_new};
+use klib::sched::balance::{Load, select_cpu_new, select_cpu_wake};
 use klib::sched::fair::FairQueue;
 
 struct RunQueue {
@@ -49,6 +64,57 @@ struct RunQueue {
     exec_start: u64,
 }
 
+/// A runnable task on its way to the queue of another CPU: it is in no queue,
+/// and [`Task::cpu`] says that it moves. Who holds this must [`finish`] it, and
+/// nobody else may queue the task.
+///
+/// [`finish`]: Transfer::finish
+#[must_use]
+struct Transfer {
+    task: Arc<Task>,
+    to: usize,
+}
+
+impl Transfer {
+    /// Under the lock of the queue that `task` belongs to, after it has left
+    /// it. Its entity, with the lag, is in the task.
+    fn claim(task: Arc<Task>, to: usize) -> Transfer {
+        task.set_moving();
+        Transfer { task, to }
+    }
+
+    /// Queues the task on its new CPU. Call it with no run queue locked.
+    ///
+    /// # Panics
+    ///
+    /// If the task may not run there, or if a CPU still uses its registers.
+    fn finish(self) {
+        let Transfer { task, to } = self;
+        with_rq_of(to, |rq| {
+            if !task.allowed().contains(to) {
+                panic!("BUG: PID {} moves to CPU {to}, but may run on CPUs {}", task.pid, task.allowed());
+            }
+            if task.thread.on_cpu() {
+                panic!("BUG: PID {} moves to CPU {to}, but still runs on another one", task.pid);
+            }
+            rq.enqueue(task, false);
+            rq.resched_if_idle();
+        });
+    }
+}
+
+/// What [`RunQueue::try_to_wake_up`] has done.
+enum WakeUp {
+    /// Nothing: the task belongs to another queue by now.
+    Elsewhere,
+    /// Nothing: the task does not sleep.
+    Awake,
+    /// The task is runnable again, and in this queue.
+    Queued,
+    /// The task is runnable again, and must go to another CPU.
+    Moves(Transfer),
+}
+
 impl RunQueue {
     fn index_of(&self, t: &Arc<Task>) -> Option<usize> {
         self.fair.position(|q| Arc::ptr_eq(q, t))
@@ -59,9 +125,107 @@ impl RunQueue {
         let Some(se) = t.take_se() else {
             panic!("enqueue of PID {}, which is already queued", t.pid);
         };
-        t.set_cpu(self.cpu);
-        self.fair.enqueue(t, se, initial);
+        self.fair.enqueue(t.clone(), se, initial);
         self.count();
+        // Last, with `Release`: who reads this number and then takes this
+        // lock finds the task queued.
+        t.set_cpu(self.cpu);
+    }
+
+    /// Takes the `i`-th task out. It keeps its entity, with the lag.
+    fn dequeue(&mut self, i: usize) -> Arc<Task> {
+        let (t, se) = self.fair.dequeue(i);
+        t.put_se(se);
+        self.count();
+        t
+    }
+
+    /// The first half of `schedule()`: charges the running task, and takes it
+    /// out of the queue if it is no longer `Running` (`put_prev_task`,
+    /// `try_to_block_task`). With `new_mask` it gets that mask and leaves for
+    /// another CPU, in the same step: a queue never holds a task that may not
+    /// run there.
+    ///
+    /// # Panics
+    ///
+    /// If the idle task, or a task that wants to sleep, has a `new_mask`.
+    fn put_prev(&mut self, new_mask: Option<CpuMask>) -> Option<Transfer> {
+        let queued = self.charge_curr();
+        let runs = self.curr.state() == TaskState::Running;
+        if let Some(mask) = new_mask {
+            let Some(i) = queued.filter(|_| runs) else {
+                panic!("PID {} ({:?}) cannot leave CPU {}", self.curr.pid, self.curr.state(), self.cpu);
+            };
+            let t = self.dequeue(i);
+            t.set_allowed(mask);
+            let to = select_cpu_wake(self.cpu, mask.and(online()), &loads());
+            return Some(Transfer::claim(t, to));
+        }
+        if let Some(i) = queued
+            && !runs
+        {
+            self.dequeue(i);
+        }
+        None
+    }
+
+    /// The second half: picks the next task and makes it the running one
+    /// (`pick_next_task`). Returns the task that ran and the one that runs
+    /// next, or `None` if that is the same.
+    fn pick_next(&mut self) -> Option<(Arc<Task>, Arc<Task>)> {
+        // Before the look at the queue; see `NEED_RESCHED`.
+        NEED_RESCHED.of(self.cpu).store(false, Relaxed);
+        let next = match self.fair.pick().and_then(|i| self.fair.get(i)) {
+            Some((t, _)) => t.clone(),
+            None => self.idle.clone(),
+        };
+        if Arc::ptr_eq(&next, &self.curr) {
+            return None;
+        }
+        let prev = core::mem::replace(&mut self.curr, next.clone());
+        Some((prev, next))
+    }
+
+    /// Wakes `t`, which belonged to this queue a moment ago, if it is
+    /// `Interruptible` (the part of `try_to_wake_up` under a lock).
+    fn try_to_wake_up(&mut self, t: &Arc<Task>) -> WakeUp {
+        if t.cpu() != Some(self.cpu) {
+            return WakeUp::Elsewhere;
+        }
+        if t.state() != TaskState::Interruptible {
+            return WakeUp::Awake;
+        }
+        t.set_state(TaskState::Running);
+        if self.index_of(t).is_some() {
+            // It has not left the queue yet, so it is the running task, and
+            // `schedule()` will find it `Running`.
+            return WakeUp::Queued;
+        }
+        // While this CPU saves its registers, no other CPU may run it (Linux
+        // waits for the end of that, `core.c:4414`). With `false` come the
+        // saved registers.
+        let to = if t.thread.on_cpu() {
+            self.cpu
+        } else {
+            select_cpu_wake(self.cpu, t.allowed().and(online()), &loads())
+        };
+        if to != self.cpu {
+            return WakeUp::Moves(Transfer::claim(t.clone(), to));
+        }
+        self.enqueue(t.clone(), false);
+        self.resched_if_idle();
+        WakeUp::Queued
+    }
+
+    /// For the self-tests, each time the lock is given back: every task in
+    /// this queue belongs here, and may run here.
+    fn check(&self) {
+        for (t, _) in (0..self.fair.len()).filter_map(|i| self.fair.get(i)) {
+            if t.cpu() != Some(self.cpu) || !t.allowed().contains(self.cpu) {
+                let (cpu, mask) = (t.cpu(), t.allowed());
+                panic!("BUG: PID {} is queued on CPU {}: it belongs to {cpu:?}, mask {mask}", t.pid, self.cpu);
+            }
+        }
     }
 
     /// Charges the running task for the time since `exec_start`
@@ -101,6 +265,10 @@ static NR_QUEUED: PerCpu<AtomicU32> = per_cpu!(AtomicU32::new(0));
 /// `schedule()` clears it under its `RQ`, before it looks at the queue: so
 /// what it clears is never about a task that it does not see.
 static NEED_RESCHED: PerCpu<AtomicBool> = per_cpu!(AtomicBool::new(false));
+/// The task that has just left each CPU for another one, until its registers
+/// are saved. Only that CPU uses it, with IRQs masked: `schedule()` fills it,
+/// [`finish_switch`] empties it. A leaf lock.
+static LEAVING: PerCpu<SpinLock<Option<Transfer>>> = per_cpu!(SpinLock::new(None));
 
 /// Runs `f` on this CPU's run queue, under its `RQ` with IRQs masked.
 ///
@@ -108,8 +276,8 @@ static NEED_RESCHED: PerCpu<AtomicBool> = per_cpu!(AtomicBool::new(false));
 ///
 /// Before [`sched_init`].
 fn with_rq<R>(f: impl FnOnce(&mut RunQueue) -> R) -> R {
-    // The task cannot change its CPU between the two: only `schedule()`
-    // moves it.
+    // The task cannot change its CPU between the two: a running task only
+    // moves in `schedule()`.
     with_rq_of(this_cpu(), f)
 }
 
@@ -123,7 +291,11 @@ fn with_rq_of<R>(cpu: usize, f: impl FnOnce(&mut RunQueue) -> R) -> R {
     let Some(rq) = guard.as_mut() else {
         panic!("scheduler used on CPU {cpu} before sched_init");
     };
-    f(rq)
+    let r = f(rq);
+    if cfg!(feature = "test-smp") {
+        rq.check();
+    }
+    r
 }
 
 /// Makes the boot thread this CPU's idle task and installs its run queue
@@ -215,6 +387,12 @@ pub fn cond_resched() {
 /// `schedule_debug`): on several CPUs this would end in a deadlock without a
 /// word.
 pub fn schedule() {
+    __schedule(None)
+}
+
+/// [`schedule`]; with `new_mask`, the running task gets this CPU mask and goes
+/// to another CPU, because it may not stay on this one.
+fn __schedule(new_mask: Option<CpuMask>) {
     let held = locks_held();
     if held != 0 {
         let s = if held == 1 { "" } else { "s" };
@@ -222,49 +400,87 @@ pub fn schedule() {
     }
     let flags = local_irq_save();
     softirq::run_pending();
-    let mut guard = RQ.this().lock_irqsave();
-    let Some(rq) = guard.as_mut() else {
-        panic!("schedule before sched_init");
-    };
-    NEED_RESCHED.this().store(false, Relaxed);
-    if let Some(i) = rq.charge_curr()
-        && rq.curr.state() != TaskState::Running
-    {
-        let (t, se) = rq.fair.dequeue(i);
-        t.put_se(se);
-        rq.count();
-    }
-    let next = match rq.fair.pick().and_then(|i| rq.fair.get(i)) {
-        Some((t, _)) => t.clone(),
-        None => rq.idle.clone(),
-    };
-    if Arc::ptr_eq(&next, &rq.curr) {
-        drop(guard);
+    let (leaving, picked) = with_rq(|rq| (rq.put_prev(new_mask), rq.pick_next()));
+    let Some((prev, next)) = picked else {
         local_irq_restore(flags);
         return;
+    };
+    if leaving.is_some() {
+        // Its registers are still in use. `finish_switch` goes on with it.
+        *LEAVING.this().lock() = leaving;
     }
-    let thread = next.thread.clone();
-    let next_task = next.clone();
-    let prev = core::mem::replace(&mut rq.curr, next);
-    drop(guard);
+    if cfg!(feature = "test-smp") {
+        smp_selftest::in_switch(&prev, &next);
+    }
     // No `Arc` may stay on this stack across the switch: a task that never
     // runs again would keep it for good. `foundation` keeps this thread
     // alive until the next one has switched away from it.
     drop(prev);
+    let thread = next.thread.clone();
     // The next task's address space, or the kernel's own low table for a
     // kernel thread (`context_switch` → `switch_mm_irqs_off`), after the
     // `RQ` guard is gone: the order is the `mm` slot, the space, then the
     // loaded table.
-    let mm = next_task.mm.lock().clone();
+    let mm = next.mm.lock().clone();
     match &mm {
         Some(mm) => mm.lock().activate(),
         None => activate_kernel_table(),
     }
     // The task's own slot keeps the space alive.
     drop(mm);
-    drop(next_task);
+    drop(next);
     foundation::task::switch_to(thread);
+    // This may be another CPU than before.
     local_irq_restore(flags);
+}
+
+/// The end of every task switch (`KernelHooks::finish_switch`), on the stack
+/// of the task that runs now, with IRQs masked: the registers of the one
+/// before it are saved. If that one leaves this CPU, it can go on now.
+pub fn finish_switch() {
+    let leaving = LEAVING.this().lock().take();
+    if let Some(transfer) = leaving {
+        transfer.finish();
+    }
+}
+
+/// Gives the running task a new CPU mask (Linux `__set_cpus_allowed_ptr` for
+/// `current`, `core.c:3207`). If this CPU is not in it, the task moves: one
+/// switch away from it, and it comes back on a CPU of `mask`. No signal ends
+/// that. Only the task itself may take a CPU out of its mask.
+///
+/// # Panics
+///
+/// If no CPU of `mask` is online, or on the idle task.
+pub fn set_cpus_allowed_current(mask: CpuMask) {
+    assert!(!mask.and(online()).is_empty(), "set_cpus_allowed_current: no CPU of {mask} is online");
+    let stays = with_rq(|rq| {
+        let stays = mask.contains(rq.cpu);
+        if stays {
+            rq.curr.set_allowed(mask);
+        }
+        stays
+    });
+    if !stays {
+        __schedule(Some(mask));
+    }
+    let cpu = this_cpu();
+    assert!(mask.contains(cpu), "BUG: a task that may run on CPUs {mask} came back on CPU {cpu}");
+}
+
+/// How many tasks are on their way from a running CPU to another one. For the
+/// self-tests.
+pub fn moves_left() -> usize {
+    LEAVING.iter().filter(|leaving| leaving.lock_irqsave().is_some()).count()
+}
+
+/// In how many places `t` is queued. For the self-tests: it takes the lock of
+/// one queue after the other.
+pub fn times_queued(t: &Arc<Task>) -> usize {
+    let on = |rq: &mut RunQueue| {
+        (0..rq.fair.len()).filter_map(|i| rq.fair.get(i)).filter(|(q, _)| Arc::ptr_eq(q, t)).count()
+    };
+    online().iter().map(|cpu| with_rq_of(cpu, on)).sum()
 }
 
 /// `sched_yield()` (`do_sched_yield`, `syscalls.c:1335-1363`, and
@@ -281,8 +497,9 @@ pub fn sys_sched_yield() -> i64 {
     0
 }
 
-/// How many tasks each CPU has. Read without a lock, so it is a hint.
-fn loads() -> Load {
+/// How many tasks each CPU has. Read without a lock, so it is a hint: a wrong
+/// one costs time, and nothing else.
+pub fn loads() -> Load {
     core::array::from_fn(|cpu| NR_QUEUED.of(cpu).load(Relaxed))
 }
 
@@ -302,26 +519,32 @@ pub fn wake_up_new_task(t: Arc<Task>) {
     })
 }
 
-/// Wakes `t` if it is `Interruptible` (Linux `wake_up_process`): it
-/// becomes `Running` and, unless it never left the queue, is queued again
-/// with its lag. Returns whether it was asleep.
+/// Wakes `t` if it is `Interruptible` (Linux `wake_up_process` →
+/// `try_to_wake_up`): it becomes `Running` and, unless it never left the
+/// queue, is queued again with its lag, on the CPU that
+/// [`select_cpu_wake`] chooses. Returns whether it was asleep.
 pub fn wake_up_process(t: &Arc<Task>) -> bool {
-    // The caller has made a condition true. Before this looks at the state:
-    // see `Task::set_state_mb` (`smp_mb__after_spinlock` in Linux).
+    // The caller has made a condition true. Before this looks at the task:
+    // see `Task::set_state_mb` (`smp_mb__after_spinlock` in Linux). If the
+    // sleeper has missed the condition, this now sees its last state, and
+    // also the CPU where it ran then: no older `cpu`, and no old move.
     fence(SeqCst);
-    // It moves, so it is awake already.
-    let Some(cpu) = t.cpu() else { return false };
-    with_rq_of(cpu, |rq| {
-        if t.state() != TaskState::Interruptible {
-            return false;
+    loop {
+        // It moves, so it is awake already, and its mover queues it.
+        let Some(cpu) = t.cpu() else { return false };
+        match with_rq_of(cpu, |rq| rq.try_to_wake_up(t)) {
+            WakeUp::Elsewhere => {}
+            WakeUp::Awake => return false,
+            WakeUp::Queued => return true,
+            WakeUp::Moves(transfer) => {
+                if cfg!(feature = "test-smp") {
+                    smp_selftest::in_move(&transfer.task);
+                }
+                transfer.finish();
+                return true;
+            }
         }
-        t.set_state(TaskState::Running);
-        if rq.index_of(t).is_none() {
-            rq.enqueue(t.clone(), false);
-        }
-        rq.resched_if_idle();
-        true
-    })
+    }
 }
 
 /// Sets the running task's state (Linux `set_current_state`), with the full

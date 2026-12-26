@@ -5,6 +5,7 @@
 pub mod core;
 pub mod idle;
 pub mod selftest;
+pub mod smp_selftest;
 pub mod wait;
 
 use self::core::{current, wake_up_new_task};
@@ -25,8 +26,7 @@ pub fn kernel_thread(f: fn(usize), arg: usize, comm: &str, parent: Pid) -> Resul
 }
 
 /// As [`kernel_thread`], but the new thread may run on the CPUs of `cpus`
-/// (Linux `kthread_create_on_cpu` and `kthread_bind_mask`). Until M7's Task 7
-/// a thread on another CPU than the boot CPU must neither sleep nor end.
+/// (Linux `kthread_create_on_cpu` and `kthread_bind_mask`).
 ///
 /// # Panics
 ///

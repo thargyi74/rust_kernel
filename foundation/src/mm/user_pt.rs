@@ -16,7 +16,7 @@ use crate::irq::{local_irq_restore, local_irq_save};
 use crate::mm::kernel_pt::kernel_slot_entry;
 use crate::mm::{alloc_pages, free_page_at, kernel_roots};
 use crate::per_cpu;
-use crate::smp::PerCpu;
+use crate::smp::{PerCpu, this_cpu};
 use core::sync::atomic::{
     AtomicU64,
     Ordering::{Relaxed, Release},
@@ -309,8 +309,15 @@ impl UserPageTable {
     }
 
     /// Loads this table into `TTBR0` (Linux `cpu_switch_mm`).
+    ///
+    /// # Panics
+    ///
+    /// On another CPU than CPU 0, until the rules for a table that two CPUs
+    /// use are there and tested (M7 plan, Task 11): `Drop` looks at this CPU
+    /// only, and a page is flushed from this CPU's TLB only.
     pub fn activate(&self) {
         let flags = local_irq_save();
+        assert_eq!(this_cpu(), 0, "a user page table on another CPU than CPU 0");
         let (loaded, l0) = (LOADED.this(), self.l0.as_u64());
         // Already loaded: its TLB entries are its own (Linux's
         // `switch_mm_irqs_off` does nothing when `prev == next`).

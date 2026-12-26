@@ -5,9 +5,10 @@ use crate::drivers::firmware::psci::psci_dt_init;
 use crate::drivers::tty::tty_io::{start_ttyd, tty_init};
 use crate::kernel::entry::exit_to_user_mode_loop;
 use crate::kernel::irq::irq_selftest;
-use crate::kernel::sched::core::{current, sched_init};
+use crate::kernel::sched::core::{current, finish_switch, sched_init};
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
+use crate::kernel::sched::smp_selftest::smp_sched_selftest;
 use crate::fs::exec::kernel_execve;
 use crate::fs::open::filp_open;
 use crate::fs::selftest::path_walk_selftest;
@@ -176,6 +177,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
         page_fault: handle_mm_fault,
         user_fault: force_sig_fault,
         exit_to_user: exit_to_user_mode_loop,
+        finish_switch,
     });
     rest_init()
 }
@@ -228,6 +230,9 @@ fn kernel_init(_: usize) {
     }
     if online().count() > 1 {
         smp_selftest();
+    }
+    if cfg!(feature = "test-smp") {
+        smp_sched_selftest();
     }
     #[cfg(feature = "test-smp-late")]
     crate::kernel::smp::late::check();

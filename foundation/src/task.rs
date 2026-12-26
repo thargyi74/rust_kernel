@@ -18,6 +18,12 @@
 //! `switch_to` and `schedule_tail` write them, with IRQs masked, so plain
 //! loads and stores are enough. Before a CPU starts, the boot CPU puts its
 //! idle thread into its `CURRENT` ([`set_idle`]).
+//!
+//! A thread may run on one CPU after the other. `on_cpu` says whether one
+//! still uses its stack and its registers: [`switch_to`] sets it, and panics
+//! if it is set already; the next thread clears it, once the switch is over
+//! (Linux `prepare_task` and `finish_task`, `core.c:5088-5113`). So a mistake
+//! of the scheduler is a panic, and never two CPUs on one stack.
 
 use crate::arch::{self, CpuContext, PtRegs};
 use crate::mm::kstack::KernelStack;
@@ -26,7 +32,10 @@ use crate::smp::PerCpu;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use klib::arch::aarch64::fpsimd::FpState;
 use klib::arch::aarch64::signal::user_pstate;
 
@@ -57,28 +66,43 @@ pub struct Thread {
     /// kept. A kernel thread never touches them, so a switch to or from one
     /// leaves them alone. Set by the thread itself or before it runs.
     user: AtomicBool,
+    /// A CPU runs the thread, or has not saved its registers yet. Set by the
+    /// switch to it, cleared after the switch away from it. The boot thread
+    /// and the idle threads start with it: they never wait for a first switch.
+    on_cpu: AtomicBool,
 }
 
 // SAFETY: the only shared state behind `&Thread` that is not atomic is
 // `context` and `fp`. Only `switch_to` touches them, through raw pointers:
 // it writes the running thread's and reads the next one's, with IRQs masked.
-// Until M7's Task 7 a thread runs only on the CPU whose queue it was first
-// put into, so no two CPUs do that with one thread. The CPU that made it
-// wrote its first values before it queued it there, under the queue's lock.
-// `KernelStack` and `Stack::Boot` hold only addresses and the stack's pages,
-// which `&Thread` methods only read.
+// It touches them only between the swap that sets `on_cpu` and the store that
+// clears it. One CPU at a time gets through that swap, and it sees what the
+// CPU before it has saved: `Acquire` in the swap, `Release` in the store. The
+// first values are written before the thread is an `Arc`, so before another
+// CPU can know it. `KernelStack` and `Stack::Boot` hold only addresses and
+// the stack's pages, which `&Thread` methods only read.
 unsafe impl Sync for Thread {}
 
 impl Thread {
-    /// A thread with no user half.
+    /// A thread with no user half, that does not run. An idle thread runs from
+    /// the start: its CPU starts on it, and it has no saved registers.
     fn new(stack: Stack, context: CpuContext) -> Thread {
+        let runs = !matches!(stack, Stack::Kernel(_));
         Thread {
             stack,
             context: UnsafeCell::new(context),
             tls: AtomicU64::new(0),
             fp: UnsafeCell::new(FpState::ZERO),
             user: AtomicBool::new(false),
+            on_cpu: AtomicBool::new(runs),
         }
+    }
+
+    /// Whether a CPU still uses the thread's stack and registers (Linux
+    /// `task_struct::on_cpu`). `Acquire`: after a `false`, this CPU sees all
+    /// that the other one has saved.
+    pub fn on_cpu(&self) -> bool {
+        self.on_cpu.load(Acquire)
     }
 
     /// The stack as `(bottom, top)`.
@@ -123,8 +147,8 @@ pub fn init_idle() {
 
 /// The idle thread of a CPU that is about to start (Linux `fork_idle`): a
 /// kernel stack, and no saved registers, because `foundation::smp::cpu_up`
-/// starts the CPU on it. It is only for `cpu_up`: [`switch_to`] must not get
-/// it before that CPU has run it. `None` if no kernel stack is left.
+/// starts the CPU on it. It is only for `cpu_up`: [`switch_to`] panics for it
+/// until that CPU has run it. `None` if no kernel stack is left.
 pub fn idle_thread() -> Option<Arc<Thread>> {
     Some(Arc::new(Thread::new(Stack::Idle(KernelStack::new()?), CpuContext::zero())))
 }
@@ -231,8 +255,8 @@ extern "C" fn kernel_thread_start(f: usize, arg: usize) {
 /// # Panics
 ///
 /// If IRQs are not masked, if it runs on the IRQ stack (from an interrupt
-/// handler; Linux's `schedule_debug` → `__schedule_bug`), or before
-/// [`init_idle`].
+/// handler; Linux's `schedule_debug` → `__schedule_bug`), before
+/// [`init_idle`], or if another CPU still uses `next`.
 pub fn switch_to(next: Arc<Thread>) {
     if !arch::irqs_disabled() {
         panic!("switch_to with IRQs on");
@@ -260,6 +284,12 @@ pub fn switch_to(next: Arc<Thread>) {
     // SAFETY: `CURRENT`'s count keeps `prev` alive, and the count just
     // taken from `next` keeps `next` alive.
     let (prev_t, next_t) = unsafe { (&*prev, &*next) };
+    // Before anything else of `next` is read (Linux `prepare_task`). From here
+    // on it is this CPU's. Acquire: with it come the registers that the last
+    // CPU has saved.
+    if next_t.on_cpu.swap(true, Acquire) {
+        panic!("BUG: switch_to: another CPU still uses the next thread");
+    }
     if prev_t.user.load(Relaxed) {
         // SAFETY: IRQs are masked, and `prev` is this CPU's running
         // thread, so nothing else uses its `fp`: it is read only when a
@@ -267,34 +297,34 @@ pub fn switch_to(next: Arc<Thread>) {
         unsafe { arch::fpsimd_save_state(prev_t.fp.get()) };
     }
     if next_t.user.load(Relaxed) {
-        // SAFETY: as above, and `next` is not running: only a switch away
-        // from it writes its `fp`. The kernel keeps nothing in the
-        // registers, and `prev`'s values were just saved, if it has any.
+        // SAFETY: as above, and `next` does not run: the swap has made it
+        // this CPU's. The kernel keeps nothing in the registers, and `prev`'s
+        // values were just saved, if it has any.
         unsafe { arch::fpsimd_load_state(next_t.fp.get()) };
     }
     prev_t.tls.store(arch::tls_thread_switch(next_t.tls.load(Relaxed)), Relaxed);
     LAST.this().store(prev, Relaxed);
     CURRENT.this().store(next.cast_mut(), Relaxed);
     // SAFETY: IRQs are masked (checked above). `prev` is this CPU's running
-    // thread, and no thread changes its CPU (see `Sync`), so only this
-    // switch writes its context, and nothing reads it until a switch loads
-    // it again. Its saved `sp` lies on its own stack, which no other code
-    // uses while it is stopped: not the IRQ stack (checked above), and no
-    // other thread runs on it. `next` is not running (it is not `prev`), so
-    // its context was saved by an earlier switch or made by `kernel_thread`,
-    // and its stack stays mapped while its `Thread` lives, which `CURRENT`
-    // now ensures. This crate does not check yet that `next` does not run on
-    // another CPU, and is no idle thread that has never run (its registers
-    // are all 0): the scheduler ensures it, with one queue for each task and
-    // idle threads in none. M7's Task 7 adds the check (`on_cpu`).
+    // thread, and its `on_cpu` is set until `finish_task_switch`, so only
+    // this switch writes its context, and no CPU reads it before that. Its
+    // saved `sp` lies on its own stack, which no other code uses while it is
+    // stopped: not the IRQ stack (checked above), and no other thread runs on
+    // it. `next` did not run on any CPU (the swap), so its context was saved
+    // by an earlier switch, or made by `kernel_thread` or `fork_thread`; an
+    // idle thread that has never run has none, but has `on_cpu` set. Its
+    // stack stays mapped while its `Thread` lives, which `CURRENT` now
+    // ensures.
     unsafe { arch::cpu_switch_to(prev_t.context.get(), next_t.context.get()) };
     finish_task_switch();
 }
 
-/// Drops the thread that switched away to get here (Linux
-/// `finish_task_switch` → `put_task_struct_rcu_user`). Its registers are
-/// saved by now, so its stack may go with it. The slot is this CPU's now,
-/// which need not be the CPU where this thread once stopped.
+/// Lets go of the thread that switched away to get here (Linux
+/// `finish_task_switch` → `finish_task`, `put_task_struct_rcu_user`). Its
+/// registers are saved by now, so another CPU may run it, and if this was the
+/// last count of it, its stack goes with it. The slot is this CPU's now,
+/// which need not be the CPU where this thread once stopped. Then the kernel
+/// does its part.
 fn finish_task_switch() {
     let slot = LAST.this();
     let last = slot.load(Relaxed);
@@ -302,8 +332,13 @@ fn finish_task_switch() {
     if !last.is_null() {
         // SAFETY: `last` is the count that `CURRENT` held for the thread
         // that switched away; `switch_to` moved it here, unchanged.
-        drop(unsafe { Arc::from_raw(last) });
+        let last = unsafe { Arc::from_raw(last) };
+        // The last use of its stack and its registers was before this.
+        // Release: who sees `false` sees them saved.
+        last.on_cpu.store(false, Release);
+        drop(last);
     }
+    crate::user::finish_switch();
 }
 
 /// A new thread's first Rust code, from `ret_from_fork` (Linux

@@ -32,6 +32,10 @@ pub struct KernelHooks {
     /// deliver signals. It is called on the task's own stack, with all of
     /// DAIF masked, and returns with DAIF masked.
     pub exit_to_user: fn(),
+    /// The last thing of every thread switch, on the stack of the thread that
+    /// runs now, with IRQs masked: the registers of the one before it are
+    /// saved, so another CPU may run that one. It must not switch.
+    pub finish_switch: fn(),
 }
 
 static HOOKS: SpinLock<Option<KernelHooks>> = SpinLock::new(None);
@@ -86,6 +90,14 @@ pub(crate) fn user_fault(fault: UserFault) {
 pub(crate) fn exit_to_user() {
     if let Some(h) = hooks() {
         (h.exit_to_user)();
+    }
+}
+
+/// The kernel's part of the end of a thread switch; nothing without hooks (the
+/// boot's switch self-test runs before them).
+pub(crate) fn finish_switch() {
+    if let Some(h) = hooks() {
+        (h.finish_switch)();
     }
 }
 
