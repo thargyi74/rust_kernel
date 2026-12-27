@@ -8,13 +8,16 @@
 //! (`kernel/entry/common.c:42-55`). User memory is read and written through
 //! `crate::uaccess`.
 
-use crate::sync::SpinLock;
 use core::fmt;
+use core::ptr;
+use core::sync::atomic::{
+    AtomicPtr,
+    Ordering::{Acquire, Release},
+};
 use klib::mm::vma::FaultAccess;
 use klib::uapi::errno::ENOSYS;
 
 /// The kernel functions that the exception code calls.
-#[derive(Clone, Copy)]
 pub struct KernelHooks {
     /// A system call: the number (`x8`) and the six argument registers
     /// (`x0`–`x5`); the result goes to `x0`. It may rewrite the caller's
@@ -38,24 +41,28 @@ pub struct KernelHooks {
     pub finish_switch: fn(),
 }
 
-static HOOKS: SpinLock<Option<KernelHooks>> = SpinLock::new(None);
+/// The kernel's hooks, or null before [`set_kernel_hooks`]. Every CPU reads this
+/// at each system call and each thread switch, so there is no lock: it is
+/// written once (Linux keeps such data in `__ro_after_init`).
+static HOOKS: AtomicPtr<KernelHooks> = AtomicPtr::new(ptr::null_mut());
 
 /// Installs the kernel's hooks. The kernel does this once, at boot, before
-/// any process runs.
+/// any process runs and before another CPU starts.
 ///
 /// # Panics
 ///
 /// On a second call.
-pub fn set_kernel_hooks(h: KernelHooks) {
-    let mut hooks = HOOKS.lock();
-    if hooks.is_some() {
+pub fn set_kernel_hooks(h: &'static KernelHooks) {
+    if hooks().is_some() {
         panic!("set_kernel_hooks called twice");
     }
-    *hooks = Some(h);
+    HOOKS.store(ptr::from_ref(h).cast_mut(), Release);
 }
 
-fn hooks() -> Option<KernelHooks> {
-    *HOOKS.lock()
+fn hooks() -> Option<&'static KernelHooks> {
+    // SAFETY: the pointer is null, or `set_kernel_hooks` made it from a
+    // `&'static KernelHooks`: valid for good, and nobody writes through it.
+    unsafe { HOOKS.load(Acquire).as_ref() }
 }
 
 /// Runs a system call; without hooks it is unknown (`sys_ni_syscall`).

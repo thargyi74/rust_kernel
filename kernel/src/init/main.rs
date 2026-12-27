@@ -54,6 +54,14 @@ const DEFAULT_INIT: &[u8] = b"/init";
 static BOOT_PARAMS: SpinLock<Option<BootParams>> = SpinLock::new(None);
 /// The machine's CPUs, from `start_kernel` to `kernel_init`.
 static POSSIBLE_CPUS: SpinLock<Option<CpuList>> = SpinLock::new(None);
+/// How the exception code reaches the kernel (M4 plan, Decision 10).
+static KERNEL_HOOKS: KernelHooks = KernelHooks {
+    syscall: invoke_syscall,
+    page_fault: handle_mm_fault,
+    user_fault: force_sig_fault,
+    exit_to_user: exit_to_user_mode_loop,
+    finish_switch,
+};
 
 /// The first generic kernel function, called once by the architecture's boot
 /// code (Linux: `start_kernel()`, reached from `__primary_switched`).
@@ -171,14 +179,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
     *BOOT_PARAMS.lock() = Some(params);
     *POSSIBLE_CPUS.lock() = Some(possible_cpus(&fdt, boot_mpidr()));
     sched_init();
-    // How the exception code reaches the kernel (M4 plan, Decision 10).
-    set_kernel_hooks(KernelHooks {
-        syscall: invoke_syscall,
-        page_fault: handle_mm_fault,
-        user_fault: force_sig_fault,
-        exit_to_user: exit_to_user_mode_loop,
-        finish_switch,
-    });
+    set_kernel_hooks(&KERNEL_HOOKS);
     rest_init()
 }
 
