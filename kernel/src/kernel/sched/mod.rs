@@ -6,6 +6,7 @@ pub mod core;
 pub mod idle;
 pub mod selftest;
 pub mod smp_selftest;
+pub mod syscalls;
 pub mod wait;
 
 use self::core::{current, wake_up_new_task};

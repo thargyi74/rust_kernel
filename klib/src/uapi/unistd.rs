@@ -45,6 +45,10 @@ pub const NR_EXIT_GROUP: u64 = 94;
 pub const NR_SET_TID_ADDRESS: u64 = 96;
 /// `nanosleep(rqtp, rmtp)` (`syscall.tbl:130`).
 pub const NR_NANOSLEEP: u64 = 101;
+/// `sched_setaffinity(pid, len, mask)` (`syscall.tbl:157`).
+pub const NR_SCHED_SETAFFINITY: u64 = 122;
+/// `sched_getaffinity(pid, len, mask)` (`syscall.tbl:158`).
+pub const NR_SCHED_GETAFFINITY: u64 = 123;
 /// `sched_yield()` (`syscall.tbl:159`).
 pub const NR_SCHED_YIELD: u64 = 124;
 /// `kill(pid, sig)` (`syscall.tbl:165`).
@@ -71,6 +75,8 @@ pub const NR_GETSID: u64 = 156;
 pub const NR_SETSID: u64 = 157;
 /// `uname(name)` (`syscall.tbl:197`).
 pub const NR_UNAME: u64 = 160;
+/// `getcpu(cpu, node, unused)` (`syscall.tbl:206`).
+pub const NR_GETCPU: u64 = 168;
 /// `getpid()` (`syscall.tbl:213`).
 pub const NR_GETPID: u64 = 172;
 /// `getppid()` (`syscall.tbl:214`).

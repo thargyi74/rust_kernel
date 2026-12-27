@@ -3,7 +3,8 @@
 //! answer A). `/init` starts `spin 1` and `spin 2` together. Each runs
 //! `ROUNDS` rounds; a round fills `x19`-`x28` and `TPIDR_EL0` with values
 //! that name the process, spins long enough for the tick to switch it out
-//! and back several times, and checks that every value is still there.
+//! and back several times, and checks that every value is still there. Both
+//! stay on CPU 0: on two CPUs nothing would switch them out.
 //! Linux counterpart: none (the kernel's `tools/testing/selftests` has
 //! similar checks).
 #![no_std]
@@ -32,6 +33,10 @@ fn main(args: &sys::Args) -> i32 {
             return 1;
         }
     };
+    if sys::sched_setaffinity(1) != 0 {
+        Line::new().push(b"spin ").num(id).push(b": FAIL: no CPU 0\n").print();
+        return 1;
+    }
     for round in 1..=ROUNDS {
         if sys::check_registers(id, ITERATIONS) != 0 {
             Line::new().push(b"spin ").num(id).push(b": FAIL round ").num(round).push(b"\n").print();

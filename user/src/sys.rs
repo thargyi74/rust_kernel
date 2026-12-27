@@ -24,7 +24,8 @@ use core::sync::atomic::AtomicU32;
 /// `sync`, `set_tid_address`, `uname` and `getuid` at `:38`, `:91`, `:85`,
 /// `:105`, `:123`, `:197`, `:215`; `ioctl`,
 /// `ppoll` and `nanosleep` at `:42`, `:95`, `:130`; `setpgid`, `getpgid`,
-/// `getsid` and `setsid` at `:191-194`).
+/// `getsid` and `setsid` at `:191-194`; `sched_setaffinity`,
+/// `sched_getaffinity` and `getcpu` at `:157-158`, `:206`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_FCNTL: u64 = 25;
@@ -47,6 +48,8 @@ const NR_EXIT: u64 = 93;
 const NR_EXIT_GROUP: u64 = 94;
 pub const NR_SET_TID_ADDRESS: u64 = 96;
 const NR_NANOSLEEP: u64 = 101;
+pub const NR_SCHED_SETAFFINITY: u64 = 122;
+pub const NR_SCHED_GETAFFINITY: u64 = 123;
 const NR_SCHED_YIELD: u64 = 124;
 pub const NR_KILL: u64 = 129;
 const NR_TKILL: u64 = 130;
@@ -60,6 +63,7 @@ const NR_GETPGID: u64 = 155;
 const NR_GETSID: u64 = 156;
 const NR_SETSID: u64 = 157;
 const NR_UNAME: u64 = 160;
+pub const NR_GETCPU: u64 = 168;
 pub const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
 /// The first of `getuid`, `geteuid`, `getgid` and `getegid`.
@@ -509,6 +513,28 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32, arg: u64) -> i64 {
 /// `sched_yield()`: gives up the rest of the time slice; 0.
 pub fn sched_yield() -> i64 {
     syscall6(NR_SCHED_YIELD, [0; 6])
+}
+
+/// `sched_setaffinity(0, 8, &mask)`: from now on this program runs only on the
+/// CPUs whose bits are set. 0, or a negative errno.
+pub fn sched_setaffinity(mask: u64) -> i64 {
+    syscall3(NR_SCHED_SETAFFINITY, 0, 8, (&raw const mask) as u64)
+}
+
+/// `sched_getaffinity(0, 8, &mask)`: the CPUs that this program may use; 0 if
+/// the call does not give 8 bytes.
+pub fn sched_getaffinity() -> u64 {
+    let mut mask = 0u64;
+    let len = syscall3(NR_SCHED_GETAFFINITY, 0, 8, (&raw mut mask) as u64);
+    if len == 8 { mask } else { 0 }
+}
+
+/// `getcpu(&cpu, NULL, NULL)`: the CPU that runs this program, or a negative
+/// errno.
+pub fn getcpu() -> i64 {
+    let mut cpu = -1i32;
+    let error = syscall3(NR_GETCPU, (&raw mut cpu) as u64, 0, 0);
+    if error == 0 { i64::from(cpu) } else { error }
 }
 
 /// `getpid()`.

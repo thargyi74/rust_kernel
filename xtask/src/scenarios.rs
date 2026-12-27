@@ -225,6 +225,8 @@ pub const SCENARIOS: &[Scenario] = &[
                 // A task at EL0 is switched out on the tick (Decision 6).
                 "forktest: a spinning child preempted its parent OK",
                 "forktest: 1800 short arguments arrive whole OK",
+                // The CPUs of a process (M7 plan, Task 10).
+                "forktest: sched_setaffinity, sched_getaffinity and getcpu OK",
                 "init: forktest[",
                 "] exited with code 0",
                 // Files (M5): openat, read, close and dup3.

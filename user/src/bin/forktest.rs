@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Processes from user space: `fork`, `wait4`, `getpid`, `getppid` and
 //! `execve`, and the errors Linux gives for them (M4 plan, Tasks 15-16);
-//! `sched_yield` and preemption at EL0 (Task 18). Each step
+//! `sched_yield` and preemption at EL0 (Task 18); `sched_setaffinity`,
+//! `sched_getaffinity` and `getcpu` (M7 plan, Task 10). Each step
 //! prints `forktest: <what> OK`, or `forktest: FAIL step N` and returns N.
 //! With `argv[1] == "quiet"` it prints only failures; with
 //! `argv[1] == "exit"` it exits 0 at once (step 13 execs it so in quiet
-//! mode), and with `argv[1] == "letters"` it only checks step 15's
-//! arguments. Linux counterpart: none (the kernel's
+//! mode), with `argv[1] == "letters"` it only checks step 15's
+//! arguments, and with `argv[1] == "cpu-0"` that it is held on CPU 0 (step
+//! 16). Linux counterpart: none (the kernel's
 //! `tools/testing/selftests` has similar checks).
 #![no_std]
 #![no_main]
@@ -17,6 +19,7 @@
 mod sys;
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use sys::{EPERM, ESRCH, NR_GETCPU, NR_SCHED_GETAFFINITY, NR_SCHED_SETAFFINITY, syscall3};
 
 /// `EINVAL`, `ECHILD`, `EFAULT`, `ENOENT`, `ENOEXEC`, `E2BIG`
 /// (`errno-base.h:26`, `:14`, `:18`, `:6`, `:12`, `:11`) and
@@ -54,6 +57,15 @@ static LETTERS: [[u8; 2]; 26] = {
 
 /// `CLONE_VM` (`uapi/linux/sched.h:11`): refused without `CLONE_VFORK`.
 const CLONE_VM: u64 = 0x100;
+
+/// The CPUs that the kernel lets programs use (`USER_CPUS` in
+/// `kernel/src/kernel/sched/syscalls.rs`), also on a machine with more.
+const USER_CPUS: u64 = 1;
+/// A PID that no process has.
+const NO_PID: u64 = 999_999;
+/// Step 16's masks: one for the kernel to read, one for it to write.
+static CPU_0: u64 = 1;
+static GOT: AtomicU64 = AtomicU64::new(0);
 
 /// How long step 14's parent and child each spin, in counter time.
 const PREEMPT_SPIN_MS: u64 = 40;
@@ -124,6 +136,7 @@ fn main(args: &sys::Args) -> i32 {
         Some(b"quiet") => LOUD.store(0, Relaxed),
         Some(b"exit") => return 0,
         Some(b"letters") => return i32::from(!letters_arrived(args)),
+        Some(b"cpu-0") => return i32::from(!held_on_cpu_0()),
         _ => {}
     }
     match run() {
@@ -135,6 +148,11 @@ fn main(args: &sys::Args) -> i32 {
 /// Whether the arguments after `letters` are the ones step 15 passes.
 fn letters_arrived(args: &sys::Args) -> bool {
     args.argc() == 2 + LETTER_ARGS && (0..LETTER_ARGS).all(|i| args.arg(2 + i) == Some(&LETTERS[i % 26][..1]))
+}
+
+/// Whether this process may run on CPU 0 only, and does.
+fn held_on_cpu_0() -> bool {
+    sys::sched_getaffinity() == 1 && sys::getcpu() == 0
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -260,7 +278,9 @@ fn run() -> Result<(), u8> {
     // 14: preemption at EL0. While a child spins, the parent spins too and
     // reads the counter in a loop; a gap of half a tick or more between
     // two reads means it was switched out. Without preemption on the way
-    // back to EL0, the child runs only once the parent waits.
+    // back to EL0, the child runs only once the parent waits. Both are held
+    // on CPU 0: on another one the child would take nothing from the parent.
+    check(sys::sched_setaffinity(1) == 0, 14)?;
     check(sys::sched_yield() == 0, 14)?;
     let child = spawn(|| {
         sys::spin_ms(PREEMPT_SPIN_MS);
@@ -298,5 +318,52 @@ fn run() -> Result<(), u8> {
     .ok_or(15)?;
     check(sys::wait4(child, &mut st, 0) == i64::from(child) && st == 0, 15)?;
     ok(b"forktest: 1800 short arguments arrive whole OK\n");
+
+    affinity(16)?;
+    ok(b"forktest: sched_setaffinity, sched_getaffinity and getcpu OK\n");
     Ok(())
+}
+
+/// Step 16: the CPUs on which a process may run.
+fn affinity(step: u8) -> Result<(), u8> {
+    let (mask, out) = ((&raw const CPU_0) as u64, GOT.as_ptr() as u64);
+    let set = |pid: u64, mask: u64| syscall3(NR_SCHED_SETAFFINITY, pid, 8, mask);
+    let get = |pid: u64, len: u64, out: u64| syscall3(NR_SCHED_GETAFFINITY, pid, len, out);
+    let parent = sys::getppid() as u64;
+
+    // A call that fails changes nothing: no CPU in the mask, only CPUs that
+    // programs may not use, a bad address, no such process, another process.
+    let before = sys::sched_getaffinity();
+    let unchanged = || sys::sched_getaffinity() == before;
+    check(before != 0, step)?;
+    check(sys::sched_setaffinity(0) == -EINVAL && unchanged(), step)?;
+    check(sys::sched_setaffinity(2) == -EINVAL && unchanged(), step)?;
+    check(sys::sched_setaffinity(!USER_CPUS) == -EINVAL && unchanged(), step)?;
+    check(syscall3(NR_SCHED_SETAFFINITY, 0, 0, 0) == -EINVAL && unchanged(), step)?;
+    check(set(0, UNMAPPED) == -EFAULT && unchanged(), step)?;
+    check(set(NO_PID, mask) == -ESRCH && set(-1i64 as u64, mask) == -ESRCH && unchanged(), step)?;
+    check(set(parent, mask) == -EPERM && unchanged(), step)?;
+
+    check(get(0, 4, out) == -EINVAL && get(0, 12, out) == -EINVAL && get(0, 0, out) == -EINVAL, step)?;
+    check(get(0, 8, UNMAPPED) == -EFAULT && get(NO_PID, 8, out) == -ESRCH, step)?;
+    // Another process's mask may be read.
+    check(get(parent, 16, out) == 8 && GOT.load(Relaxed) != 0, step)?;
+    check(syscall3(NR_GETCPU, UNMAPPED, 0, 0) == -EFAULT && syscall3(NR_GETCPU, 0, UNMAPPED, 0) == -EFAULT, step)?;
+    check(syscall3(NR_GETCPU, 0, 0, 0) == 0, step)?;
+
+    // One byte is a mask, too.
+    check(syscall3(NR_SCHED_SETAFFINITY, 0, 1, mask) == 0 && set(0, mask) == 0, step)?;
+    check(get(0, 8, out) == 8 && GOT.load(Relaxed) == 1 && held_on_cpu_0(), step)?;
+
+    // A child has its parent's mask, and keeps it for a new program.
+    let child = spawn(|| {
+        if !held_on_cpu_0() {
+            return 99;
+        }
+        exec(addr(b"/forktest\0"), &[addr(b"forktest\0"), addr(b"cpu-0\0"), 0], &[0]);
+        100
+    })
+    .ok_or(step)?;
+    let mut st = -1i32;
+    check(sys::wait4(child, &mut st, 0) == i64::from(child) && st == 0, step)
 }

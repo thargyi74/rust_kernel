@@ -6,10 +6,11 @@
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
 use crate::uapi::unistd::{
-    NR_BRK, NR_CHDIR, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_FCNTL, NR_FSTAT, NR_GETCWD,
-    NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPGID, NR_GETPID, NR_GETPPID, NR_GETSID, NR_GETUID, NR_IOCTL,
+    NR_BRK, NR_CHDIR, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP, NR_FCNTL, NR_FSTAT, NR_GETCPU,
+    NR_GETCWD, NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPGID, NR_GETPID, NR_GETPPID, NR_GETSID, NR_GETUID, NR_IOCTL,
     NR_KILL, NR_MMAP, NR_MUNMAP, NR_NANOSLEEP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_REBOOT,
-    NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_YIELD, NR_SETPGID, NR_SETSID,
+    NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_GETAFFINITY,
+    NR_SCHED_SETAFFINITY, NR_SCHED_YIELD, NR_SETPGID, NR_SETSID,
     NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE, NR_WRITEV,
 };
 
@@ -72,6 +73,12 @@ pub enum Syscall {
     /// `wait4(pid_t upid, int __user *stat_addr, int options, struct
     /// rusage __user *ru)` (`kernel/exit.c:1916`).
     Wait4 { pid: i32, wstatus: u64, options: i32, rusage: u64 },
+    /// `sched_setaffinity(pid_t pid, unsigned int len, unsigned long __user
+    /// *user_mask_ptr)` (`kernel/sched/syscalls.c:1262`).
+    SchedSetaffinity { pid: i32, len: u32, mask: u64 },
+    /// `sched_getaffinity(pid_t pid, unsigned int len, unsigned long __user
+    /// *user_mask_ptr)` (`kernel/sched/syscalls.c:1307`).
+    SchedGetaffinity { pid: i32, len: u32, mask: u64 },
     /// `sched_yield(void)` (`kernel/sched/syscalls.c:1360`).
     SchedYield,
     /// `kill(pid_t pid, int sig)` (`kernel/signal.c:4028`).
@@ -126,6 +133,9 @@ pub enum Syscall {
     /// `getuid`, `geteuid`, `getgid` and `getegid` (`kernel/sys.c:1027-1048`):
     /// everybody is user 0 in group 0.
     Getuid,
+    /// `getcpu(unsigned __user *cpup, unsigned __user *nodep, void __user
+    /// *unused)` (`kernel/sys.c:2918`).
+    Getcpu { cpu: u64, node: u64 },
     /// `getpid(void)` (`kernel/sys.c:999`).
     Getpid,
     /// `getppid(void)` (`kernel/sys.c:1016`).
@@ -171,6 +181,8 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_CLONE => Syscall::Clone { flags: args[0], newsp: args[1], parent_tid: args[2], tls: args[3], child_tid: args[4] },
         NR_EXECVE => Syscall::Execve { filename: args[0], argv: args[1], envp: args[2] },
         NR_WAIT4 => Syscall::Wait4 { pid: args[0] as i32, wstatus: args[1], options: args[2] as i32, rusage: args[3] },
+        NR_SCHED_SETAFFINITY => Syscall::SchedSetaffinity { pid: args[0] as i32, len: args[1] as u32, mask: args[2] },
+        NR_SCHED_GETAFFINITY => Syscall::SchedGetaffinity { pid: args[0] as i32, len: args[1] as u32, mask: args[2] },
         NR_SCHED_YIELD => Syscall::SchedYield,
         NR_KILL => Syscall::Kill { pid: args[0] as i32, sig: args[1] as i32 },
         NR_TKILL => Syscall::Tkill { pid: args[0] as i32, sig: args[1] as i32 },
@@ -198,6 +210,7 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_SETSID => Syscall::Setsid,
         NR_UNAME => Syscall::Uname { name: args[0] },
         NR_GETUID | NR_GETEUID | NR_GETGID | NR_GETEGID => Syscall::Getuid,
+        NR_GETCPU => Syscall::Getcpu { cpu: args[0], node: args[1] },
         NR_GETPID => Syscall::Getpid,
         NR_GETPPID => Syscall::Getppid,
         nr => Syscall::Unknown { nr },
@@ -340,6 +353,24 @@ mod tests {
     #[test]
     fn decode_sched_yield() {
         assert_eq!(decode(124, [7; 6]), Syscall::SchedYield);
+    }
+
+    #[test]
+    fn decode_affinity_calls() {
+        // `pid_t` and `unsigned int` keep the low 32 bits; the pointers stay.
+        const HIGH: u64 = 0x1_0000_0000;
+        assert_eq!(
+            decode(122, [HIGH | 5, HIGH | 8, 0x7f_0000_1000, 9, 9, 9]),
+            Syscall::SchedSetaffinity { pid: 5, len: 8, mask: 0x7f_0000_1000 }
+        );
+        assert_eq!(
+            decode(123, [0xffff_ffff, HIGH | 128, 0x7f_0000_1000, 9, 9, 9]),
+            Syscall::SchedGetaffinity { pid: -1, len: 128, mask: 0x7f_0000_1000 }
+        );
+        assert_eq!(
+            decode(168, [0x7f_0000_1000, 0x7f_0000_2000, 9, 9, 9, 9]),
+            Syscall::Getcpu { cpu: 0x7f_0000_1000, node: 0x7f_0000_2000 }
+        );
     }
 
     #[test]

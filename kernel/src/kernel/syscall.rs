@@ -20,6 +20,7 @@ use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
 use crate::kernel::fork::sys_clone;
 use crate::kernel::reboot::sys_reboot;
 use crate::kernel::sched::core::sys_sched_yield;
+use crate::kernel::sched::syscalls::{sys_getcpu, sys_sched_getaffinity, sys_sched_setaffinity};
 use crate::kernel::signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigsuspend, sys_tkill,
 };
@@ -83,6 +84,8 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::RtSigprocmask { how, nset, oset, size } => sys_rt_sigprocmask(how, nset, oset, size),
         Syscall::RtSigsuspend { unewset, size } => sys_rt_sigsuspend(unewset, size),
         Syscall::RtSigreturn => sys_rt_sigreturn(),
+        Syscall::SchedSetaffinity { pid, len, mask } => sys_sched_setaffinity(pid, len, mask),
+        Syscall::SchedGetaffinity { pid, len, mask } => sys_sched_getaffinity(pid, len, mask),
         Syscall::SchedYield => sys_sched_yield(),
         Syscall::Reboot { magic1, magic2, cmd, arg } => sys_reboot(magic1, magic2, cmd, arg),
         Syscall::Fcntl { fd, cmd, arg } => sys_fcntl(fd, cmd, arg),
@@ -98,6 +101,7 @@ pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Sync => sys_sync(),
         Syscall::SetTidAddress { tidptr } => sys_set_tid_address(tidptr),
         Syscall::Getuid => sys_getuid(),
+        Syscall::Getcpu { cpu, node } => sys_getcpu(cpu, node),
         Syscall::Getpid => sys_getpid(),
         Syscall::Getppid => sys_getppid(),
         Syscall::Unknown { nr } => {

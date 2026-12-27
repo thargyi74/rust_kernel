@@ -102,6 +102,8 @@ fn run(zero: bool) -> Result<(), u8> {
     check(exits_0(child) && fp_check(4), 3)?;
     ok(b"a fork child starts with the parent's values, and changes stay separate");
 
+    // 4. Both on CPU 0, or nothing would switch them out.
+    check(sys::sched_setaffinity(1) == 0, 4)?;
     let checker = |child: fn() -> i32| spawn(child).ok_or(4u8);
     let a = checker(|| {
         fp_fill(1);

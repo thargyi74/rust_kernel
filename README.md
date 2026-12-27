@@ -92,12 +92,14 @@ Everything here runs on ARM64, on one CPU, in QEMU.
 | 93, 94 | `exit`, `exit_group` | |
 | 96 | `set_tid_address` | |
 | 101 | `nanosleep` | |
+| 122, 123 | `sched_setaffinity`, `sched_getaffinity` | A process can choose CPUs only for itself; so far only CPU 0 |
 | 124 | `sched_yield` | |
 | 129, 130 | `kill`, `tkill` | |
 | 133–135, 139 | `rt_sigsuspend`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn` | |
 | 142 | `reboot` | |
 | 154–157 | `setpgid`, `getpgid`, `getsid`, `setsid` | |
 | 160 | `uname` | |
+| 168 | `getcpu` | |
 | 172, 173 | `getpid`, `getppid` | |
 | 174–177 | `getuid`, `geteuid`, `getgid`, `getegid` | Always 0 |
 | 214, 215, 222 | `brk`, `munmap`, `mmap` | Private memory only; no file mappings |
