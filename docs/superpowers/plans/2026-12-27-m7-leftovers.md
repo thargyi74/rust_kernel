@@ -36,7 +36,7 @@
 **Made by the user**
 - 2026-12-27: the five answers and the eight requirements in the study note.
 - 2026-12-27, review of this plan: all 14 decisions below are accepted, with ten corrections (next table). The three parts stay. Sonnet builds Parts 1 and 3, Opus builds Part 2 and does every review.
-- 2026-12-27: **the PC gets local snapshots over SSH. Nothing is pushed without the user's explicit yes.**
+- 2026-12-27: **all builds and tests run on the Windows PC only. No SSH. Nothing is pushed without the user's explicit yes.** So the PC gets a local snapshot as a zip file.
 - Everything in the earlier plans' Decisions still holds, except M6's Decision 8 (stops are ignored), which ends here.
 
 | Correction from the review | Task | Shown by |
@@ -78,28 +78,24 @@ Each part runs Native (superpowers:executing-plans) in its **own fresh session**
 | 2 | 4–7: stop and continue; sleeps that go on; the terminal | Opus | 36 scenarios (new: `tty-race`); Ctrl-Z, `jobs`, `bg`, `fg` in both `busybox-ctrl-c` scenarios |
 | 3 | 8–11: time used, load, `/proc`, busybox; then close M7 | Sonnet | 37 scenarios (new: `proc-hidden`), three full runs in a row |
 
-**Before Part 1: SSH must work.** On 2026-12-27 the Mac had no key and no entry `oakar-pc`, so nothing can be tested yet. The user follows `README.md`, "Connect the Mac over SSH", once. Part 1 starts with this check, and stops if it fails:
-
-```sh
-ssh oakar-pc '. "$HOME/.cargo/env" && uname -sm && rustc --version && qemu-system-aarch64 --version'
-```
-
 **Rules for every part.** These override executing-plans where they differ.
 - **Machines.** The Mac is for reading, writing and commits. Never run `cargo` or QEMU there. The PC only tests; never edit source there.
-- **Nothing is pushed** without the user's explicit yes for that push. A test needs none: the PC gets a snapshot of one local commit over SSH, so the user's other local changes are never in it.
+- **Nothing is pushed** without the user's explicit yes for that push, and SSH is not used. The PC gets a snapshot of one local commit as a zip file, so the user's other local changes are never in it:
 
 ```sh
-git archive --prefix=oakar/ <commit> |
-  ssh oakar-pc 'work=$(mktemp -d "$HOME/oakar.XXXXXXXX") && tar -x -C "$work" && echo "$work/oakar"'
+mkdir -p "$HOME/oakar-snapshots" &&
+  git archive --format=zip --prefix=oakar/ -o "$HOME/oakar-snapshots/oakar-source-<commit>.zip" <commit>
 ```
 
-- **On the PC, in that new directory:** `. "$HOME/.cargo/env"`, `set -o pipefail`, `cargo xtask fetch-busybox --file <the kept package>` (`README.md`, "Busybox"), then the commands of the task with `tee` into a log. Write down the commit, the versions, the exit code and the result. Delete only snapshot directories that this session has made, by their full name.
+- **The user copies the file** to `C:\Oakar\oakar-source.zip` on the PC. There it is unpacked into a fresh directory (`README.md`, "Get the source"). A Claude session on the PC runs the commands and reports, as in M7, or the user runs them.
+- **On the PC, in that new directory:** `. "$HOME/.cargo/env"`, `set -o pipefail`, `cargo xtask fetch-busybox --file <the kept package>` (`README.md`, "Busybox"), then the commands with `tee` into a log. Write down the commit, the versions, the exit code and the result.
 - **Never write the PC's address or user name into the repository;** it is public.
-- **Test each task on the PC before the next one starts:** `cargo test`, then the scenarios that the task names. At the end of the part: `cargo xtask test` with exit code 0 and `xtask: all checks passed`.
-- **If the PC does not answer,** write down the open checks and stop. The next task stays blocked.
+- **One PC round for each part, at its end,** because every round needs a copy by hand. Each task is written, read through again and committed; its steps "Test on the PC" and "Patches" stay open until the round. The round begins with `cargo test`, then runs the tasks' scenarios in the order of the tasks, then `cargo xtask test` (exit code 0 and `xtask: all checks passed`), then the patches. Each fix gives a new commit and a new zip file.
+- **The next part does not start before the round has passed.** Until then every result is "not compiled, not tested", and Status says so.
+- **If the PC is not available,** write down the open checks and stop.
 - **Commit each task** with its `docs/`. Leave the user's other local changes out of the commit.
-- **The part's review:** one fresh reviewer, `model: "opus"`, for the part's commits, then one fix pass, then the last PC round. Only then ask the user whether to push.
-- **Patches** break the kernel on purpose. Make each variant on the Mac: extract the same snapshot into a new temporary directory, `patch -p1`, send it like a snapshot. Never patch the repository or the source on the PC. The 13 patches in this plan are approved together with it; any other one needs the user's yes. A build error or another failure than the expected one does not count.
+- **The part's review:** one fresh reviewer, `model: "opus"`, for the part's commits, then one fix pass, then the PC round. Only then ask the user whether to push.
+- **Patches** break the kernel on purpose. They are in the snapshot already. On the PC, unpack the zip file once more into a throwaway directory for each patch, and run `patch -p1` there. Never patch the repository, and change nothing else on the PC. The 13 patches in this plan are approved together with it; any other one needs the user's yes. A build error or another failure than the expected one does not count.
 - **A failure on several CPUs is never repeated away.** Find the cause (superpowers:systematic-debugging).
 - **The record** is `.superpowers/sdd/2026-12-27-m7-leftovers/progress.md` (git-ignored; keep it until Part 3's review).
 - **Stop after the part.** Finish with the rulings, the deferred minors and the text that starts the next part.
@@ -107,7 +103,7 @@ git archive --prefix=oakar/ <commit> |
 **Start text:**
 
 ```
-Run Part 1 of docs/superpowers/plans/2026-12-27-m7-leftovers.md (Tasks 1–3), following its "Execution in 3 parts" section. Test over SSH with local snapshots. Do not push.
+Run Part 1 of docs/superpowers/plans/2026-12-27-m7-leftovers.md (Tasks 1–3), following its "Execution in 3 parts" section. Write and review it on the Mac, then make the zip snapshot for the PC round. No SSH. Do not push.
 ```
 
 ## Cost estimate
