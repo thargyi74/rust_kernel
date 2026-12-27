@@ -336,6 +336,7 @@ const BOOT_PROGRAMS: &[&str] = &[
     // Directories (its Task 3).
     "fstest: mkdir and rmdir OK",
     "fstest: a removed directory leads nowhere OK",
+    "fstest: getcwd gives at most 4,096 bytes OK",
     "fstest: 64 directories, then -ENOSPC OK",
     "fstest: umask OK",
     "init: fstest[",

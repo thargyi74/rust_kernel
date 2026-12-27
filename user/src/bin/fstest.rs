@@ -101,6 +101,7 @@ fn run() -> Result<(), u8> {
     sending()?;
     directories()?;
     removed_directory()?;
+    long_path()?;
     directory_limit()?;
     file_mask()
 }
@@ -884,8 +885,11 @@ fn opposite_directions() -> bool {
 /// child that waits for a lock cannot be killed, so this one never waits for it
 /// without a limit.
 fn ends_well(pid: i64, start: u64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
     let mut status = -1;
-    while pid > 0 {
+    loop {
         match sys::wait4(pid as i32, &mut status, sys::WNOHANG) {
             0 if sys::ms_since(start) < sys::patience(20_000) => {
                 sys::nanosleep(0, 1_000_000, &mut [0; 2]);
@@ -893,7 +897,6 @@ fn ends_well(pid: i64, start: u64) -> bool {
             reaped => return reaped == pid && status == 0,
         }
     }
-    false
 }
 
 const DIR_D: &[u8] = b"/tmp/d\0";
@@ -1001,6 +1004,27 @@ fn stay_inside() -> i32 {
         return 6;
     }
     if sys::chdir(b"/\0") == 0 && cwd_is(b"/\0") { 0 } else { 7 }
+}
+
+/// Step 30 as well: `getcwd` gives at most `PATH_MAX` bytes, the NUL included,
+/// however large the buffer is. It ends in `/`, with nothing in `/tmp`.
+fn long_path() -> Result<(), u8> {
+    let mut name = [b'n'; 256];
+    name[255] = 0;
+    let mut buf = [0xffu8; 8192];
+    check(sys::chdir(b"/tmp\0") == 0, 30)?;
+    for _ in 0..15 {
+        check(mkdir(&name) == 0 && sys::chdir(&name) == 0, 30)?;
+    }
+    // `/tmp`, 15 names with their slashes, and the NUL.
+    check(sys::getcwd(&mut buf) == 3845 && buf.starts_with(b"/tmp/nn") && buf[3843..3845] == *b"n\0", 30)?;
+    check(mkdir(&name) == 0 && sys::chdir(&name) == 0 && sys::getcwd(&mut buf) == -ENAMETOOLONG, 30)?;
+    for _ in 0..16 {
+        check(sys::chdir(b"..\0") == 0 && rmdir(&name) == 0, 30)?;
+    }
+    check(cwd_is(b"/tmp\0") && sys::chdir(b"/\0") == 0, 30)?;
+    ok(b"getcwd gives at most 4,096 bytes");
+    Ok(())
 }
 
 /// The path of directory `n`, below 100: `/tmp/n00` to `/tmp/n99`.

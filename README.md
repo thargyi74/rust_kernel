@@ -78,17 +78,17 @@ Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 - An address space that two CPUs use after `vfork` is safe: an unmapped page goes from both.
 - A panic stops all other CPUs first and then prints one report.
 
-**What M6 left over (M7)**
-- Clocks: the time of day, from the machine's clock chip, the time since the boot, and the CPU time of a program. No time ever goes back when a program changes its CPU. Without a clock chip, the time of day starts in 1970.
-- Files: `lseek`, `readv`, and `sendfile`, which copies inside the kernel. A `sendfile` that waits for a full pipe never keeps another program from the file.
-- Directories: `mkdir` and `rmdir` in `/tmp`, at most 64 at once, and `umask`. A program can stay in a directory that is removed, but there it finds and makes nothing.
-
 Known limits of the several CPUs:
 - GICv2 has 8 CPU interfaces, so there are 8 CPUs at most.
 - There are no threads: `clone` works only as `fork` and `vfork`.
 - Only an idle CPU takes tasks from others. With more busy programs than CPUs, one CPU can keep more of them than another.
 - A task that wakes up on a busy CPU waits for the next tick there, up to 4 ms or longer. So does a signal to a program that is busy on another CPU.
 - Each switch to another process empties the CPU's TLB, because there are no ASIDs yet.
+
+**What M6 left over (M7)**
+- Clocks: the time of day, from the machine's clock chip, the time since the boot, and the CPU time of a program. No time ever goes back when a program changes its CPU. Without a clock chip, the time of day starts in 1970.
+- Files: `lseek`, `readv`, and `sendfile`, which copies inside the kernel. A `sendfile` that waits for a full pipe never keeps another program from the file.
+- Directories: `mkdir` and `rmdir` in `/tmp`, at most 64 at once, and `umask`. A program can stay in a directory that is removed, but there it finds and makes nothing.
 
 **System calls**
 
@@ -132,7 +132,7 @@ Known limits of the several CPUs:
 | 221 | `execve` | Programs from the boot archive |
 | 260 | `wait4` | |
 
-Any other number gives `-ENOSYS`, and the kernel prints its name once. Busybox asks for one of them and works without: `socket`.
+Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `poweroff` asks for one of them, `socket`, and works without. `free`, `uptime`, `ps` and `top` do not work yet: they need `sysinfo` or `/proc`.
 
 ## What comes next
 
