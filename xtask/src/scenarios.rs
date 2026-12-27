@@ -481,8 +481,8 @@ const POWER_DOWN: &[&str] = &["reboot: Power down"];
 /// `forktest`'s orphan is reaped by `init` whenever it exits: before or after
 /// `forktest` itself. `spin 1` started first, so it may end (and be reaped)
 /// before or after `spin 2`'s last round. The kernel prints one line for each
-/// forged frame of `sigtest`. It names an unknown call only once, for the first
-/// `fstest` of the leak test.
+/// forged frame of `sigtest`. It names an unknown call only once, though the
+/// loud `fstest` makes it twice.
 const BOOT_ANYWHERE: &[&str] = &[
     "init: reaped orphan [",
     "spin 1: done",
