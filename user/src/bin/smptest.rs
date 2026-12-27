@@ -2,8 +2,9 @@
 //! Programs on several CPUs at once (M7 plan, Task 12): two readers of one
 //! pipe and of one open file, two writers that append to one file, busy
 //! programs that spread over the CPUs, a program that moves between two busy
-//! CPUs, a signal to a program that runs on another CPU, and signals to a
-//! process group while one of it forks. Each step prints
+//! CPUs, a signal to a program that runs on another CPU, signals to a
+//! process group while one of it forks, and `sendfile` from a file that two
+//! programs share (M7 leftovers plan, Task 2). Each step prints
 //! `smptest: <what> OK`, or `smptest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures, and moves less often; with
 //! `load` it does so too, leaves out the steps that need `/tmp` or a free CPU
@@ -26,9 +27,9 @@ mod sys;
 
 use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, Line, MAP_ANONYMOUS, MAP_PRIVATE, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, POLLIN, PROT_READ,
-    PROT_WRITE, PollFd, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_IGN, SIG_UNBLOCK, SIGKILL, SIGPIPE, SIGTERM, SIGUSR1,
-    close, getcpu, read, read_cntvct, write,
+    AT_FDCWD, Line, MAP_ANONYMOUS, MAP_PRIVATE, MESSAGE_LEN, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, POLLIN,
+    PROT_READ, PROT_WRITE, PollFd, SA_RESTART, SA_SIGINFO, SEEK_CUR, SEEK_SET, SIG_BLOCK, SIG_IGN, SIG_UNBLOCK, SIGKILL,
+    SIGPIPE, SIGTERM, SIGUSR1, close, getcpu, lseek, message_byte, read, read_cntvct, sendfile, write,
 };
 
 /// The two CPUs that most steps use: the first two that this program may.
@@ -75,7 +76,8 @@ const FEW_TIMES: usize = 200;
 const PAGES: u64 = 64;
 const PAGE: u64 = 4096;
 
-/// How long a program may be stuck in steps 6 to 8, and how long step 9 tries.
+/// How long a program may be stuck in steps 6 to 8 and 11, and how long step 9
+/// tries.
 const LIMIT_MS: u64 = 20_000;
 
 /// How many signals step 6's program has got.
@@ -151,9 +153,13 @@ fn run() -> Result<(), u8> {
         check(blocked_signal(cpus), 9)?;
         ok(b"a blocked signal to a group reaches a new child");
     }
+    check(shared_sendfile(cpus), 10)?;
+    ok(b"two sendfiles from one open file send every byte once");
+    check(sendfile_waits(cpus, MESSAGE_LEN) && sendfile_waits(cpus, 100), 11)?;
+    ok(b"a sendfile that waits for room keeps nobody from the file");
     // The leak self-test counts right after this program: then it must have
     // ended on another CPU than the first one, where PID 1 waits for it.
-    check(pin(cpus[1]), 9)
+    check(pin(cpus[1]), 11)
 }
 
 /// Forks a child that runs `child` and exits with what it returns. The
@@ -573,6 +579,108 @@ fn signal_ticks(cpus: Cpus) -> Option<u64> {
     let came = runs && sys::kill(receiver, SIGUSR1) == 0 && read_whole(from, &mut arrived);
     let good = came && status_of(receiver) == 0 && close(from) == 0;
     u64::from_le_bytes(arrived).checked_sub(sent).filter(|_| good)
+}
+
+/// How often each letter comes in some text, and all other bytes together.
+type Letters = [u32; 27];
+
+fn count(letters: &mut Letters, text: &[u8]) {
+    for &b in text {
+        letters[usize::from(b.wrapping_sub(b'a')).min(26)] += 1;
+    }
+}
+
+/// `/etc/message`, open for reading.
+fn open_message() -> Option<u32> {
+    u32::try_from(sys::openat(AT_FDCWD, b"/etc/message\0", O_RDONLY, 0)).ok()
+}
+
+/// Step 10: two programs send the same open file, 100 bytes at a time, each one
+/// into a pipe of its own. What they send must be the file, each byte once.
+fn shared_sendfile(cpus: Cpus) -> bool {
+    let Some(file) = open_message() else { return false };
+    let mut all = [0; 27];
+    for i in 0..MESSAGE_LEN {
+        count(&mut all, &[message_byte(i)]);
+    }
+    let good = rounds(|| {
+        let (results, tell) = pipe()?;
+        let sender = |_: usize| {
+            let Some((from, to)) = pipe() else { return false };
+            let mut letters = [0; 27];
+            let mut buf = [0u8; 100];
+            loop {
+                let n = sendfile(to, file, None, buf.len());
+                if n == 0 {
+                    break;
+                }
+                let Some(sent) = usize::try_from(n).ok().and_then(|n| buf.get_mut(..n)) else { return false };
+                if !read_whole(from, sent) {
+                    return false;
+                }
+                count(&mut letters, sent);
+            }
+            let bytes = letters.map(u32::to_le_bytes);
+            write(tell, bytes.as_flattened()) == 4 * 27
+        };
+        let mut sent = [[0u8; 4 * 27]; 2];
+        let good = lseek(file, 0, SEEK_SET) == 0
+            && together(cpus, sender, || {
+                close(tell) == 0 && sent.iter_mut().all(|letters| read_whole(results, letters))
+            });
+        let [a, b] = sent.map(|bytes| -> Letters {
+            core::array::from_fn(|i| u32::from_le_bytes(bytes.as_chunks::<4>().0[i]))
+        });
+        let whole = (0..27).all(|i| a[i] + b[i] == all[i]);
+        (good && whole && close(results) == 0).then(|| a != [0; 27] && b != [0; 27])
+    });
+    good && close(file) == 0
+}
+
+/// Whether something comes from `fd` within `ms` milliseconds.
+fn comes(fd: u32, ms: u64) -> bool {
+    sys::ppoll(&mut [PollFd::new(fd as i32, POLLIN)], Some(ms)) == 1
+}
+
+/// Step 11: a program sends the first `len` bytes of a file into a full pipe, and
+/// waits. Meanwhile this program can use the open file that they share: its
+/// position says what has gone in. As soon as the next chunk has room, the
+/// other one goes on, and in the end it has sent all.
+fn sendfile_waits(cpus: Cpus, len: usize) -> bool {
+    let (Some(file), Some((from, to)), Some((done, tell))) = (open_message(), pipe(), pipe()) else { return false };
+    // Of a long text, two chunks fill the pipe. For a short one it is full
+    // before.
+    let filled = if len < 4096 { PIPE_SIZE } else { 0 };
+    let sent = PIPE_SIZE - filled;
+    if filled > 0 && write(to, &[b'-'; PIPE_SIZE]) != PIPE_SIZE as i64 {
+        return false;
+    }
+    let sender = spawn(|| {
+        close(from);
+        let whole = pin(cpus[1]) && sendfile(to, file, None, len) == len as i64;
+        i32::from(!(whole && write(tell, b"d") == 1))
+    });
+    let start = read_cntvct();
+    let mut good = sender > 0 && close(to) == 0 && close(tell) == 0 && pin(cpus[0]);
+    while good && lseek(file, 0, SEEK_CUR) != sent as i64 {
+        good = sys::ms_since(start) < sys::patience(LIMIT_MS);
+    }
+    // By now it waits, most likely. The answer is still the same.
+    good = good && !comes(done, 20) && lseek(file, 0, SEEK_CUR) == sent as i64;
+
+    let mut buf = [0u8; PIPE_SIZE];
+    if filled > 0 {
+        // One byte less than it needs, and then that one.
+        good = good && read_whole(from, &mut buf[..len - 1]) && !comes(done, 20) && read_whole(from, &mut buf[..1]);
+        good = good && comes(done, sys::patience(LIMIT_MS)) && read_whole(from, &mut buf[..filled - len]);
+    }
+    let mut text = [0u8; MESSAGE_LEN];
+    good = good && read_whole(from, &mut text[..len]) && read(from, &mut buf) == 0;
+    good = good && text[..len].iter().enumerate().all(|(i, &b)| b == message_byte(i));
+    good = good && comes(done, sys::patience(LIMIT_MS)) && lseek(file, 0, SEEK_CUR) == len as i64;
+    // Closed first: so a sender that still waits ends.
+    let closed = [from, done, file].into_iter().all(|fd| close(fd) == 0);
+    closed && status_of(sender) == 0 && good
 }
 
 // `measure`.

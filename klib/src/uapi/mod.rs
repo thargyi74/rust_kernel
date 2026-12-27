@@ -4,6 +4,7 @@
 
 pub mod errno;
 pub mod fcntl;
+pub mod fs;
 pub mod ioctls;
 pub mod limits;
 pub mod mman;

@@ -1,0 +1,13 @@
+--- a/kernel/src/fs/file_table.rs
++++ b/kernel/src/fs/file_table.rs
+@@ -236,8 +236,8 @@
+             (a, b.lock_pos())
+         }
+         Ordering::Greater => {
+-            let b = b.lock_pos();
+-            (a.lock_pos(), b)
++            let a = a.lock_pos();
++            (a, b.lock_pos())
+         }
+     }
+ }

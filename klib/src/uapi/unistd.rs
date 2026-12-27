@@ -23,12 +23,18 @@ pub const NR_CLOSE: u64 = 57;
 pub const NR_PIPE2: u64 = 59;
 /// `getdents64(fd, dirent, count)` (`syscall.tbl:79`).
 pub const NR_GETDENTS64: u64 = 61;
+/// `lseek(fd, offset, whence)` (`syscall.tbl:81`).
+pub const NR_LSEEK: u64 = 62;
 /// `read(fd, buf, count)` (`syscall.tbl:82`).
 pub const NR_READ: u64 = 63;
 /// `write(fd, buf, count)` (`syscall.tbl:83`).
 pub const NR_WRITE: u64 = 64;
+/// `readv(fd, vec, vlen)` (`syscall.tbl:84`).
+pub const NR_READV: u64 = 65;
 /// `writev(fd, vec, vlen)` (`syscall.tbl:85`).
 pub const NR_WRITEV: u64 = 66;
+/// `sendfile(out_fd, in_fd, offset, count)` (`syscall.tbl:91`).
+pub const NR_SENDFILE: u64 = 71;
 /// `ppoll(ufds, nfds, tsp, sigmask, sigsetsize)` (`syscall.tbl:95`).
 pub const NR_PPOLL: u64 = 73;
 /// `newfstatat(dfd, filename, statbuf, flag)` (`syscall.tbl:102`).

@@ -8,10 +8,10 @@
 use crate::uapi::unistd::{
     NR_BRK, NR_CHDIR, NR_CLOCK_GETRES, NR_CLOCK_GETTIME, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP,
     NR_FCNTL, NR_FSTAT, NR_GETCPU, NR_GETCWD, NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPGID, NR_GETPID,
-    NR_GETPPID, NR_GETSID, NR_GETTIMEOFDAY, NR_GETUID, NR_IOCTL, NR_KILL, NR_MMAP, NR_MUNMAP, NR_NANOSLEEP,
-    NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK,
-    NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_GETAFFINITY, NR_SCHED_SETAFFINITY, NR_SCHED_YIELD, NR_SETPGID,
-    NR_SETSID, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE, NR_WRITEV,
+    NR_GETPPID, NR_GETSID, NR_GETTIMEOFDAY, NR_GETUID, NR_IOCTL, NR_KILL, NR_LSEEK, NR_MMAP, NR_MUNMAP, NR_NANOSLEEP,
+    NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_READV, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK,
+    NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_GETAFFINITY, NR_SCHED_SETAFFINITY, NR_SCHED_YIELD, NR_SENDFILE,
+    NR_SETPGID, NR_SETSID, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE, NR_WRITEV,
 };
 
 /// A system call, with each argument in its C type.
@@ -106,6 +106,15 @@ pub enum Syscall {
     /// `ioctl(unsigned int fd, unsigned int cmd, unsigned long arg)`
     /// (`fs/ioctl.c:583`).
     Ioctl { fd: u32, cmd: u32, arg: u64 },
+    /// `lseek(unsigned int fd, off_t offset, unsigned int whence)`
+    /// (`fs/read_write.c:412`).
+    Lseek { fd: u32, offset: i64, whence: u32 },
+    /// `readv(unsigned long fd, const struct iovec __user *vec, unsigned long
+    /// vlen)` (`fs/read_write.c:1163`). A file descriptor has 32 bits.
+    Readv { fd: u32, vec: u64, vlen: u64 },
+    /// `sendfile64(int out_fd, int in_fd, loff_t __user *offset, size_t count)`
+    /// (`fs/read_write.c:1418`).
+    Sendfile { out_fd: u32, in_fd: u32, offset: u64, count: u64 },
     /// `writev(unsigned long fd, const struct iovec __user *vec, unsigned
     /// long vlen)` (`fs/read_write.c:1169`). A file descriptor has 32 bits.
     Writev { fd: u32, vec: u64, vlen: u64 },
@@ -206,6 +215,11 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_REBOOT => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
         NR_FCNTL => Syscall::Fcntl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
         NR_IOCTL => Syscall::Ioctl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
+        NR_LSEEK => Syscall::Lseek { fd: args[0] as u32, offset: args[1] as i64, whence: args[2] as u32 },
+        NR_READV => Syscall::Readv { fd: args[0] as u32, vec: args[1], vlen: args[2] },
+        NR_SENDFILE => {
+            Syscall::Sendfile { out_fd: args[0] as u32, in_fd: args[1] as u32, offset: args[2], count: args[3] }
+        }
         NR_WRITEV => Syscall::Writev { fd: args[0] as u32, vec: args[1], vlen: args[2] },
         NR_PPOLL => {
             Syscall::Ppoll { ufds: args[0], nfds: args[1] as u32, tsp: args[2], sigmask: args[3], size: args[4] }
@@ -236,7 +250,7 @@ mod tests {
     #[test]
     fn decode_unknown_numbers() {
         assert_eq!(decode(u64::MAX, [0; 6]), Syscall::Unknown { nr: u64::MAX });
-        assert_eq!(decode(62, [0; 6]), Syscall::Unknown { nr: 62 }); // lseek: M6
+        assert_eq!(decode(283, [0; 6]), Syscall::Unknown { nr: 283 }); // membarrier
     }
 
     #[test]
@@ -286,6 +300,20 @@ mod tests {
         assert_eq!(
             decode(80, [HIGH | 3, 0x7f_0000_1000, 9, 9, 9, 9]),
             Syscall::Fstat { fd: 3, statbuf: 0x7f_0000_1000 }
+        );
+    }
+
+    #[test]
+    fn decode_seek_and_copies() {
+        const HIGH: u64 = 0x1_0000_0000;
+        assert_eq!(decode(62, [HIGH | 3, u64::MAX, HIGH | 1, 9, 9, 9]), Syscall::Lseek { fd: 3, offset: -1, whence: 1 });
+        assert_eq!(
+            decode(65, [HIGH | 3, 0x7f_0000_1000, HIGH | 2, 9, 9, 9]),
+            Syscall::Readv { fd: 3, vec: 0x7f_0000_1000, vlen: HIGH | 2 }
+        );
+        assert_eq!(
+            decode(71, [HIGH | 4, HIGH | 3, 0x7f_0000_1000, HIGH | 2, 9, 9]),
+            Syscall::Sendfile { out_fd: 4, in_fd: 3, offset: 0x7f_0000_1000, count: HIGH | 2 }
         );
     }
 

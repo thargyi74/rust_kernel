@@ -27,7 +27,7 @@ use foundation::console;
 use foundation::irq::{enable_irq, request_irq};
 use foundation::mm::MmuOn;
 use foundation::sync::SpinLock;
-use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
+use foundation::uaccess::{Dest, Source};
 use klib::cpumask::CpuMask;
 use klib::drivers::tty::n_tty::{N_TTY_BUF_SIZE, NTty};
 use klib::signal::ERESTARTSYS;
@@ -163,9 +163,9 @@ impl FileOps for ConsoleFile {
     /// there. It sleeps until there is something, or gives `-EAGAIN` with
     /// `O_NONBLOCK`; a signal ends the sleep with `-ERESTARTSYS`. One call
     /// gives at most the terminal's whole buffer. Bytes that cannot be copied
-    /// out are lost, as in Linux. A process group that is not in front gets
-    /// `-EIO`.
-    fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+    /// out are lost, as in Linux; `-EFAULT` if that is all of them. A process
+    /// group that is not in front gets `-EIO`.
+    fn read(&self, file: &File, to: &mut Dest<'_>, count: usize) -> Result<usize, i64> {
         if count == 0 {
             return Ok(0);
         }
@@ -195,21 +195,22 @@ impl FileOps for ConsoleFile {
             with_tty(|tty| tty.read_wait.remove(&me))?;
             slept.map_err(|_| -ERESTARTSYS)?;
         };
-        copy_to_user(buf, &stage[..n]).map_err(|_| -EFAULT)?;
-        Ok(n)
+        match to.put(0, &stage[..n]) {
+            0 if n > 0 => Err(-EFAULT),
+            arrived => Ok(arrived),
+        }
     }
 
     /// Copies and prints `CHUNK` bytes at a time. A chunk that faults is
     /// not printed; the call returns the bytes printed before it, or
     /// `-EFAULT` if there are none (`iterate_tty_write`, `tty_io.c:1004-1036`,
     /// M4 plan Decision 16).
-    fn write(&self, _: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+    fn write(&self, _: &File, from: &Source<'_>, count: usize) -> Result<usize, i64> {
         let mut chunk = [0u8; CHUNK];
         let mut done = 0;
         while done < count {
             let n = (count - done).min(CHUNK);
-            // `sys_write` checked the whole range, so this does not wrap.
-            if copy_from_user(&mut chunk[..n], UserPtr(buf.0 + done as u64)).is_err() {
+            if from.get(done, &mut chunk[..n]).is_err() {
                 return if done > 0 { Ok(done) } else { Err(-EFAULT) };
             }
             console::write_bytes(&chunk[..n]);

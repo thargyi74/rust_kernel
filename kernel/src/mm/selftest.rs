@@ -12,7 +12,7 @@ use foundation::mm::kstack::KernelStack;
 use foundation::mm::user_pt::{UserMapError, UserPageTable, activate_kernel_table};
 use foundation::mm::{Pages, alloc_pages, free_pages, kernel_translate, nr_free_pages};
 use foundation::uaccess::{
-    BadAddress, UserPtr, copy_from_user, copy_to_user, get_user_u64, put_user_i32, strncpy_from_user,
+    BadAddress, Dest, Source, UserPtr, copy_from_user, copy_to_user, get_user_u64, put_user_i32, strncpy_from_user,
 };
 use klib::mm::addr::VirtAddr;
 use klib::mm::layout::{TASK_SIZE, THREAD_ALIGN, THREAD_SIZE};
@@ -229,6 +229,23 @@ pub fn uaccess_selftest() {
     // `access_ok` refuses these before any access.
     assert_eq!(get_user_u64(UserPtr(0x4008_0000)), Err(BadAddress), "uaccess self-test: kernel address");
     assert_eq!(strncpy_from_user(&mut buf, UserPtr(TASK_SIZE)), Err(BadAddress), "uaccess self-test: TASK_SIZE");
+
+    // The ways of a read and a write to a list of buffers, and to the kernel.
+    let two = [(stack, 3), (last, 8)];
+    assert_eq!(Dest::Pieces(&two).put(1, b"abcd"), 4, "uaccess self-test: put across a border");
+    copy_from_user(&mut buf[..3], stack).expect("uaccess self-test: first piece");
+    copy_from_user(&mut buf[3..5], last).expect("uaccess self-test: second piece");
+    assert_eq!(&buf[..5], b"habcd", "uaccess self-test: put across a border, bytes");
+    assert_eq!(Dest::Pieces(&two).put(10, b"xy"), 1, "uaccess self-test: put to the end");
+    assert_eq!(Dest::Pieces(&two).put(11, b"x"), 0, "uaccess self-test: put past the last piece");
+    let bad = [(stack, 3), (unmapped, 8)];
+    assert_eq!(Dest::Pieces(&bad).put(0, b"abcdef"), 3, "uaccess self-test: put to a bad second piece");
+    assert_eq!(Dest::User(UserPtr(u64::MAX)).put(1, b"x"), 0, "uaccess self-test: put wraps");
+    assert_eq!(Dest::Kernel(&mut buf[..4]).put(2, b"xyz"), 0, "uaccess self-test: put past a slice");
+    let source = Source::Kernel(b"abc");
+    assert_eq!(source.get(1, &mut buf[..3]), Err(BadAddress), "uaccess self-test: get past a slice");
+    assert_eq!(source.get(1, &mut buf[..2]), Ok(()), "uaccess self-test: get");
+    assert_eq!(&buf[..2], b"bc", "uaccess self-test: get, bytes");
     activate_kernel_table();
     drop(pt);
     assert_eq!(nr_free_pages(), before, "uaccess self-test: pages not given back");

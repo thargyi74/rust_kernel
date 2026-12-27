@@ -14,8 +14,9 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use foundation::sync::SpinLock;
-use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
+use foundation::uaccess::{Dest, Source};
 use klib::fs::path::Tree;
+use klib::fs::seek::Seek;
 use klib::uapi::errno::{EACCES, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, ENOENT, ENOMEM, ENOSPC, ENOTDIR};
 use klib::uapi::stat::{DIRENT_MAX, S_IFREG, dirent_type, dirent64};
 
@@ -178,7 +179,8 @@ pub fn scratch_usage() -> (usize, usize) {
 
 /// A file that a program created.
 pub struct ScratchFile {
-    /// Held for the whole of a `write`, a `writev` or a truncation (Linux
+    /// Held for the whole of a `write`, a `writev`, one step of `sendfile` or a
+    /// truncation (Linux
     /// `inode_lock`, in `generic_file_write_iter`, `mm/filemap.c:4514`, and
     /// `do_truncate`). A write goes in by pieces; so two programs that append
     /// to one file, each through an `open` of its own, never mix their pieces.
@@ -352,16 +354,17 @@ pub struct RegularFile {
     pub inode: Arc<Inode>,
 }
 
-impl FileOps for RegularFile {
-    /// Copies from the file's position on, and moves it past each piece
-    /// that was copied. A piece that faults does not count: the call returns
-    /// the bytes before it, or `-EFAULT` if there are none.
-    fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+impl RegularFile {
+    /// Copies the bytes from `pos` on to `to`. A piece that faults does not
+    /// count: the call returns the bytes before it, or `-EFAULT` if there are
+    /// none.
+    fn copy_out(&self, start: u64, to: &mut Dest<'_>, count: usize) -> Result<usize, i64> {
         let InodeKind::File(data) = &self.inode.kind else { return Err(-EINVAL) };
         let mut buf_piece = [0; CHUNK];
         let mut done = 0;
         while done < count {
-            let pos = file.pos();
+            // It stays below the file's size, once a byte was read.
+            let pos = start + done as u64;
             let want = (count - done).min(CHUNK);
             let piece = match data {
                 FileData::Archive(bytes) => {
@@ -376,14 +379,32 @@ impl FileOps for RegularFile {
             if piece.is_empty() {
                 break;
             }
-            // `sys_read` checked the whole range, so this does not wrap.
-            if copy_to_user(UserPtr(buf.0 + done as u64), piece).is_err() {
+            let arrived = to.put(done, piece);
+            done += arrived;
+            if arrived < piece.len() {
                 return if done > 0 { Ok(done) } else { Err(-EFAULT) };
             }
-            file.set_pos(pos + piece.len() as u64);
-            done += piece.len();
         }
         Ok(done)
+    }
+}
+
+impl FileOps for RegularFile {
+    /// Copies from the file's position on, and moves it past the bytes that
+    /// were copied. The caller has the position's lock.
+    fn read(&self, file: &File, to: &mut Dest<'_>, count: usize) -> Result<usize, i64> {
+        let pos = file.pos();
+        let n = self.copy_out(pos, to, count)?;
+        file.set_pos(pos + n as u64);
+        Ok(n)
+    }
+
+    fn read_at(&self, pos: u64, to: &mut Dest<'_>, count: usize) -> Option<Result<usize, i64>> {
+        Some(self.copy_out(pos, to, count))
+    }
+
+    fn seek(&self) -> Seek {
+        Seek::Bytes { size: self.inode.size() }
     }
 
     /// Writes at the file's position, or at the end of the file with
@@ -391,15 +412,14 @@ impl FileOps for RegularFile {
     /// The call returns the bytes written before the first error, or
     /// that error if there are none. The caller has the file's
     /// [`write_turn`](ScratchFile::write_turn).
-    fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+    fn write(&self, file: &File, from: &Source<'_>, count: usize) -> Result<usize, i64> {
         // `vfs_open` opens no archive file for writing.
         let InodeKind::File(FileData::Scratch(scratch)) = &self.inode.kind else { return Err(-EINVAL) };
         let mut buf_piece = [0; CHUNK];
         let mut done = 0;
         while done < count {
             let piece = &mut buf_piece[..(count - done).min(CHUNK)];
-            // `sys_write` checked the whole range, so this does not wrap.
-            let copied = copy_from_user(piece, UserPtr(buf.0 + done as u64)).map_err(|_| -EFAULT);
+            let copied = from.get(done, piece).map_err(|_| -EFAULT);
             let written = copied.and_then(|()| {
                 let mut data = scratch.data.lock();
                 // `generic_write_checks`.
@@ -423,11 +443,17 @@ impl FileOps for RegularFile {
 pub struct DirFile;
 
 impl FileOps for DirFile {
-    fn read(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
+    fn read(&self, _: &File, _: &mut Dest<'_>, _: usize) -> Result<usize, i64> {
         Err(-EISDIR)
     }
 
-    fn write(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
+    fn write(&self, _: &File, _: &Source<'_>, _: usize) -> Result<usize, i64> {
         Err(-EISDIR)
+    }
+
+    /// `dcache_dir_lseek` (`libfs.c:145-175`): a place in the list is one that
+    /// `getdents64` has given, or 0 for the start.
+    fn seek(&self) -> Seek {
+        Seek::Listing
     }
 }

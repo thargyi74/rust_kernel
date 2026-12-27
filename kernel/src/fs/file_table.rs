@@ -7,10 +7,12 @@ use crate::kernel::locking::mutex::{Mutex, MutexGuard};
 use crate::kernel::task::Task;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::cmp::Ordering;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use foundation::sync::SpinLock;
-use foundation::uaccess::UserPtr;
+use foundation::uaccess::{Dest, Source};
 use klib::fs::open::OpenFlags;
+use klib::fs::seek::Seek;
 use klib::uapi::errno::{ENFILE, ENOTTY};
 use klib::uapi::fcntl::{O_APPEND, O_LARGEFILE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
 use klib::uapi::poll::{POLLIN, POLLOUT};
@@ -29,12 +31,37 @@ pub fn nr_files() -> usize {
 /// What each type of open file does (Linux `struct file_operations`). A
 /// file's `release` is the `Drop` of the type.
 ///
-/// The caller, `fs::read_write`, has checked the access mode, and that
-/// `[buf, buf + count)` lies in user space. Each call returns the bytes
-/// moved, or a negative errno if it moved none.
+/// The caller, `fs::read_write`, has checked the access mode, and that the
+/// buffers lie in user space; `count` is their length. Each call returns the
+/// bytes moved, or a negative errno if it moved none.
 pub trait FileOps: Send + Sync {
-    fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64>;
-    fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64>;
+    fn read(&self, file: &File, to: &mut Dest<'_>, count: usize) -> Result<usize, i64>;
+    fn write(&self, file: &File, from: &Source<'_>, count: usize) -> Result<usize, i64>;
+
+    /// Reads from `pos` on, and leaves the position of the open file alone, for
+    /// `sendfile`. It never waits for another program. `None` means that this
+    /// file has no positions; a caller can ask with a `count` of 0.
+    fn read_at(&self, _pos: u64, _to: &mut Dest<'_>, _count: usize) -> Option<Result<usize, i64>> {
+        None
+    }
+
+    /// What a position means here, for `lseek`.
+    fn seek(&self) -> Seek {
+        Seek::No
+    }
+
+    /// As [`write`](Self::write), but `-EAGAIN` in place of waiting for room,
+    /// also without `O_NONBLOCK`. `sendfile` calls it with locks held.
+    fn write_now(&self, file: &File, from: &Source<'_>, count: usize) -> Result<usize, i64> {
+        self.write(file, from, count)
+    }
+
+    /// After an `-EAGAIN` from [`write_now`](Self::write_now): sleeps until
+    /// `count` bytes fit, at most `PIPE_BUF`, or until nobody reads any more.
+    /// `-ERESTARTSYS` for a signal.
+    fn wait_room(&self, _count: usize) -> Result<(), i64> {
+        Ok(())
+    }
 
     /// Writes `bytes`, at most `PIPE_BUF` of them, whole or not at all, from
     /// kernel memory: `writev` uses it for a small write in several pieces
@@ -194,6 +221,24 @@ impl File {
 
     pub fn ops(&self) -> &dyn FileOps {
         &*self.ops
+    }
+}
+
+/// The position locks of two open files, for `sendfile`: `a`'s and `b`'s, as
+/// [`File::lock_pos`] gives them. The one at the lower address comes first, so
+/// two programs that copy in opposite directions never wait for each other. If
+/// both are the same open file, its one lock comes back as `a`'s.
+pub fn lock_two<'a>(a: &'a Arc<File>, b: &'a Arc<File>) -> (Option<MutexGuard<'a>>, Option<MutexGuard<'a>>) {
+    match Arc::as_ptr(a).cmp(&Arc::as_ptr(b)) {
+        Ordering::Equal => (a.lock_pos(), None),
+        Ordering::Less => {
+            let a = a.lock_pos();
+            (a, b.lock_pos())
+        }
+        Ordering::Greater => {
+            let b = b.lock_pos();
+            (a.lock_pos(), b)
+        }
     }
 }
 

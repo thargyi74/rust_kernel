@@ -1,0 +1,24 @@
+--- a/kernel/src/fs/read_write.rs
++++ b/kernel/src/fs/read_write.rs
+@@ -79,7 +79,20 @@
+     if total == 0 {
+         return Ok(0);
+     }
+-    file.ops().read(&file, &mut Dest::Pieces(&pieces), total.min(MAX_RW_COUNT) as usize)
++    let mut done = 0;
++    for &(base, len) in pieces.iter().filter(|(_, len)| *len > 0) {
++        match file.ops().read(&file, &mut Dest::User(base), len) {
++            Ok(n) => {
++                done += n;
++                if n < len {
++                    break;
++                }
++            }
++            Err(e) if done == 0 => return Err(e),
++            Err(_) => break,
++        }
++    }
++    Ok(done)
+ }
+ 
+ /// `lseek(fd, offset, whence)` (`ksys_lseek`, `read_write.c:395-410`): the new

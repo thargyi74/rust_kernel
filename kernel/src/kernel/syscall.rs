@@ -12,7 +12,7 @@ use crate::fs::ioctl::sys_ioctl;
 use crate::fs::namei::sys_unlinkat;
 use crate::fs::open::{sys_chdir, sys_close, sys_openat};
 use crate::fs::pipe::sys_pipe2;
-use crate::fs::read_write::{sys_read, sys_write, sys_writev};
+use crate::fs::read_write::{sys_lseek, sys_read, sys_readv, sys_sendfile, sys_write, sys_writev};
 use crate::fs::readdir::sys_getdents64;
 use crate::fs::select::sys_ppoll;
 use crate::fs::stat::{sys_fstat, sys_newfstatat};
@@ -108,6 +108,9 @@ fn do_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Reboot { magic1, magic2, cmd, arg } => sys_reboot(magic1, magic2, cmd, arg),
         Syscall::Fcntl { fd, cmd, arg } => sys_fcntl(fd, cmd, arg),
         Syscall::Ioctl { fd, cmd, arg } => sys_ioctl(fd, cmd, arg),
+        Syscall::Lseek { fd, offset, whence } => sys_lseek(fd, offset, whence),
+        Syscall::Readv { fd, vec, vlen } => sys_readv(fd, vec, vlen),
+        Syscall::Sendfile { out_fd, in_fd, offset, count } => sys_sendfile(out_fd, in_fd, offset, count),
         Syscall::Writev { fd, vec, vlen } => sys_writev(fd, vec, vlen),
         Syscall::Ppoll { ufds, nfds, tsp, sigmask, size } => sys_ppoll(ufds, nfds, tsp, sigmask, size),
         Syscall::Nanosleep { rqtp, rmtp } => sys_nanosleep(rqtp, rmtp),

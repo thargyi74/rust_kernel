@@ -26,7 +26,9 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// `ppoll` and `nanosleep` at `:42`, `:95`, `:130`; `setpgid`, `getpgid`,
 /// `getsid` and `setsid` at `:191-194`; `sched_setaffinity`,
 /// `sched_getaffinity` and `getcpu` at `:157-158`, `:206`; `clock_gettime`,
-/// `clock_getres` and `gettimeofday` at `:146`, `:148`, `:208`).
+/// `clock_getres` and `gettimeofday` at `:146`, `:148`, `:208`; `lseek` and
+/// `readv` at `:81`, `:84`; `membarrier`, which the kernel does not know, at
+/// `:333`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_FCNTL: u64 = 25;
@@ -37,10 +39,12 @@ const NR_OPENAT: u64 = 56;
 const NR_CLOSE: u64 = 57;
 const NR_PIPE2: u64 = 59;
 const NR_GETDENTS64: u64 = 61;
+const NR_LSEEK: u64 = 62;
 const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
+const NR_READV: u64 = 65;
 const NR_WRITEV: u64 = 66;
-pub const NR_SENDFILE: u64 = 71;
+const NR_SENDFILE: u64 = 71;
 const NR_PPOLL: u64 = 73;
 const NR_NEWFSTATAT: u64 = 79;
 const NR_FSTAT: u64 = 80;
@@ -78,6 +82,7 @@ const NR_CLONE: u64 = 220;
 const NR_EXECVE: u64 = 221;
 const NR_MMAP: u64 = 222;
 const NR_WAIT4: u64 = 260;
+pub const NR_MEMBARRIER: u64 = 283;
 /// Only the kernel of the scenario `gate` has this one, for `vforksmp`
 /// (`kernel/src/kernel/sched/gate.rs`).
 pub const NR_GATE: u64 = 0x6761_7465;
@@ -91,6 +96,7 @@ pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;
 pub const EINTR: i64 = 4;
 pub const EIO: i64 = 5;
+pub const ENXIO: i64 = 6;
 pub const ENOEXEC: i64 = 8;
 pub const EBADF: i64 = 9;
 pub const ECHILD: i64 = 10;
@@ -107,6 +113,7 @@ pub const EMFILE: i64 = 24;
 pub const ENOTTY: i64 = 25;
 pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
+pub const ESPIPE: i64 = 29;
 pub const EPIPE: i64 = 32;
 pub const ERANGE: i64 = 34;
 pub const ENAMETOOLONG: i64 = 36;
@@ -131,6 +138,12 @@ pub const O_CLOEXEC: u32 = 0x8_0000;
 pub const AT_FDCWD: i32 = -100;
 /// `unlinkat`'s flag: remove a directory (`linux/fcntl.h:181`).
 pub const AT_REMOVEDIR: u32 = 0x200;
+/// What `lseek` counts from (`linux/fs.h:52-56`).
+pub const SEEK_SET: u32 = 0;
+pub const SEEK_CUR: u32 = 1;
+pub const SEEK_END: u32 = 2;
+pub const SEEK_DATA: u32 = 3;
+pub const SEEK_HOLE: u32 = 4;
 /// `newfstatat`'s flags (`linux/fcntl.h:133-139`).
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 pub const AT_NO_AUTOMOUNT: u32 = 0x800;
@@ -1010,6 +1023,37 @@ pub fn writev(fd: u32, pieces: &[[u64; 2]]) -> i64 {
 /// `bytes` as a piece for [`writev`].
 pub fn piece(bytes: &[u8]) -> [u64; 2] {
     [bytes.as_ptr() as u64, bytes.len() as u64]
+}
+
+/// `readv(fd, pieces)`: the bytes read, 0 at the end of the file, or a negative
+/// errno. The kernel writes to the pieces, so make those of Rust objects with
+/// [`piece_mut`].
+pub fn readv(fd: u32, pieces: &[[u64; 2]]) -> i64 {
+    syscall3(NR_READV, fd as u64, pieces.as_ptr() as u64, pieces.len() as u64)
+}
+
+/// `bytes` as a piece for [`readv`].
+pub fn piece_mut(bytes: &mut [u8]) -> [u64; 2] {
+    [bytes.as_mut_ptr() as u64, bytes.len() as u64]
+}
+
+/// `lseek(fd, offset, whence)`: the new position, or a negative errno.
+pub fn lseek(fd: u32, offset: i64, whence: u32) -> i64 {
+    syscall3(NR_LSEEK, fd as u64, offset as u64, whence as u64)
+}
+
+/// `sendfile(to, from, offset, count)`: the bytes copied, 0 at the end of the
+/// file, or a negative errno. With an `offset` it reads there, and moves that in
+/// place of the position of `from`.
+pub fn sendfile(to: u32, from: u32, offset: Option<&mut i64>, count: usize) -> i64 {
+    sendfile_raw(to, from, offset.map_or(0, |offset| (&raw mut *offset) as u64), count)
+}
+
+/// `sendfile` with any address for the offset, so a program can hand the kernel
+/// a bad one. It must not be the address of a Rust object: use [`sendfile`] for
+/// those.
+pub fn sendfile_raw(to: u32, from: u32, offset: u64, count: usize) -> i64 {
+    syscall6(NR_SENDFILE, [to as u64, from as u64, offset, count as u64, 0, 0])
 }
 
 /// `uname(name)`: 0 with six fields of 65 bytes in `name`, or a negative

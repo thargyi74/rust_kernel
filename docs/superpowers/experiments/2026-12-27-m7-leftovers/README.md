@@ -7,3 +7,6 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | Part | Patch | What it breaks | What must happen |
 |---|---|---|---|
 | 1 | `01-clock-skew` | The clock of CPU 0 is 1 ms ahead of that of CPU 1, and so on | `cargo xtask scenario boot-smp` fails: `timetest: FAIL step 3`. `boot` passes: with one CPU nobody can see it |
+| 1 | `02-readv-in-a-loop` | `readv` makes one read for each piece | `cargo xtask scenario boot` fails with a timeout: `pipetest` waits for ever in step 14. The leak self-test runs `pipetest` first, so the log ends before its line |
+| 1 | `03-sendfile-without-a-position-lock` | One step of `sendfile` does not keep the position of the input | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 10`, most likely in the leak self-test, which then panics |
+| 1 | `04-sendfile-locks-as-given` | `sendfile` takes the lock of the input first and then that of the output, in place of the lower address first | `cargo xtask scenario boot-smp` fails: two programs wait for each other in `fstest` step 29. After 20 seconds it says `fstest: FAIL step 29`, most likely in the leak self-test, which then panics |

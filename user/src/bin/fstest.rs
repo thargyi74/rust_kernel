@@ -4,7 +4,8 @@
 //! files in `/tmp` with `unlinkat` (M5 plan, Tasks 8-10); `newfstatat`,
 //! `getdents64`, `chdir` and `getcwd` (M6 plan, Task 13); `fcntl`, `O_APPEND`,
 //! `writev` and the small calls (Task 14); hard links and `/dev/null`
-//! (Task 18). Each step prints `fstest: <what> OK`, or `fstest: FAIL step N`
+//! (Task 18); `lseek`, `readv` and `sendfile` (M7 leftovers plan, Task 2).
+//! Each step prints `fstest: <what> OK`, or `fstest: FAIL step N`
 //! and returns N. With `argv[1] == "quiet"` it prints only failures; with
 //! `load` it says on fd 2 what works, for `loadtest`. It must
 //! start with only fds 0-2 open, and nobody else may use `/tmp` meanwhile.
@@ -20,10 +21,11 @@ mod sys;
 
 use sys::{
     AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EBADF, EEXIST, EFAULT,
-    EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOSPC, ENOSYS, ENOTDIR, ERANGE, F_DUPFD,
-    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_CREAT,
-    O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Stat, fcntl,
-    message_byte, piece, writev,
+    EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOSPC, ENOSYS, ENOTDIR, ENXIO, ERANGE, ESPIPE,
+    F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR,
+    SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET, Stat, fcntl, lseek, message_byte, piece, piece_mut, readv, sendfile,
+    writev,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -91,7 +93,10 @@ fn run() -> Result<(), u8> {
     fcntl_commands()?;
     appending()?;
     small_calls()?;
-    links_and_null()
+    links_and_null()?;
+    seeking()?;
+    several_pieces()?;
+    sending()
 }
 
 /// Steps 1-4. They leave fd 3 inside the message and fd 4 at its end.
@@ -654,7 +659,7 @@ fn small_calls() -> Result<(), u8> {
     check(sys::syscall3(sys::NR_SYNC, 0, 0, 0) == 0, 25)?;
     // The kernel names the call in one line, not two.
     for _ in 0..2 {
-        check(sys::syscall3(sys::NR_SENDFILE, 0, 0, 0) == -ENOSYS, 25)?;
+        check(sys::syscall3(sys::NR_MEMBARRIER, 0, 0, 0) == -ENOSYS, 25)?;
     }
     ok(b"writev, uname, ids");
     Ok(())
@@ -696,4 +701,190 @@ fn links_and_null() -> Result<(), u8> {
     check(sys::close(3) == 0, 27)?;
     ok(b"/dev/null");
     Ok(())
+}
+
+/// The position of `fd`.
+fn at(fd: u32) -> i64 {
+    lseek(fd, 0, SEEK_CUR)
+}
+
+/// Step 28. It ends with only fds 0-2 open and nothing in `/tmp`.
+fn seeking() -> Result<(), u8> {
+    let mut buf = [0u8; 16];
+    check(open(MESSAGE, O_RDONLY) == 3 && reads(3, 0, 5) && at(3) == 5, 28)?;
+    check(lseek(3, 100, SEEK_SET) == 100 && reads(3, 100, 10) && lseek(3, -10, SEEK_CUR) == 100, 28)?;
+    check(lseek(3, -3, SEEK_END) == 12_285, 28)?;
+    check(sys::read(3, &mut buf) == 3 && is_message(&buf[..3], 12_285), 28)?;
+    // An error leaves the position alone.
+    check(lseek(3, -1, SEEK_SET) == -EINVAL && lseek(3, 0, 5) == -EINVAL && at(3) == 12_288, 28)?;
+    check(lseek(3, 7, SEEK_DATA) == 7 && lseek(3, 7, SEEK_HOLE) == 12_288, 28)?;
+    check(lseek(3, 12_288, SEEK_DATA) == -ENXIO, 28)?;
+    check(lseek(3, i64::MAX, SEEK_SET) == i64::MAX && sys::read(3, &mut buf) == 0, 28)?;
+    check(sys::close(3) == 0 && lseek(3, 0, SEEK_SET) == -EBADF, 28)?;
+
+    // A directory, from its start again.
+    let (mut first, mut second) = ([0u8; 256], [0u8; 256]);
+    check(open(b"/etc\0", O_DIRECTORY) == 3, 28)?;
+    let n = sys::getdents64(3, &mut first);
+    check(n > 0 && sys::getdents64(3, &mut second) == 0 && lseek(3, 0, SEEK_SET) == 0, 28)?;
+    check(sys::getdents64(3, &mut second) == n && first == second, 28)?;
+    check(lseek(3, 0, SEEK_END) == -EINVAL && sys::close(3) == 0, 28)?;
+
+    check(open(b"/dev/null\0", O_RDWR) == 3 && lseek(3, 7, SEEK_SET) == 0 && sys::close(3) == 0, 28)?;
+    let mut fds = [0; 2];
+    check(sys::pipe2(&mut fds, 0) == 0 && lseek(3, 0, SEEK_SET) == -ESPIPE, 28)?;
+    check(lseek(4, 0, SEEK_SET) == -ESPIPE && sys::close(3) == 0 && sys::close(4) == 0, 28)?;
+
+    // A gap reads as zeros.
+    let mut whole = [0xffu8; 400];
+    check(create(TMP_A, O_EXCL | O_RDWR) == 3 && sys::write(3, b"ab") == 2, 28)?;
+    check(lseek(3, 300, SEEK_SET) == 300 && sys::write(3, b"z") == 1 && lseek(3, 0, SEEK_SET) == 0, 28)?;
+    check(sys::read(3, &mut whole) == 301 && whole[..2] == *b"ab" && whole[300] == b'z', 28)?;
+    check(whole[2..300].iter().all(|&b| b == 0), 28)?;
+    // Nothing can be written past the largest file.
+    for far in [i64::MAX, 65_536] {
+        check(lseek(3, far, SEEK_SET) == far && sys::write(3, b"x") == -EFBIG, 28)?;
+        check(sys::read(3, &mut whole) == 0 && at(3) == far && stat(TMP_A).is_ok_and(|s| s.size == 301), 28)?;
+    }
+    check(sys::close(3) == 0 && unlink(TMP_A) == 0, 28)?;
+    ok(b"lseek");
+    Ok(())
+}
+
+/// Step 29: `readv` from a file. It ends with only fds 0-2 open.
+fn several_pieces() -> Result<(), u8> {
+    let mut text = [0u8; 16];
+    check(open(MESSAGE, O_RDONLY) == 3, 29)?;
+    let (a, b) = text.split_at_mut(5);
+    check(readv(3, &[piece_mut(a), [0, 0], piece_mut(b)]) == 16 && is_message(&text, 0), 29)?;
+
+    // What arrived before a bad piece counts, and nothing else.
+    check(lseek(3, 0, SEEK_SET) == 0, 29)?;
+    check(readv(3, &[piece_mut(&mut text[..5]), [UNMAPPED, 4]]) == 5 && at(3) == 5 && is_message(&text[..5], 0), 29)?;
+    check(readv(3, &[[UNMAPPED, 4], piece_mut(&mut text)]) == -EFAULT && at(3) == 5, 29)?;
+    // A kernel address is seen before anything is read.
+    text.fill(0);
+    check(readv(3, &[piece_mut(&mut text[..5]), [KERNEL_IMAGE, 4]]) == -EFAULT && at(3) == 5, 29)?;
+    check(text == [0; 16], 29)?;
+    check(readv(3, &[[0, 0]; 1024]) == 0 && readv(3, &[[0, 0]; 1025]) == -EINVAL, 29)?;
+    check(readv(3, &[piece_mut(&mut text), [0, 1 << 63]]) == -EINVAL && at(3) == 5, 29)?;
+    check(sys::close(3) == 0 && readv(3, &[]) == -EBADF, 29)?;
+    ok(b"readv");
+    Ok(())
+}
+
+/// Whether the next `n` bytes of `fd` are the message's from `from` on.
+fn holds(fd: u32, from: usize, n: usize) -> bool {
+    let mut buf = [0u8; 5000];
+    sys::read(fd, &mut buf[..n]) == n as i64 && is_message(&buf[..n], from)
+}
+
+const TMP_B: &[u8] = b"/tmp/b\0";
+
+/// Step 29 as well: `sendfile` between files. It ends with only fds 0-2 open
+/// and nothing in `/tmp`.
+fn sending() -> Result<(), u8> {
+    check(open(MESSAGE, O_RDONLY) == 3 && create(TMP_A, O_EXCL | O_RDWR) == 4, 29)?;
+    check(lseek(3, 10, SEEK_SET) == 10 && sendfile(4, 3, None, 5000) == 5000, 29)?;
+    check(at(3) == 5010 && at(4) == 5000, 29)?;
+    // With an offset, the input's own position plays no part.
+    let mut offset = 12_000;
+    check(sendfile(4, 3, Some(&mut offset), 1000) == 288 && offset == 12_288 && at(3) == 5010, 29)?;
+    check(sendfile(4, 3, Some(&mut offset), 1000) == 0 && sendfile(4, 3, None, 0) == 0 && at(4) == 5288, 29)?;
+    check(lseek(4, 0, SEEK_SET) == 0 && holds(4, 10, 5000) && holds(4, 12_000, 288), 29)?;
+
+    send_errors()?;
+
+    // One open file on both sides: it writes the same bytes to the same place.
+    check(lseek(4, 50, SEEK_SET) == 50 && sendfile(4, 4, None, 100) == 100 && at(4) == 150, 29)?;
+    check(lseek(4, 0, SEEK_SET) == 0 && holds(4, 10, 5000) && holds(4, 12_000, 288), 29)?;
+    // Two opens of one file: its start goes to its end.
+    check(open(TMP_A, O_RDONLY) == 5 && sendfile(4, 5, None, 100) == 100 && sys::close(5) == 0, 29)?;
+    check(lseek(4, 5288, SEEK_SET) == 5288 && holds(4, 10, 100), 29)?;
+    check(sys::read(4, &mut [0u8; 1]) == 0, 29)?;
+    ok(b"sendfile");
+
+    check(create(TMP_B, O_EXCL | O_RDWR) == 5 && sys::write(5, &[b'b'; 4096]) == 4096, 29)?;
+    check(opposite_directions(), 29)?;
+    check((3..6).all(|fd| sys::close(fd) == 0) && unlink(TMP_A) == 0 && unlink(TMP_B) == 0, 29)?;
+    ok(b"sendfile in two directions at once");
+    Ok(())
+}
+
+/// The errors of `sendfile`, with the message on fd 3 and `/tmp/a` on fd 4. No
+/// position moves.
+fn send_errors() -> Result<(), u8> {
+    check(sendfile(3, 3, None, 1) == -EBADF && sendfile(4, 60, None, 1) == -EBADF, 29)?;
+    check(sendfile(60, 3, None, 1) == -EBADF, 29)?;
+    let mut offset = -1;
+    check(sendfile(4, 3, Some(&mut offset), 1) == -EINVAL && offset == -1, 29)?;
+    check(sys::sendfile_raw(4, 3, UNMAPPED, 1) == -EFAULT, 29)?;
+    check(open(TMP_A, O_WRONLY | O_APPEND) == 5, 29)?;
+    check(sendfile(5, 3, None, 1) == -EINVAL && sendfile(4, 5, None, 1) == -EBADF && sys::close(5) == 0, 29)?;
+    // Inputs that have no positions.
+    let mut fds = [0; 2];
+    offset = 0;
+    check(sys::pipe2(&mut fds, 0) == 0 && fds == [5, 6] && sys::write(6, b"x") == 1, 29)?;
+    check(sendfile(4, 5, None, 1) == -EINVAL && sendfile(4, 5, Some(&mut offset), 1) == -ESPIPE, 29)?;
+    check(sys::close(5) == 0 && sys::close(6) == 0, 29)?;
+    check(open(b"/etc\0", O_DIRECTORY) == 5 && sendfile(4, 5, None, 1) == -EINVAL && sys::close(5) == 0, 29)?;
+    check(at(3) == 5010 && at(4) == 5288, 29)
+}
+
+/// Copies from fd `from` to fd `to` again and again, always from the start. Runs
+/// on `cpu`.
+fn copy_often(cpu: u32, from: u32, to: u32) -> i32 {
+    // The leak self-test runs all of this six times.
+    let rounds = if sys::loud() { 2000 } else { 200 };
+    if sys::sched_setaffinity(1 << cpu) != 0 {
+        return 1;
+    }
+    for _ in 0..rounds {
+        // The other child does the same, so each position may be anywhere up to
+        // 8,192 a moment later.
+        if lseek(from, 0, SEEK_SET) != 0 || lseek(to, 0, SEEK_SET) != 0 {
+            return 2;
+        }
+        if !(0..=4096).contains(&sendfile(to, from, None, 4096)) {
+            return 3;
+        }
+    }
+    0
+}
+
+/// Two children share the open files on fds 4 and 5, and copy in opposite
+/// directions, on two CPUs if there are two. If each held one file and waited
+/// for the other one, they would never end.
+fn opposite_directions() -> bool {
+    let usable = sys::sched_getaffinity();
+    if usable == 0 {
+        return false;
+    }
+    let others = usable & (usable - 1);
+    let cpus = [usable, if others != 0 { others } else { usable }].map(|mask| mask.trailing_zeros());
+    let start = sys::read_cntvct();
+    let mut pids = [0; 2];
+    for (pid, (cpu, from, to)) in pids.iter_mut().zip([(cpus[0], 4, 5), (cpus[1], 5, 4)]) {
+        *pid = sys::fork();
+        if *pid == 0 {
+            sys::exit(copy_often(cpu, from, to));
+        }
+    }
+    pids.into_iter().all(|pid| ends_well(pid, start))
+}
+
+/// Whether child `pid` ends with exit code 0, within 20 seconds after `start`. A
+/// child that waits for a lock cannot be killed, so this one never waits for it
+/// without a limit.
+fn ends_well(pid: i64, start: u64) -> bool {
+    let mut status = -1;
+    while pid > 0 {
+        match sys::wait4(pid as i32, &mut status, sys::WNOHANG) {
+            0 if sys::ms_since(start) < sys::patience(20_000) => {
+                sys::nanosleep(0, 1_000_000, &mut [0; 2]);
+            }
+            reaped => return reaped == pid && status == 0,
+        }
+    }
+    false
 }

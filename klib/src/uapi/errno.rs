@@ -52,6 +52,8 @@ pub const ENOTTY: i64 = 25;
 pub const EFBIG: i64 = 27;
 /// No space left on device (`errno-base.h:32`).
 pub const ENOSPC: i64 = 28;
+/// Illegal seek (`errno-base.h:33`): a pipe or a terminal has no positions.
+pub const ESPIPE: i64 = 29;
 /// Broken pipe (`errno-base.h:36`).
 pub const EPIPE: i64 = 32;
 /// Math result not representable (`errno-base.h:38`): `getcwd`'s buffer is too small.

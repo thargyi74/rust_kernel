@@ -24,7 +24,7 @@ use crate::kernel::task::{Task, TaskState};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use foundation::sync::{SpinLock, SpinLockGuard};
-use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
+use foundation::uaccess::{Dest, Source, UserPtr, copy_to_user};
 use klib::fs::open::{OpenFlags, pipe2_flags};
 use klib::fs::pipe::{PIPE_BUF, PipeRing, writable_now};
 use klib::signal::ERESTARTSYS;
@@ -128,7 +128,7 @@ impl FileOps for PipeReader {
     /// once it has no writer; until then the call sleeps, or gives `-EAGAIN`
     /// with `O_NONBLOCK`; a signal ends the sleep with `-ERESTARTSYS`, before
     /// any byte has moved. Bytes that could not be copied out stay in the pipe.
-    fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
+    fn read(&self, file: &File, to: &mut Dest<'_>, count: usize) -> Result<usize, i64> {
         if count == 0 {
             return Ok(0);
         }
@@ -155,25 +155,27 @@ impl FileOps for PipeReader {
             if n == 0 {
                 break;
             }
-            // `sys_read` checked the whole range, so this does not wrap.
-            if copy_to_user(UserPtr(buf.0 + done as u64), &stage[..n]).is_err() {
+            let arrived = to.put(done, &stage[..n]);
+            if arrived > 0 {
+                let writers = {
+                    let mut inner = self.0.inner.lock();
+                    // Still the same bytes: writers only add some, and this
+                    // reader has the turn.
+                    inner.ring.consume(arrived);
+                    // Any space at all may be what a writer waits for.
+                    inner.wr_wait.take()
+                };
+                wake_all(writers);
+                done += arrived;
+            }
+            if arrived < n {
                 return if done > 0 { Ok(done) } else { Err(-EFAULT) };
             }
-            let writers = {
-                let mut inner = self.0.inner.lock();
-                // Still the same bytes: writers only add some, and this
-                // reader has the turn.
-                inner.ring.consume(n);
-                // Any space at all may be what a writer waits for.
-                inner.wr_wait.take()
-            };
-            wake_all(writers);
-            done += n;
         }
         Ok(done)
     }
 
-    fn write(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
+    fn write(&self, _: &File, _: &Source<'_>, _: usize) -> Result<usize, i64> {
         Err(-EBADF)
     }
 
@@ -193,14 +195,24 @@ impl FileOps for PipeReader {
     }
 }
 
+/// A write that goes on: who writes, to which open file, how many bytes in all,
+/// and whether it may sleep while the pipe is full. `O_NONBLOCK` forbids that
+/// too.
+struct Writing<'a> {
+    me: &'a Arc<Task>,
+    file: &'a File,
+    total: usize,
+    may_sleep: bool,
+}
+
 impl PipeWriter {
-    /// Puts `bytes`, a part of a write of `total` bytes, into the pipe, and
-    /// sleeps while it is full. Returns how many went in, and why it stopped
-    /// before the end, if it did: the last reader has gone (`-EPIPE`, and the
-    /// writer gets `SIGPIPE`), or the pipe is full with `O_NONBLOCK`
-    /// (`-EAGAIN`) or for a signal (`-ERESTARTSYS`). A write of at most
-    /// `PIPE_BUF` bytes goes in whole or not at all.
-    fn push(&self, file: &File, me: &Arc<Task>, bytes: &[u8], total: usize) -> (usize, Result<(), i64>) {
+    /// Puts `bytes`, a part of the write `w`, into the pipe, and sleeps while
+    /// it is full. Returns how many went in, and why it stopped before the end,
+    /// if it did: the last reader has gone (`-EPIPE`, and the writer gets
+    /// `SIGPIPE`), or the pipe is full and it may not sleep (`-EAGAIN`) or got a
+    /// signal (`-ERESTARTSYS`). A write of at most `PIPE_BUF` bytes goes in
+    /// whole or not at all.
+    fn push(&self, w: &Writing<'_>, bytes: &[u8]) -> (usize, Result<(), i64>) {
         let mut rest = bytes;
         let done = |rest: &[u8]| bytes.len() - rest.len();
         while !rest.is_empty() {
@@ -208,15 +220,15 @@ impl PipeWriter {
             if inner.readers == 0 {
                 // No signal is sent under a pipe's lock.
                 drop(inner);
-                send_sigpipe(me);
+                send_sigpipe(w.me);
                 return (done(rest), Err(-EPIPE));
             }
-            let n = writable_now(inner.ring.space(), rest.len(), total);
+            let n = writable_now(inner.ring.space(), rest.len(), w.total);
             if n == 0 {
-                if file.nonblock() {
+                if !w.may_sleep || w.file.nonblock() {
                     return (done(rest), Err(-EAGAIN));
                 }
-                if let Err(e) = self.0.sleep(None, inner, me, |p| &mut p.wr_wait) {
+                if let Err(e) = self.0.sleep(None, inner, w.me, |p| &mut p.wr_wait) {
                     return (done(rest), Err(e));
                 }
                 continue;
@@ -229,32 +241,21 @@ impl PipeWriter {
         }
         (done(rest), Ok(()))
     }
-}
 
-impl FileOps for PipeWriter {
-    fn read(&self, _: &File, _: UserPtr, _: usize) -> Result<usize, i64> {
-        Err(-EBADF)
-    }
-
-    /// `anon_pipe_write` (`pipe.c:507-676`): all `count` bytes, sleeping
-    /// while the pipe is full. It ends early when the last reader goes, when
-    /// a piece cannot be copied in, or, when the pipe is full, with
-    /// `O_NONBLOCK` or for a signal; then it returns the bytes written before
-    /// that, or `-EPIPE`, `-EFAULT`, `-EAGAIN` or `-ERESTARTSYS` if there are
-    /// none. With no reader the writer also gets `SIGPIPE`, even if some
-    /// bytes were written.
-    fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
-        let me = current();
+    /// `anon_pipe_write` (`pipe.c:507-676`): all `w.total` bytes. It ends early
+    /// when [`push`](Self::push) stops, or when a piece cannot be copied in;
+    /// then it returns the bytes written before that, or the reason if there are
+    /// none.
+    fn write_all(&self, w: &Writing<'_>, from: &Source<'_>) -> Result<usize, i64> {
         let mut stage = [0; PIPE_BUF];
         let mut done = 0;
         let end = |done: usize, e: i64| if done > 0 { Ok(done) } else { Err(e) };
-        while done < count {
-            let piece = &mut stage[..(count - done).min(PIPE_BUF)];
-            // `sys_write` checked the whole range, so this does not wrap.
-            if copy_from_user(piece, UserPtr(buf.0 + done as u64)).is_err() {
+        while done < w.total {
+            let piece = &mut stage[..(w.total - done).min(PIPE_BUF)];
+            if from.get(done, piece).is_err() {
                 return end(done, -EFAULT);
             }
-            let (n, stopped) = self.push(file, &me, piece, count);
+            let (n, stopped) = self.push(w, piece);
             done += n;
             if let Err(e) = stopped {
                 return end(done, e);
@@ -262,12 +263,44 @@ impl FileOps for PipeWriter {
         }
         Ok(done)
     }
+}
+
+impl FileOps for PipeWriter {
+    fn read(&self, _: &File, _: &mut Dest<'_>, _: usize) -> Result<usize, i64> {
+        Err(-EBADF)
+    }
+
+    /// All `count` bytes, sleeping while the pipe is full. It ends early when
+    /// the last reader goes, when a piece cannot be copied in, or, when the pipe
+    /// is full, with `O_NONBLOCK` or for a signal; then it returns the bytes
+    /// written before that, or `-EPIPE`, `-EFAULT`, `-EAGAIN` or `-ERESTARTSYS`
+    /// if there are none. With no reader the writer also gets `SIGPIPE`, even if
+    /// some bytes were written.
+    fn write(&self, file: &File, from: &Source<'_>, count: usize) -> Result<usize, i64> {
+        self.write_all(&Writing { me: &current(), file, total: count, may_sleep: true }, from)
+    }
+
+    fn write_now(&self, file: &File, from: &Source<'_>, count: usize) -> Result<usize, i64> {
+        self.write_all(&Writing { me: &current(), file, total: count, may_sleep: false }, from)
+    }
+
+    fn wait_room(&self, count: usize) -> Result<(), i64> {
+        let me = current();
+        loop {
+            let inner = self.0.inner.lock();
+            if inner.readers == 0 || inner.ring.space() >= count.min(PIPE_BUF) {
+                return Ok(());
+            }
+            self.0.sleep(None, inner, &me, |p| &mut p.wr_wait)?;
+        }
+    }
 
     /// One record: [`writable_now`] never splits it, so an error means that
     /// nothing went in.
     fn write_record(&self, file: &File, bytes: &[u8]) -> Option<Result<usize, i64>> {
         debug_assert!(bytes.len() <= PIPE_BUF);
-        let (n, stopped) = self.push(file, &current(), bytes, bytes.len());
+        let writing = Writing { me: &current(), file, total: bytes.len(), may_sleep: true };
+        let (n, stopped) = self.push(&writing, bytes);
         Some(stopped.map(|()| n))
     }
 

@@ -80,6 +80,7 @@ Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 
 **What M6 left over (M7)**
 - Clocks: the time of day, from the machine's clock chip, the time since the boot, and the CPU time of a program. No time ever goes back when a program changes its CPU. Without a clock chip, the time of day starts in 1970.
+- Files: `lseek`, `readv`, and `sendfile`, which copies inside the kernel. A `sendfile` that waits for a full pipe never keeps another program from the file.
 
 Known limits of the several CPUs:
 - GICv2 has 8 CPU interfaces, so there are 8 CPUs at most.
@@ -101,8 +102,10 @@ Known limits of the several CPUs:
 | 57 | `close` | |
 | 59 | `pipe2` | `O_CLOEXEC` and `O_NONBLOCK` |
 | 61 | `getdents64` | |
-| 63 | `read` | Files, pipes and the console |
+| 62 | `lseek` | Files and directories; also `SEEK_DATA` and `SEEK_HOLE` |
+| 63, 65 | `read`, `readv` | Files, pipes and the console |
 | 64, 66 | `write`, `writev` | The console, pipes and files in `/tmp` |
+| 71 | `sendfile` | From a file to any open file |
 | 73 | `ppoll` | |
 | 79, 80 | `newfstatat`, `fstat` | |
 | 81 | `sync` | Nothing to do |
@@ -126,7 +129,7 @@ Known limits of the several CPUs:
 | 221 | `execve` | Programs from the boot archive |
 | 260 | `wait4` | |
 
-Any other number gives `-ENOSYS`, and the kernel prints its name once. Busybox asks for two of them and works without: `sendfile` and `socket`.
+Any other number gives `-ENOSYS`, and the kernel prints its name once. Busybox asks for one of them and works without: `socket`.
 
 ## What comes next
 
@@ -380,8 +383,8 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `fault`: reads kernel memory (`fault kernel`), or overflows its 64 KiB stack (`fault stack`); each is killed by SIGSEGV.
 - `undef`: runs an undefined instruction and is killed by SIGILL.
 - `forktest`: `fork`, `wait4`, `getpid`, `getppid`, `execve` and their errors, an orphan adopted by `init`, and a child that preempts its spinning parent.
-- `fstest`: `openat`, `read`, `close`, `dup3`, `unlinkat` and their errors, the 64-fd limit, what `fork` and `execve` do with fds, and scratch files in `/tmp` with their limits.
-- `pipetest`: `pipe2`, blocking and nonblocking pipes, end of file, `-EPIPE`, atomic writes, and M5's exit test: it runs `cat /etc/message` with its output on a pipe and checks every byte.
+- `fstest`: `openat`, `read`, `readv`, `lseek`, `sendfile`, `close`, `dup3`, `unlinkat` and their errors, the 64-fd limit, what `fork` and `execve` do with fds, and scratch files in `/tmp` with their limits.
+- `pipetest`: `pipe2`, blocking and nonblocking pipes, end of file, `-EPIPE`, atomic writes, `readv` and `sendfile` with a pipe, and M5's exit test: it runs `cat /etc/message` with its output on a pipe and checks every byte.
 - `cat`: copies files to its standard output. `init` does not run it; `fstest` and `pipetest` exec it, also to see which fds `execve` closed.
 - `fptest`: each process keeps its own FP/SIMD registers.
 - `memtest`: `brk`, `mmap`, `munmap`, their errors, and what happens when memory runs out.

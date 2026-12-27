@@ -59,12 +59,100 @@ pub fn copy_to_user(dst: UserPtr, src: &[u8]) -> Result<(), BadAddress> {
     }
 }
 
+/// Where a read puts its bytes (Linux `struct iov_iter`): a buffer of the
+/// program, a list of them, or memory of the kernel. Nothing is known about
+/// the user addresses until a copy succeeds.
+pub enum Dest<'a> {
+    /// The buffer at this address. The caller knows its length.
+    User(UserPtr),
+    /// Buffers, one after the other, each with its length.
+    Pieces(&'a [(UserPtr, usize)]),
+    Kernel(&'a mut [u8]),
+}
+
+impl Dest<'_> {
+    /// Puts `bytes` in, `at` bytes from the start of the whole, and returns how
+    /// many arrived. It stops at the first buffer that is bad. Of that one,
+    /// nothing counts, but part of it may already be written; all that went into
+    /// the buffers before it counts. Past the last buffer, nothing arrives.
+    pub fn put(&mut self, at: usize, bytes: &[u8]) -> usize {
+        match self {
+            Dest::User(to) => put_user(*to, at, bytes),
+            Dest::Pieces(pieces) => put_pieces(pieces, at, bytes),
+            Dest::Kernel(to) => match at.checked_add(bytes.len()).and_then(|end| to.get_mut(at..end)) {
+                Some(to) => {
+                    to.copy_from_slice(bytes);
+                    bytes.len()
+                }
+                None => 0,
+            },
+        }
+    }
+}
+
+/// Copies `bytes` to `at` bytes after `to`: all of them, or 0.
+fn put_user(to: UserPtr, at: usize, bytes: &[u8]) -> usize {
+    match to.checked_add(at as u64).map(|to| copy_to_user(to, bytes)) {
+        Some(Ok(())) => bytes.len(),
+        _ => 0,
+    }
+}
+
+fn put_pieces(pieces: &[(UserPtr, usize)], at: usize, bytes: &[u8]) -> usize {
+    let mut skip = at;
+    let mut done = 0;
+    for &(to, len) in pieces {
+        if done == bytes.len() {
+            break;
+        }
+        if skip >= len {
+            skip -= len;
+            continue;
+        }
+        let part = &bytes[done..][..(bytes.len() - done).min(len - skip)];
+        if put_user(to, skip, part) < part.len() {
+            break;
+        }
+        done += part.len();
+        skip = 0;
+    }
+    done
+}
+
+/// Where a write takes its bytes from: a buffer of the program, or memory of
+/// the kernel.
+pub enum Source<'a> {
+    /// The buffer at this address. The caller knows its length.
+    User(UserPtr),
+    Kernel(&'a [u8]),
+}
+
+impl Source<'_> {
+    /// Fills `bytes` from `at` bytes after the start. On an error, part of
+    /// `bytes` may already be written.
+    pub fn get(&self, at: usize, bytes: &mut [u8]) -> Result<(), BadAddress> {
+        match self {
+            Source::User(from) => copy_from_user(bytes, from.checked_add(at as u64).ok_or(BadAddress)?),
+            Source::Kernel(from) => {
+                let from = at.checked_add(bytes.len()).and_then(|end| from.get(at..end));
+                bytes.copy_from_slice(from.ok_or(BadAddress)?);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Reads a `u64` from user memory (Linux `get_user`). Byte by byte, so
 /// not single-copy atomic: fine while no other thread shares the memory.
 pub fn get_user_u64(src: UserPtr) -> Result<u64, BadAddress> {
     let mut bytes = [0; 8];
     copy_from_user(&mut bytes, src)?;
     Ok(u64::from_le_bytes(bytes))
+}
+
+/// Writes a `u64` to user memory (Linux `put_user`).
+pub fn put_user_u64(dst: UserPtr, v: u64) -> Result<(), BadAddress> {
+    copy_to_user(dst, &v.to_le_bytes())
 }
 
 /// Writes an `i32` to user memory (Linux `put_user`).

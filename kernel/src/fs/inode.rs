@@ -78,13 +78,21 @@ impl Inode {
     /// What `stat` tells about the file (`generic_fillattr`,
     /// `fs/stat.c:82-116`).
     pub fn stat(&self) -> Stat {
-        let (rdev, size) = match &self.kind {
-            InodeKind::Dir(_) => (0, 0),
-            InodeKind::File(FileData::Archive(bytes)) => (0, bytes.len()),
-            InodeKind::File(FileData::Scratch(file)) => (0, file.data.lock().size()),
-            InodeKind::CharDev { major, minor } => (encode_dev(*major, *minor), 0),
+        let rdev = match &self.kind {
+            InodeKind::CharDev { major, minor } => encode_dev(*major, *minor),
+            _ => 0,
         };
-        Stat { dev: RAMFS_DEV, ino: self.ino, mode: self.mode, nlink: self.nlink(), rdev, size: size as i64 }
+        let (nlink, size) = (self.nlink(), self.size() as i64);
+        Stat { dev: RAMFS_DEV, ino: self.ino, mode: self.mode, nlink, rdev, size }
+    }
+
+    /// How many bytes a regular file has; 0 for all others (`i_size_read`).
+    pub fn size(&self) -> u64 {
+        match &self.kind {
+            InodeKind::File(FileData::Archive(bytes)) => bytes.len() as u64,
+            InodeKind::File(FileData::Scratch(file)) => file.data.lock().size() as u64,
+            _ => 0,
+        }
     }
 
     /// `S_ISDIR`.

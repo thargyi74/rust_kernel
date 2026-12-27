@@ -59,10 +59,9 @@ const fn wait(wait: &'static str) -> Step {
 }
 
 /// The calls that busybox makes and our kernel does not have (M6 plan,
-/// Decision 15). `cat` tries `sendfile` first, and then reads and writes.
-/// `poweroff` wants to tell a log service about the end, through a `socket`,
-/// and goes on without it.
-const BUSYBOX_UNKNOWN: &[&str] = &["sendfile", "socket"];
+/// Decision 15): `poweroff` wants to tell a log service about the end, through
+/// a `socket`, and goes on without it.
+const BUSYBOX_UNKNOWN: &[&str] = &["socket"];
 
 /// The scenario `busybox`. Quotes split a word in each line that is typed, so
 /// its echo is never taken for the answer. The prompt is the directory, then
@@ -321,6 +320,11 @@ const BOOT_PROGRAMS: &[&str] = &[
     "fstest: writev, uname, ids OK",
     "fstest: two names, one file OK",
     "fstest: /dev/null OK",
+    // Positions, and several bytes at once (M7 leftovers plan, Task 2).
+    "fstest: lseek OK",
+    "fstest: readv OK",
+    "fstest: sendfile OK",
+    "fstest: sendfile in two directions at once OK",
     "init: fstest[",
     "] exited with code 0",
     // Pipes (Review Focus 2 and 3).
@@ -338,6 +342,8 @@ const BOOT_PROGRAMS: &[&str] = &[
     "pipetest: two writers' 4096-byte records stay whole OK",
     "pipetest: a small writev is one record OK",
     "pipetest: ppoll on pipes OK",
+    "pipetest: a readv is one read, and loses no byte OK",
+    "pipetest: sendfile into a pipe goes in whole chunks OK",
     "init: pipetest[",
     "] exited with code 0",
     // FP/SIMD registers per process (M6 plan, Task 6).
@@ -418,6 +424,8 @@ const SMPTEST: &[&str] = &[
     "smptest: a signal from CPU 0 to a busy CPU 1 OK, after ",
     "smptest: a signal to a group misses no new child OK",
     "smptest: a blocked signal to a group reaches a new child OK",
+    "smptest: two sendfiles from one open file send every byte once OK",
+    "smptest: a sendfile that waits for room keeps nobody from the file OK",
     "init: smptest[",
     "] exited with code 0",
 ];
@@ -465,7 +473,7 @@ const BOOT_ANYWHERE: &[&str] = &[
     "init: reaped orphan [",
     "spin 1: done",
     "]: bad frame in rt_sigreturn: pc=",
-    "rust_kernel: unknown system call 71 (sendfile)",
+    "rust_kernel: unknown system call 283 (membarrier)",
 ];
 
 const BOOT_FORBIDDEN: &[&str] = &[

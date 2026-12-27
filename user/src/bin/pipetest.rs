@@ -3,7 +3,8 @@
 //! writes, EOF, `-EPIPE`, what a failed `pipe2` leaves behind, a program
 //! with its output on a pipe, and atomic writes (M5 plan, Tasks 11-12; step
 //! 10 is M5's exit test); small `writev`s and `ppoll` (M6 plan, Tasks 14
-//! and 17). Each step prints `pipetest: <what> OK`, or
+//! and 17); `readv` and `sendfile` (M7 leftovers plan, Task 2). Each step
+//! prints `pipetest: <what> OK`, or
 //! `pipetest: FAIL step N` and returns N. With `argv[1] == "quiet"` it
 //! prints only failures; with `load` it says on fd 2 what works, for
 //! `loadtest`. It must start with only fds 0-2 open; each step
@@ -18,9 +19,10 @@
 mod sys;
 
 use sys::{
-    AT_FDCWD, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
-    POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SIG_DFL, SIG_IGN, SIGPIPE, close, dup3, message_byte, piece,
-    pipe2, pipe2_raw, ppoll, read, sched_yield, spin_ms, write, writev,
+    AT_FDCWD, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_NONBLOCK,
+    O_RDONLY, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SEEK_CUR, SEEK_SET, SIG_DFL, SIG_IGN, SIGPIPE, close,
+    dup3, lseek, message_byte, piece, piece_mut, pipe2, pipe2_raw, ppoll, read, readv, sched_yield, sendfile, spin_ms,
+    write, writev,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -63,7 +65,9 @@ fn run() -> Result<(), u8> {
     cat_through_a_pipe()?;
     atomic_writes()?;
     small_writev()?;
-    poll_pipes()
+    poll_pipes()?;
+    readv_from_a_pipe()?;
+    sendfile_to_a_pipe()
 }
 
 /// Whether `pipe2(flags)` works and gives fds `R` and `W`.
@@ -367,5 +371,64 @@ fn poll_pipes() -> Result<(), u8> {
     check(ppoll(&mut fds, None) == 1 && fds[0].revents == POLLIN && gives(b"x"), 13)?;
     check(exits_0(child) && close_both(), 13)?;
     ok(b"ppoll on pipes");
+    Ok(())
+}
+
+/// Step 14: a `readv` is one read.
+fn readv_from_a_pipe() -> Result<(), u8> {
+    let mut buf = [0u8; 13];
+    check(new_pipe(0) && write(W, b"abc") == 3, 14)?;
+    let (a, b) = buf.split_at_mut(3);
+    // The first piece is full, and the pipe is empty: a read of its own for the
+    // second piece would wait for ever.
+    check(readv(R, &[piece_mut(a), piece_mut(b)]) == 3 && buf[..3] == *b"abc", 14)?;
+    // The bytes for a bad piece stay in the pipe.
+    check(write(W, b"0123456789") == 10, 14)?;
+    check(readv(R, &[piece_mut(&mut buf[..5]), [UNMAPPED, 5]]) == 5 && buf[..5] == *b"01234", 14)?;
+    check(gives(b"56789") && close_both(), 14)?;
+    ok(b"a readv is one read, and loses no byte");
+    Ok(())
+}
+
+/// Where step 15 has the message open.
+const FILE: u32 = 5;
+
+/// Whether the next `n` bytes from `R` are the message's from `from` on.
+fn message_comes(from: usize, n: usize) -> bool {
+    let mut buf = [0u8; 2 * PIPE_BUF];
+    let whole = read(R, &mut buf[..n]) == n as i64;
+    whole && buf[..n].iter().enumerate().all(|(i, &b)| b == message_byte(from + i))
+}
+
+/// Step 15: `sendfile` into a pipe goes in whole chunks of `PIPE_BUF` bytes, and
+/// the position of the file moves by what went in.
+fn sendfile_to_a_pipe() -> Result<(), u8> {
+    let filler = [b'-'; PIPE_BUF];
+    let position = || lseek(FILE, 0, SEEK_CUR);
+    check(new_pipe(O_NONBLOCK), 15)?;
+    check(sys::openat(AT_FDCWD, b"/etc/message\0", O_RDONLY, 0) == i64::from(FILE), 15)?;
+    // 5,192 bytes are free: room for one chunk, and not for two.
+    check(write(W, &filler[..3000]) == 3000, 15)?;
+    check(sendfile(W, FILE, None, MESSAGE_LEN) == 4096 && position() == 4096, 15)?;
+    check(read(R, &mut [0u8; 3000]) == 3000 && message_comes(0, 4096), 15)?;
+    check(sendfile(W, FILE, None, MESSAGE_LEN) == 8192 && position() == 12_288, 15)?;
+    check(message_comes(4096, 8192), 15)?;
+
+    // 100 bytes are free.
+    check(write(W, &filler) == 4096 && write(W, &filler[..3996]) == 3996 && lseek(FILE, 0, SEEK_SET) == 0, 15)?;
+    check(sendfile(W, FILE, None, 200) == -EAGAIN && position() == 0, 15)?;
+    check(sendfile(W, FILE, None, 100) == 100 && position() == 100, 15)?;
+
+    // Nobody reads: `-EPIPE`, and the signal, which ends a child.
+    check(close(R) == 0, 15)?;
+    let child = spawn(|| {
+        sendfile(W, FILE, None, 100);
+        0
+    });
+    let mut status = -1;
+    check(child > 0 && sys::wait4(child as i32, &mut status, 0) == child && status == SIGPIPE, 15)?;
+    check(on_sigpipe(SIG_IGN) && sendfile(W, FILE, None, 100) == -EPIPE && position() == 100, 15)?;
+    check(on_sigpipe(SIG_DFL) && close(W) == 0 && close(FILE) == 0, 15)?;
+    ok(b"sendfile into a pipe goes in whole chunks");
     Ok(())
 }
