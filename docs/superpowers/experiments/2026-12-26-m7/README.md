@@ -83,3 +83,16 @@ With patch 02 the report writes over whatever lies below the overflow stacks in 
 - Patch 12: cases 1 and 2 passed. Then `BUG: page table freed while CPU 0 has it loaded`.
 - Patch 14: `PID 8 gives up its address space, but CPU 0 still has a user table loaded`, in the leak self-test, before the first round.
 - **Patch 13, only to look at: `gate` passed.** CPU 0 went on with a page table that was free already, and nothing could be seen, probably because nobody had used those pages again yet. So a pass without the check in `Drop` says nothing about safety. That is the reason for the check.
+
+**Result for Part 5 (2026-12-27, on the test PC): each patch that must be noticed was noticed, one of them only after a fix of the test.** The first round ran on commit `400084c`, each patch once.
+- Patch 14-no-reader-mutex: `smptest: FAIL step 2`. Patch 15: step 3. Patch 19: step 4. Patch 20: step 1. Patch 22: step 8. Patch 23: step 9, after 33 seconds.
+- Patch 16: `BUG: a user page was taken from the kernel's reserve: 4095 pages are free, 4096 must stay`.
+- Patch 18: `pull self-test: CPU 3 takes no task, with loads [0, 3, 2, 0, 0, 0, 0, 0]`.
+- Patch 21: the report of CPU 1 is missing; the log goes straight to `reboot: Power down`.
+- **Patch 17-window-no-wait-for-idle was not noticed.** `smptest`, the last program before the count, ended on CPU 0. PID 1 is there, too, so the program was always gone completely before PID 1 counted. Since commit `9164712` it ends on another CPU, and the window is 50 ms and not 5.
+- The patches 14-no-reader-mutex and 18 give a compiler warning each, because they leave something unused.
+
+The three forms of 17 ran again on `9164712`:
+- `17-window-only` passes, as it must.
+- `17-window-no-wait-for-idle`: `leak self-test: before 5 runs`. After them 18 pages were missing, and there was one object more in the class of 1,024 bytes. A kernel stack (16 pages) and a `Task` (about 5 KiB, 2 pages) are 18 pages, so this fits one task that is not gone yet.
+- `17-no-wait-for-idle` passes 10 of 10 times, on both commits. The race without the window is too rare to see.

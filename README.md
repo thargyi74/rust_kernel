@@ -26,15 +26,15 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 | **M4** Processes | Scheduler, `fork`/`exec`/`exit`/`wait`, address spaces, page faults | Done | [study](docs/study/04-processes.md), [plan](docs/superpowers/plans/2026-11-30-m4-processes.md) |
 | **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | Done | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
 | **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | Done | [study](docs/study/06-busybox.md), [plan](docs/superpowers/plans/2026-12-24-m6-busybox.md) |
-| **M7** Multi-core | Secondary CPUs, per-CPU data, IPIs, per-CPU run queues | Future | |
+| **M7** Multi-core | Secondary CPUs, per-CPU data, IPIs, per-CPU run queues | In progress: the CPU work is done, what M6 left over comes next | [study](docs/study/07-smp.md), [plan](docs/superpowers/plans/2026-12-26-m7-smp.md) |
 | **M8** x86-64 | Port to x86-64 | Future | |
 | **M9** RISC-V | Port to RISC-V (riscv64) | Future | |
 
 Every milestone has the same steps: study the Linux code, write a plan, build it with tests, then review and close it. The full roadmap, with the Linux files for each milestone, is in [`docs/superpowers/plans/2026-11-25-rust-kernel.md`](docs/superpowers/plans/2026-11-25-rust-kernel.md).
 
-## What works today (M0–M6)
+## What works today (M0–M6, and the CPU part of M7)
 
-Everything here runs on ARM64, on one CPU, in QEMU.
+Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 
 **Boot and console (M1)**
 - A Linux-style ARM64 `Image` that QEMU boots at EL1. A start at EL2 is refused with a clear message.
@@ -71,6 +71,20 @@ Everything here runs on ARM64, on one CPU, in QEMU.
 - A terminal with line and raw mode, echo and erasing. Sessions and process groups: Ctrl-C and Ctrl-\ reach only the group in front.
 - `mmap`, `munmap` and `brk` for private memory, `vfork`, position-independent programs, and FP/SIMD registers for programs. The kernel keeps a small memory reserve: a program that uses up all the rest is killed alone.
 
+**Several CPUs (M7)**
+- The kernel starts up to 8 CPUs through PSCI. A CPU that does not come within 5 seconds stays out, and the kernel goes on with the others.
+- Programs run on every CPU. Each CPU has its own run queue, idle thread, tick and interrupt stack. A new program goes to the CPU with the fewest tasks, a sleeper wakes up on its last CPU or on an idle one, and an idle CPU takes a waiting task from another one.
+- A program can choose its CPUs with `sched_setaffinity`.
+- An address space that two CPUs use after `vfork` is safe: an unmapped page goes from both.
+- A panic stops all other CPUs first and then prints one report.
+
+Known limits of the several CPUs:
+- GICv2 has 8 CPU interfaces, so there are 8 CPUs at most.
+- There are no threads: `clone` works only as `fork` and `vfork`.
+- Only an idle CPU takes tasks from others. With more busy programs than CPUs, one CPU can keep more of them than another.
+- A task that wakes up on a busy CPU waits for the next tick there, up to 4 ms or longer. So does a signal to a program that is busy on another CPU.
+- Each switch to another process empties the CPU's TLB, because there are no ASIDs yet.
+
 **System calls**
 
 | Number | Name | Notes |
@@ -92,7 +106,7 @@ Everything here runs on ARM64, on one CPU, in QEMU.
 | 93, 94 | `exit`, `exit_group` | |
 | 96 | `set_tid_address` | |
 | 101 | `nanosleep` | |
-| 122, 123 | `sched_setaffinity`, `sched_getaffinity` | A process can choose CPUs only for itself; so far only CPU 0 |
+| 122, 123 | `sched_setaffinity`, `sched_getaffinity` | A process can choose CPUs only for itself |
 | 124 | `sched_yield` | |
 | 129, 130 | `kill`, `tkill` | |
 | 133–135, 139 | `rt_sigsuspend`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn` | |
@@ -272,7 +286,8 @@ Run these commands in Ubuntu on the Windows PC.
 | `cargo xtask scenario smp --times 20` | Boots one of the scenarios below, here 20 times. The first failure ends it |
 | `cargo xtask run` | Builds the kernel and boots it in QEMU in your terminal (quit with Ctrl-A, then X) |
 | `cargo xtask run --busybox` | Boots into the shell of a real Linux program, Alpine's busybox (end it with `poweroff -f`) |
-| `cargo xtask run --smp 4` | Boots a machine with 4 CPUs (1 to 8). It goes with the other options |
+| `cargo xtask run --smp 8` | Boots a machine with 8 CPUs (1 to 8; without the option there are 4). It goes with the other options |
+| `cargo xtask measure --smp 4` | Boots a kernel that measures task switches, wake-ups and locks, and prints the times. It is no test |
 | `cargo xtask fetch-busybox` | Downloads that program once and checks its hash. `--file <path>` takes a copy you have already |
 | `cargo xtask build` | Builds the user programs and the cpio archive, then `target/aarch64-unknown-none-softfloat/debug/Image` (the file QEMU boots) |
 | `cargo test` | Runs only the host unit tests (`xtask`, `klib`) |
@@ -321,8 +336,9 @@ Use `-sha256` in place of `-sha1` if the name starts with `.SIGN.RSA256.`. The r
 
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
-`cargo xtask test` boots 26 scenarios. All have one CPU, but for the six `smp` ones and `gate`. All but `boot`, `el2`, `rdinit`, `tty`, `busybox` and `busybox-ctrl-c` are built with the cargo feature `test-<name>` (`smp-8` with `test-smp`):
-- `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `vforksmp`, `memtest` and `sigtest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
+`cargo xtask test` boots 34 scenarios. All have one CPU, but for `gate`, `load`, `tty-load` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
+- `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `vforksmp`, `memtest`, `sigtest` and `smptest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
+- `boot-smp`, `tty-smp`, `busybox-smp` and `busybox-ctrl-c-smp`: the same as `boot`, `tty`, `busybox` and `busybox-ctrl-c`, but with 4 CPUs. In `boot-smp`, `smptest` really has several CPUs.
 - `panic`: it must print Linux's panic banner and power off.
 - `el2`: QEMU started at EL2; the kernel must refuse with a clear panic message.
 - `fault`: a breakpoint before the MMU is on; it must print Linux's `Internal error: Oops - BRK` report and panic with `Oops - BRK: Fatal exception`.
@@ -341,7 +357,11 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 - `smp-panic`: CPU 2 panics while the others print. They must stop first; one complete report, and nothing after it.
 - `smp-panic-two`: CPUs 1 and 2 panic at the same time. Only one of them may report.
 - `smp-panic-console`: CPU 2 panics while CPU 1 is inside a message that never ends. The report comes all the same, on a new line.
+- `smp-panic-off`: CPU 1 panics while CPU 0 powers the machine off. The report must still come.
 - `gate`: `vforksmp` runs as PID 1 on two of four CPUs. After `vfork`, parent and child share their memory, and each one runs on its own CPU. A page that one of them unmaps must be gone on both CPUs (100 and 50 rounds), and a parent that is killed must not keep the old page tables in use (20 rounds). The kernel holds the processes at the right places, and counts only rounds in which every step had its place and its order.
+- `reserve-smp`: two programs with much memory `fork` at the same time on two CPUs, and there is not enough for both. The kernel must keep its memory reserve, both parents must live on, and all pages must come back.
+- `load`: `loadtest` runs as PID 1. Eight lanes run the test programs of M4 to M6 and `smptest` at the same time, ten rounds each.
+- `tty-load`: `ttytest` with six busy programs beside it.
 - `sea`: a bus error before the MMU is on; it must die with `synchronous external abort`, as Linux's `do_sea` does.
 - `rdinit`: the boot command line `rdinit=` chooses the first program and its arguments.
 - `tty`: `ttytest` runs as PID 1, and the test types its answers: lines and their editing, raw mode, `ppoll`, and Ctrl-C with job control.
@@ -361,9 +381,11 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `memtest`: `brk`, `mmap`, `munmap`, their errors, and what happens when memory runs out.
 - `pie`: a static PIE program, which the kernel loads at another address than the one it was linked for.
 - `vforktest`: `vfork`, with an exec, a failed exec and a child that dies.
-- `vforksmp`: `vfork` on two CPUs, for the scenario `gate`. The leak self-test runs it with `quiet`, on one CPU. `init` does not run it.
+- `vforksmp`: `vfork` on two CPUs, for the scenario `gate`. The leak self-test runs it with `quiet`. `init` does not run it.
+- `smptest`: what two programs on two CPUs must not break: pipes and files that they share, moves between CPUs, and signals. With one CPU it does nothing. `smptest measure` prints how long some things take.
+- `loadtest`: runs the other test programs, many at the same time, for the scenario `load`. `init` does not run it.
 - `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions.
-- `ttytest`: the terminal. It runs only in the scenario `tty`, because somebody must type.
+- `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp` and `tty-load`, because somebody must type.
 - `spin`: two copies (`spin 1`, `spin 2`) run at once; each checks that `x19`-`x28` and `TPIDR_EL0` survive preemption.
 
 It also checks that the kernel depends on no outside crates, that `unsafe` appears in the user programs only in `user/src/sys.rs`, and it runs clippy on every kernel crate and the user crate. It disassembles the default kernel, too: no atomic read-modify-write outside an allowlist (`SpinLock`, `Arc`), and no `dc zva`, because neither is reliable with the MMU off; and both exception-return paths must mask all of DAIF first. It prints one `xtask: policy:` line for each of these rules.

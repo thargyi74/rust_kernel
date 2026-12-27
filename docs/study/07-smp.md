@@ -196,3 +196,86 @@ The user answered on 2026-12-26: option A for all six questions, with one more r
    - B. They become a small milestone of their own.
    - C. They come first, before the CPUs.
    - **Answer (user, 2026-12-26): A.**
+
+## What really happened (CPU parts, built and tested 2026-12-26 to 2026-12-27)
+
+M7 is not closed yet: the leftovers of M6 (question 6) come next. This section is about the CPUs, Parts 1 to 5 of [the plan](../superpowers/plans/2026-12-26-m7-smp.md).
+
+Programs now run on 1 to 8 CPUs. On the test PC all **34 scenarios** pass, with 429 tests in `klib` and 59 in `xtask`. A full run takes about 9 minutes; M6 had 18 scenarios. The scenarios for several CPUs were also repeated: `gate` 50 times and later 30 more, `load` 25 times, `boot-smp` and `tty-load` 20 times, `smp` 50 times. None of these runs failed.
+
+**What the reviews found.** A fresh Opus reviewer read each part before its PC round:
+- Part 1 (per-CPU data, locks): nothing important. The expected result of one experiment was too narrow.
+- Part 2 (CPU start, interrupts between CPUs, panic): no scenario had a CPU that is stuck inside a console message.
+- Part 3 (tasks on every CPU, the sleeping `Mutex`): no test let tasks change their CPU freely.
+- Part 4 (the `vfork` gate): the gate did not notice an exit that unloads its page table too late.
+- Part 5 (programs on every CPU, load): a signal to a process group could miss a child that was just being made, if the forking program blocked the signal. This was a real kernel bug: in Linux the child gets the signal. Also one line that clippy refuses.
+
+**What the PC found.** No wrong behaviour of the kernel, but three weak or wrong tests:
+1. In Part 3 a patch that breaks a wake-up was not noticed. The race is forced now.
+2. In Part 5 the busybox test read the columns of `ls`, and new programs had moved them. It asks for one name in a line now.
+3. In Part 5 the leak self-test did not notice that it no longer waits for the other CPUs. `smptest` had ended on CPU 0, where PID 1 counts, and there everything is over before the count. It ends on another CPU now, and the experiment sees that the memory of one task is not back yet.
+
+The third one came from a test step that was added after the review. **What we learned:** an experiment that is not noticed says as much as a test that fails. Without the patches, all tests were green and one of them proved nothing.
+
+**The experiments:** 31 [patches](../superpowers/experiments/2026-12-26-m7/README.md). Each one that must be noticed has been noticed in the end. Three passed: one is a control that must pass, and for the other two a pass proves nothing (13 and `17-no-wait-for-idle`).
+
+**Where we differ from Linux on purpose:**
+- Only an idle CPU takes tasks from others. There is no timer that balances busy CPUs.
+- There is no wake-up preemption and no kernel preemption, and there are no ASIDs.
+- A `fork` that finds a waiting signal starts again after it, for every signal. Linux does it only if the caller must die, and gives other group signals to the child.
+- One read of a pipe gives at most what is there at its first look.
+- The sleeping `Mutex` does not hand itself to the next waiter, so a waiter can lose its turn several times.
+- Only CPU 0 runs the timers of sleeping programs.
+
+**Before later milestones:**
+- **Before real hardware:** a page that a program executes needs an instruction-cache flush, now on every CPU. QEMU has no caches and a stricter memory order than ARM, so no test sees such a mistake.
+- **Before an interactive desktop:** wake-up preemption (see the numbers below).
+
+**Small issues that we did not fix (minors):**
+- The policy check allows atomic read-modify-writes by the name of the function. A new caller that runs with the MMU off would pass.
+- `cargo xtask test` runs clippy without the test features, so their code is only compiled.
+- `set_cpus_allowed_current` on an idle task does not panic if the mask holds its CPU, although its comment says that it panics.
+- A few old comments are out of date (`irq.rs`, `init/main.rs`, `xtask/src/main.rs`), and three test programs have a double empty line.
+
+## The numbers (CPU parts, measured 2026-12-27)
+
+Measured with `cargo xtask measure --smp <n>` on commit `400084c`, on the test PC: an x86 PC with 8 CPUs, Ubuntu under WSL 2, QEMU 10.2.1 `virt`, `cortex-a72`, 512 MiB, rustc 1.101.0. **QEMU imitates the ARM CPU in software, and the kernel is a debug build without optimization.** So the numbers can be compared with each other, but not with a real machine. A look at the counter takes about 0.3 µs by itself.
+
+Each cell is the median / the 95th percentile / the maximum, in µs. Medians and percentiles are right to about 6%; the maximum is exact. "Alone" is `smptest measure`, one operation at a time. "Load" is `loadtest`, eight lanes of test programs.
+
+| Alone | 1 CPU | 2 CPUs | 4 CPUs | Samples (1, 2, 4 CPUs) |
+|---|---|---|---|---|
+| Switch with another page table | 70 / 111 / 304 | 86 / 188 / 698 | 98 / 254 / 1,061 | 8,452, 16,792, 15,494 |
+| – of it: page table and TLB flush | 4.6 / 7.4 / 83 | 5.6 / 15 / 116 | 6.6 / 17 / 314 | the same |
+| Lock of a run queue | 1.7 / 2.7 / 69 | 1.8 / 4.8 / 258 | 1.9 / 8.2 / 405 | 69,760, 148,927, 154,206 |
+| Wake-up on the same CPU | 197 / 360 / 3,904 | 221 / 492 / 4,756 | 229 / 688 / 4,681 | 4,356, 4,323, 4,304 |
+| Wake-up on another CPU, idle | – | 188 / 328 / 816 | 213 / 426 / 932 | –, 3,575, 2,940 |
+| Wake-up on another CPU, busy | – | 1,704 / 2,359 / 3,767 | 3,670 / 3,932 / 4,287 | –, 404, 403 |
+| Signal to a program that is busy on another CPU | – | 539 / 2,401 / 3,366 | 760 / 1,642 / 2,652 | –, 200, 200 |
+| A program reads 64 pages right after a switch | 23 / 25 / 393 | 23 / 52 / 963 | 23 / 54 / 289 | 2,000 each |
+| – and once more | 5.0 / 5.2 / 59 | 5.1 / 11 / 135 | 5.1 / 12 / 326 | 2,000 each |
+
+| Load | 1 CPU | 2 CPUs | 4 CPUs | Samples (1, 2, 4 CPUs) |
+|---|---|---|---|---|
+| Switch with another page table | 139 / 221 / 911 | 127 / 229 / 1,707 | 164 / 393 / 4,882 | 18,290, 29,040, 32,719 |
+| Lock of a run queue | 1.6 / 4.1 / 253 | 1.6 / 4.6 / 1,732 | 2.0 / 9.2 / 2,834 | 290,450, 675,180, 751,252 |
+| Wake-up on the same CPU, busy | 754 / 19,923 / 85,612 | 655 / 9,961 / 56,256 | 754 / 8,913 / 41,436 | 5,418, 6,016, 2,316 |
+| Wake-up on another CPU, idle | – | 328 / 786 / 15,186 | 295 / 852 / 35,667 | –, 346, 4,934 |
+| Wake-up on another CPU, busy | – | 1,901 / 11,534 / 52,990 | 1,507 / 8,389 / 52,114 | –, 4,976, 5,547 |
+| Time of the whole test | 52.3 s | 42.2 to 43.2 s (3 runs) | 37.4 to 40.5 s (3 runs) | 1, 3, 3 |
+
+With one CPU `loadtest` skips 20 of its 180 programs, because `smptest` needs two. So its 52 seconds are for less work, and the three times are not an exact comparison. We did not look for the reason why four CPUs are only a little faster than two.
+
+**What they say about ASIDs (question 4): not urgent.** The flush is about 7% of a switch. More time goes later, when the program fills the TLB again: about 18 µs for 64 pages. Together that is a quarter to a third of a switch here, for a program that uses 64 pages. An optimized kernel would make the rest of the switch smaller and so this part larger. So measure again with an optimized build, or on real hardware, before building ASIDs.
+
+**What they say about wake-up preemption: this is the first thing to improve.** On an idle CPU a woken program runs after 0.2 ms. On a busy one it waits for that CPU's next tick, up to 4 ms, and under load for its turn in the queue, too. A desktop that must answer to keys needs better. Linux interrupts the running program if the woken one should go first. M6 found that the echo of a key takes only 0.4 ms beside a busy program, but there the kernel's own thread does the work.
+
+**Signals:** none of the 400 signals in the table, to a program that was busy on another CPU, took 4 ms. So no extra interrupt for signals is needed now (the plan's Decision 12).
+
+**The outliers, and what we know about them:**
+- **A round trip between two busy CPUs** takes 4.0 ms with 2 CPUs and 7.7 to 8.0 ms with 4 (3 runs each). Both are whole ticks of 4 ms. Each CPU starts its own tick when it starts, and the distance between two CPUs' ticks then stays the same. If the ticks are well apart, the way there and the way back together wait for one period. If they come at almost the same time, each way waits for a whole one. The times of the single wake-ups fit this: 1.7 and about 2.4 ms with 2 CPUs, 3.7 to 3.9 ms with 4. We did not measure the distance itself, and we do not know why it goes with the number of CPUs. Wake-up preemption would remove the effect.
+- **Long wake-ups under load** (up to 86 ms) are on busy CPUs, where several programs wait for their turn.
+- **15 and 36 ms on "idle" CPUs under load:** the CPU was idle when the waker looked. What came between is not measured. Another task may have come first, or Windows may have stopped QEMU's thread. The 95th percentile is below 1 ms.
+- **Up to 2.8 ms for a run-queue lock under load:** its holder has interrupts masked and does little, so probably the host stopped its thread. This is not shown either.
+
+**Kernel stack:** at least 35,832 of 65,536 bytes are left in a normal boot, with 1 CPU and with 4.
