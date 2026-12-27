@@ -190,6 +190,9 @@ pub struct SignalState {
     /// The mask to go back to after `suspend` (Linux `saved_sigmask` with
     /// `TIF_RESTORE_SIGMASK`).
     saved: Option<SigSet>,
+    /// The blocked signals that the whole process group got since the last
+    /// `fork` began (Linux `struct multiprocess_signals`).
+    group: SigSet,
     /// PID 1: a signal with the default action does nothing
     /// (`SIGNAL_UNKILLABLE`).
     unkillable: bool,
@@ -204,6 +207,7 @@ impl SignalState {
             infos: [SigInfo { signo: 0, code: SI_USER, fields: SigFields::None }; NSIG],
             blocked: SigSet::EMPTY,
             saved: None,
+            group: SigSet::EMPTY,
             unkillable,
         }
     }
@@ -212,6 +216,28 @@ impl SignalState {
     /// pending (`copy_sighand` and `copy_process`, `kernel/fork.c`).
     pub fn fork_copy(&self) -> SignalState {
         SignalState { actions: self.actions, blocked: self.blocked, ..SignalState::new(false) }
+    }
+
+    /// A `fork` begins: signals to the group before this are not for the child
+    /// (`kernel/fork.c:2129-2136`).
+    pub fn fork_starts(&mut self) {
+        self.group = SigSet::EMPTY;
+    }
+
+    /// The signals to the group since [`fork_starts`](Self::fork_starts) that
+    /// the process blocks. The child was not in the group yet, and must get them
+    /// from its parent. One that is not blocked is [`pending`](Self::pending).
+    pub fn missed_by_child(&self) -> SigSet {
+        self.group
+    }
+
+    /// In a new child: makes the signals of `missed` pending. As in Linux
+    /// (`kernel/fork.c:2539`), it does not learn who sent them.
+    pub fn receive_missed(&mut self, mut missed: SigSet) {
+        while let Some(signo) = missed.first() {
+            self.queue(SigInfo { signo, code: SI_USER, fields: SigFields::Kill { pid: 0, uid: 0 } });
+            missed.del(signo);
+        }
     }
 
     /// `exec`: the handlers' code is gone, so they go back to default. What
@@ -247,6 +273,16 @@ impl SignalState {
         }
         self.queue(info);
         !blocked
+    }
+
+    /// As [`send`](Self::send), for a signal to a whole process group or to all
+    /// processes: a child that is being made right now must get it too
+    /// (`__send_signal_locked`, `kernel/signal.c:1162-1175`).
+    pub fn send_to_group(&mut self, info: SigInfo) -> bool {
+        if self.blocked.has(info.signo) {
+            self.group.add(info.signo);
+        }
+        self.send(info)
     }
 
     /// Make `info` pending. If its signal is pending already, the first
@@ -770,6 +806,42 @@ mod tests {
         s.action(SIGTERM, Some(h(0))).unwrap();
         s.set_blocked(SigSet::EMPTY);
         assert_eq!(s.take(), Taken::Handle(from(SIGTERM, 5), h(0)), "still pending");
+    }
+
+    /// A program blocks signals and forks, as musl does. The child gets those
+    /// that the whole group got meanwhile, and no others.
+    #[test]
+    fn a_child_gets_the_blocked_group_signals_of_the_fork() {
+        let mut s = SignalState::new(false);
+        s.set_blocked(set(&[SIGINT, SIGQUIT, SIGTERM, SIGUSR1]));
+        // Before the fork.
+        assert!(!s.send_to_group(from(SIGUSR1, 5)));
+        assert!(!s.send_to_group(from(SIGQUIT, 5)));
+        s.fork_starts();
+        let mut c = s.fork_copy();
+        // During the fork; SIGQUIT waits already.
+        assert!(!s.send_to_group(from(SIGINT, 5)));
+        assert!(!s.send_to_group(from(SIGQUIT, 5)));
+        // Only for the parent.
+        assert!(!s.send(from(SIGTERM, 5)));
+        assert_eq!(s.missed_by_child(), set(&[SIGINT, SIGQUIT]));
+
+        c.receive_missed(s.missed_by_child());
+        assert!(!c.pending(), "blocked in the child too");
+        c.set_blocked(SigSet::EMPTY);
+        assert_eq!(c.take(), Taken::Kill(from(SIGINT, 0)));
+        assert_eq!(c.take(), Taken::Kill(from(SIGQUIT, 0)));
+        assert_eq!(c.take(), Taken::None);
+
+        s.set_blocked(SigSet::EMPTY);
+        for sig in [SIGINT, SIGQUIT, SIGUSR1, SIGTERM] {
+            assert_eq!(s.take(), Taken::Kill(from(sig, 5)), "the parent has them all");
+        }
+        s.fork_starts();
+        assert_eq!(s.missed_by_child(), SigSet::EMPTY, "each fork starts anew");
+        // Not blocked: it ends this try, so the child need not get it.
+        assert!(s.send_to_group(from(SIGINT, 5)) && s.pending());
+        assert_eq!(s.missed_by_child(), SigSet::EMPTY);
     }
 
     #[test]

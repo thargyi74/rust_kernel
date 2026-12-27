@@ -39,10 +39,11 @@ const HOUR_S: i64 = 3600;
 const ORPHAN_MS: u64 = 60;
 /// No process has this PID.
 const NO_PID: i32 = 999_999;
-/// How long [`pause`] is: many ticks of 4 ms. Under load a process may wait for
-/// a CPU, so then it is longer.
+/// How long [`pause`] is: many ticks of 4 ms. With several CPUs it is longer:
+/// under load a process may wait for a CPU, and the host may stop one of ours
+/// for a while.
 const PAUSE_MS: u64 = 20;
-const LOAD_PAUSE_NS: i64 = 100_000_000;
+const LONG_PAUSE_NS: i64 = 100_000_000;
 /// Past the program and far below the stack: no area holds it.
 const UNMAPPED: u64 = 0x50_0000;
 const PAGE: u64 = 4096;
@@ -175,10 +176,11 @@ extern "C" fn outlive_the_parent(fds: u64) -> ! {
 }
 
 /// Gives another process the time to get where the step wants it: asleep in a
-/// call. Under load this process sleeps too, and leaves its CPU to others.
+/// call. With several CPUs this process sleeps too, and leaves its CPU to
+/// others.
 fn pause() {
-    if sys::under_load() {
-        sys::nanosleep(0, LOAD_PAUSE_NS, &mut [0; 2]);
+    if sys::under_load() || sys::sched_getaffinity().count_ones() > 1 {
+        sys::nanosleep(0, LONG_PAUSE_NS, &mut [0; 2]);
     } else {
         sys::spin_ms(PAUSE_MS);
     }

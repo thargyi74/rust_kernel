@@ -1,0 +1,11 @@
+--- a/kernel/src/kernel/fork.rs
++++ b/kernel/src/kernel/fork.rs
+@@ -127,7 +127,7 @@
+         }
+         signal.missed_by_child()
+     };
+-    child.signal.lock().receive_missed(missed);
++    let _ = missed;
+     if let Err(e) = tree.insert(pid, me.pid, child.clone()) {
+         panic!("clone: PID {pid} under {}: {e:?}", me.pid);
+     }

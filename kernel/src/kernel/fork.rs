@@ -9,7 +9,7 @@ use crate::fs::file::dup_fd;
 use crate::kernel::pid::{TASKLIST, alloc_pid};
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_new_task, wake_up_process};
 use crate::kernel::sched::gate;
-use crate::kernel::signal::{fatal_signal_pending, signal_pending};
+use crate::kernel::signal::fatal_signal_pending;
 use crate::kernel::task::{Pid, Task, TaskState};
 use crate::mm::mmap::{SharedMm, current_mm, user_pages_available};
 #[cfg(feature = "test-smp-reserve")]
@@ -42,7 +42,8 @@ const CHILD_PAGES: usize = (THREAD_SIZE / PAGE_SIZE) as usize + TASK_PAGES + 1;
 /// returns 0 from the call, and the caller gets the child's PID. `-ENOMEM` if kernel stacks
 /// run out, or if only the kernel's memory reserve is left; then nothing of
 /// the child is left but its unused PID. The same is true if a signal comes
-/// meanwhile, but then the call starts again after it.
+/// meanwhile that the caller does not block, but then the call starts again
+/// after it.
 ///
 /// `fork` copies the address space. `vfork` shares it, puts the child's
 /// stack at `newsp` (if it is not 0), and returns in the parent only once
@@ -59,6 +60,7 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
         return -ENOMEM;
     }
     let me = current();
+    me.signal.lock().fork_starts();
     let pid = alloc_pid();
     let mm = if vfork {
         current_mm()
@@ -105,18 +107,27 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     i64::from(pid)
 }
 
-/// Puts `child` into the process tree, under the caller `me`. Not if a signal
-/// waits for the caller: then it gets that first, and calls `fork` again. The
-/// signal may have gone to the whole process group, on another CPU, and it has
-/// not found the child, which would live on after a Ctrl-C. Such a signal goes
-/// out under `TASKLIST` too, so it comes before this look, or finds the child.
-/// (Linux ends only a `fork` whose caller must die, `kernel/fork.c:2505-2509`,
-/// and gives the child all other signals of the group, `:2122-2139`.)
+/// Puts `child` into the process tree, under the caller `me`. A signal to the
+/// whole process group may have come during the `fork`, from another CPU, and
+/// has not found the child, which would live on after a Ctrl-C. Such a signal
+/// goes out under `TASKLIST` too, so it comes before this look, or finds the
+/// child.
+///
+/// If the caller blocks it, as musl does in every `fork`, the child gets it from
+/// here, and has it blocked too. If any other signal waits, nothing is done:
+/// the caller gets that first, and calls `fork` again. (Linux ends only a
+/// `fork` whose caller must die, `kernel/fork.c:2505-2509`, and gives the child
+/// all other signals of the group, `:2122-2139` and `:2539`.)
 fn add_to_tree(pid: Pid, me: &Task, child: &Arc<Task>) -> bool {
     let mut tree = TASKLIST.lock();
-    if signal_pending() {
-        return false;
-    }
+    let missed = {
+        let signal = me.signal.lock();
+        if signal.pending() {
+            return false;
+        }
+        signal.missed_by_child()
+    };
+    child.signal.lock().receive_missed(missed);
     if let Err(e) = tree.insert(pid, me.pid, child.clone()) {
         panic!("clone: PID {pid} under {}: {e:?}", me.pid);
     }

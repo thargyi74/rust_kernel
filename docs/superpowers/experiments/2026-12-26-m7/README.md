@@ -36,8 +36,11 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 5 | `20-read-while-refilled` | One read of a pipe goes on for as long as a writer adds bytes | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 1` |
 | 5 | `21-claim-before-stop` | The power-off claims the console before it stops the other CPUs | `cargo xtask scenario smp-panic-off` fails: the report of CPU 1 is missing |
 | 5 | `22-fork-misses-a-signal` | `fork` does not look for a waiting signal under the lock of the process tree | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 8` |
+| 5 | `23-fork-misses-a-blocked-signal` | A signal to the process group that comes during a `fork`, and that the caller blocks, does not reach the child | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 9`, after 20 seconds of tries |
 
 The three rules are in the head comment of `foundation/src/mm/user_pt.rs`. The patches 10 to 13 break their rules only in the rounds of their own case, so an earlier case cannot fail first. Rule 2 alone also protects case 2; that is why patch 11 takes out both.
+
+The leak self-test runs `smptest` before `/init` does. So with the patches 14, 15, 19, 20, 22 and 23 the line `smptest: FAIL step N` comes from there, and right after it a kernel panic that names `/smptest`. That is the expected failure.
 
 The numbers 06 to 08, 10, 11 and 14 are used twice, because the M7 plan had fixed some names before other parts needed more patches, and 17 has three forms. Always use the full name.
 

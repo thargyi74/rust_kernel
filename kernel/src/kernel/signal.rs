@@ -20,7 +20,9 @@ use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user_u64};
 use foundation::user::UserFault;
 use klib::arch::aarch64::signal::{FRAME_SIZE, SigContext, build_frame, frame_address, parse_frame};
 use klib::process::{INIT_PID, signal_status};
-use klib::signal::{ERESTARTNOHAND, Forced, Restart, SigAction, SigFields, SigInfo, SigSet, Taken, restart};
+use klib::signal::{
+    ERESTARTNOHAND, Forced, Restart, SigAction, SigFields, SigInfo, SigSet, SignalState, Taken, restart,
+};
 use klib::uapi::errno::{EFAULT, EINTR, EINVAL, ESRCH};
 use klib::uapi::signal::{
     BUS_ADRALN, CLD_EXITED, CLD_KILLED, ILL_ILLOPC, NSIG, SA_NOCLDWAIT, SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR,
@@ -58,10 +60,22 @@ pub fn restart_pending() -> bool {
 /// or one that has ended, never gets a signal (M6 plan, Decision 13). The
 /// caller may hold `TASKLIST`, but no lock that comes later.
 pub fn send_signal(t: &Arc<Task>, info: SigInfo) {
+    send_with(t, info, SignalState::send);
+}
+
+/// [`send_signal`] to each process of a group, or to all processes. The caller
+/// holds `TASKLIST` for all of them together, so a child that is being made is
+/// either in the tree by then, or gets the signal from its parent
+/// (`add_to_tree` in `fork.rs`).
+fn send_group_signal(t: &Arc<Task>, info: SigInfo) {
+    send_with(t, info, SignalState::send_to_group);
+}
+
+fn send_with(t: &Arc<Task>, info: SigInfo, send: fn(&mut SignalState, SigInfo) -> bool) {
     if t.mm.lock().is_none() {
         return;
     }
-    let wake = t.signal.lock().send(info);
+    let wake = send(&mut t.signal.lock(), info);
     if wake {
         wake_up_process(t);
     }
@@ -341,7 +355,7 @@ pub fn kill_pgrp(pgrp: Pid, info: SigInfo) -> i64 {
     for (_, t) in tree.group(pgrp) {
         found = true;
         if info.signo != 0 {
-            send_signal(t, info);
+            send_group_signal(t, info);
         }
     }
     if found { 0 } else { -ESRCH }
@@ -367,7 +381,7 @@ pub fn sys_kill(pid: i32, sig: i32) -> i64 {
     for t in tree.iter().filter(|t| t.pid != INIT_PID && t.pid != me && t.mm.lock().is_some()) {
         found = true;
         if sig != 0 {
-            send_signal(t, info);
+            send_group_signal(t, info);
         }
     }
     if found { 0 } else { -ESRCH }

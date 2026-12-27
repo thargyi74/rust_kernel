@@ -409,6 +409,7 @@ const SMPTEST: &[&str] = &[
     "smptest: a program moves between two busy CPUs OK",
     "smptest: a signal from CPU 0 to a busy CPU 1 OK, after ",
     "smptest: a signal to a group misses no new child OK",
+    "smptest: a blocked signal to a group reaches a new child OK",
     "init: smptest[",
     "] exited with code 0",
 ];
@@ -1228,7 +1229,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(120),
     },
     Scenario {
         // And while six other programs never stop (M7 plan, Task 13).

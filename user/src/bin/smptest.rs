@@ -2,12 +2,12 @@
 //! Programs on several CPUs at once (M7 plan, Task 12): two readers of one
 //! pipe and of one open file, two writers that append to one file, busy
 //! programs that spread over the CPUs, a program that moves between two busy
-//! CPUs, a signal to a program that runs on another CPU, and a signal to a
+//! CPUs, a signal to a program that runs on another CPU, and signals to a
 //! process group while one of it forks. Each step prints
 //! `smptest: <what> OK`, or `smptest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures, and moves less often; with
-//! `load` it does so too, leaves `/tmp` alone (steps 3 and 4), and says on fd 2
-//! what works, for `loadtest`. With one CPU there is nothing to test: it says
+//! `load` it does so too, leaves out the steps that need `/tmp` or a free CPU
+//! (3, 4 and 9), and says on fd 2 what works, for `loadtest`. With one CPU there is nothing to test: it says
 //! so and returns 0. With `argv[1] == "measure"` it tests nothing, and prints
 //! how long some things take (`cargo xtask measure`, M7 plan, Task 14); as
 //! PID 1 it then powers the machine off.
@@ -24,10 +24,11 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, Line, MAP_ANONYMOUS, MAP_PRIVATE, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, POLLIN, PROT_READ,
-    PROT_WRITE, PollFd, SA_RESTART, SIG_IGN, SIGKILL, SIGPIPE, SIGUSR1, close, getcpu, read, read_cntvct, write,
+    PROT_WRITE, PollFd, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_IGN, SIG_UNBLOCK, SIGKILL, SIGPIPE, SIGTERM, SIGUSR1,
+    close, getcpu, read, read_cntvct, write,
 };
 
 /// The two CPUs that most steps use: the first two that this program may.
@@ -61,6 +62,10 @@ const BUSY_MS: u64 = 50;
 /// killed meanwhile.
 const GROUP_ROUNDS: u64 = 8;
 const GROUP_CHILDREN: usize = 8;
+/// Step 9: how much memory its program has, so that a `fork` takes a while.
+const COPIED: u64 = 4 * 1024 * 1024;
+/// Where `si_pid` is in the `siginfo_t`.
+const SI_PID: u64 = 16;
 
 /// `measure`: how often each thing is timed, and how often if it may have to
 /// wait for a tick or needs a new program.
@@ -70,7 +75,7 @@ const FEW_TIMES: usize = 200;
 const PAGES: u64 = 64;
 const PAGE: u64 = 4096;
 
-/// How long a program may be stuck in steps 6 to 8.
+/// How long a program may be stuck in steps 6 to 8, and how long step 9 tries.
 const LIMIT_MS: u64 = 20_000;
 
 /// How many signals step 6's program has got.
@@ -78,6 +83,8 @@ static COUNT: AtomicU32 = AtomicU32::new(0);
 /// The counter when step 7's signal came, and the CPU.
 static ARRIVED: AtomicU64 = AtomicU64::new(0);
 static ARRIVED_ON: AtomicI64 = AtomicI64::new(-1);
+/// Who sent step 9's signal.
+static SENDER: AtomicI32 = AtomicI32::new(-1);
 
 fn ok(what: &[u8]) {
     sys::report_ok(b"smptest", what);
@@ -140,6 +147,10 @@ fn run() -> Result<(), u8> {
     remote_signal(cpus, usable)?;
     check((0..GROUP_ROUNDS).all(|round| group_signal(cpus, round)), 8)?;
     ok(b"a signal to a group misses no new child");
+    if !sys::under_load() {
+        check(blocked_signal(cpus) && sys::sched_setaffinity(usable) == 0, 9)?;
+        ok(b"a blocked signal to a group reaches a new child");
+    }
     Ok(())
 }
 
@@ -246,8 +257,8 @@ fn collect(fd: u32, map: &mut [u8]) -> bool {
             n if n > 0 && n % 4 == 0 => n as usize,
             _ => return false,
         };
-        for word in buf[..n].chunks_exact(4) {
-            let i = u32::from_le_bytes([word[0], word[1], word[2], word[3]]) as usize;
+        for word in buf[..n].as_chunks::<4>().0 {
+            let i = u32::from_le_bytes(*word) as usize;
             let bit = 1 << (i % 8);
             match map.get_mut(i / 8) {
                 Some(byte) if *byte & bit == 0 => *byte |= bit,
@@ -303,8 +314,9 @@ fn shared_pipe(cpus: Cpus) -> bool {
     let data = numbers::<{ PIPE_MAP * 32 }>();
     rounds(|| {
         let (from, to) = pipe()?;
-        let feed = || write(to, &data) == data.len() as i64 && close(to) == 0;
-        share::<PIPE_MAP>(cpus, from, Some(to), feed).filter(|_| close(from) == 0)
+        // Without `from`, so that the write ends if both readers do.
+        let feed = || close(from) == 0 && write(to, &data) == data.len() as i64 && close(to) == 0;
+        share::<PIPE_MAP>(cpus, from, Some(to), feed)
     })
 }
 
@@ -465,6 +477,61 @@ fn group_signal(cpus: Cpus, round: u64) -> bool {
     let dead = sys::ppoll(&mut [PollFd::new(alive as i32, POLLIN)], Some(LIMIT_MS)) == 1;
     // A child that has survived wakes up here, and ends.
     killed && dead && close(end) == 0 && close(alive) == 0
+}
+
+extern "C" fn note_sender(_: i32, info: u64, _: u64) {
+    SENDER.store(sys::peek_i32(info + SI_PID), Relaxed);
+}
+
+/// Step 9: as step 8, but the program that forks blocks the signal, as musl's
+/// `fork` does. The child must get it once it lets signals in. A signal that
+/// came while the child was being made does not say who sent it, as in Linux; so
+/// the child can tell it from one that came later. This program tries until it
+/// has seen such a child.
+fn blocked_signal(cpus: Cpus) -> bool {
+    let start = read_cntvct();
+    while pin(cpus[0]) && sys::ms_since(start) < LIMIT_MS {
+        match signal_during_fork(cpus) {
+            Some(true) => return true,
+            // It came too early or too late.
+            Some(false) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
+/// One try: whether the signal came during the `fork`. `None` if anything else
+/// is wrong.
+fn signal_during_fork(cpus: Cpus) -> Option<bool> {
+    const TERM: u64 = 1 << (SIGTERM - 1);
+    let ((answers, tell), (never, end)) = (pipe()?, pipe()?);
+    let leader = spawn(|| {
+        close(end);
+        let at = sys::mmap(0, COPIED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+        let handled = sys::sigaction(SIGTERM, sys::handler(note_sender), SA_SIGINFO, 0) == 0;
+        let ready = at > 0 && handled && sys::setpgid(0, 0) == 0 && pin(cpus[1]);
+        if !ready || sys::sigprocmask(SIG_BLOCK, TERM) != 0 {
+            return 1;
+        }
+        sys::fill(at as u64, COPIED, PAGE, 1);
+        write(tell, b"r");
+        let child = spawn(|| {
+            // If the signal waits already, the handler runs before this returns.
+            let open = sys::sigprocmask(SIG_UNBLOCK, TERM) == 0;
+            let during = SENDER.load(Relaxed) == 0;
+            i32::from(!(open && write(tell, if during { b"d" } else { b"o" }) == 1))
+        });
+        // The group is there until the signal is out.
+        read(never, &mut [0]);
+        i32::from(status_of(child) != 0)
+    });
+    let started = leader > 0 && close(tell) == 0 && close(never) == 0 && read_whole(answers, &mut [0]);
+    let sent = started && sys::kill(-leader, SIGTERM) == 0;
+    let mut answer = [0];
+    let answered = sent && read_whole(answers, &mut answer);
+    let ended = close(end) == 0 && status_of(leader) == 0 && close(answers) == 0;
+    (answered && ended).then_some(answer == *b"d")
 }
 
 extern "C" fn arrive(_: i32, _: u64, _: u64) {
