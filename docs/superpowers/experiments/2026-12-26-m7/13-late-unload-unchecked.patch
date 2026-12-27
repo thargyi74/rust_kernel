@@ -1,0 +1,65 @@
+--- a/foundation/src/mm/user_pt.rs
++++ b/foundation/src/mm/user_pt.rs
+@@ -46,6 +46,8 @@
+ /// store is `Release`, after the switch and its TLB flush: a CPU that reads
+ /// the new value with `Acquire` knows that the old table is out of use.
+ static LOADED: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
++/// Experiment: set by the scenario `gate` for one case only.
++pub static UNCHECKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum UserMapError {
+@@ -386,7 +388,9 @@
+         local_irq_restore(flags);
+         // Nobody can load it any more: this is the last user. `Acquire`: who
+         // sees that a CPU has another table also knows that its TLB is flushed.
+-        if let Some(cpu) = LOADED.iter().position(|loaded| loaded.load(Acquire) == l0) {
++        if !UNCHECKED.load(Relaxed)
++            && let Some(cpu) = LOADED.iter().position(|loaded| loaded.load(Acquire) == l0)
++        {
+             panic!("BUG: page table freed while CPU {cpu} has it loaded");
+         }
+         // Loaded nowhere, and on every CPU that had it the TLB entries went
+--- a/kernel/src/kernel/sched/gate.rs
++++ b/kernel/src/kernel/sched/gate.rs
+@@ -346,6 +346,11 @@
+     }
+ }
+ 
++/// Experiment: whether `do_exit` leaves the page table loaded.
++pub fn late_unload() -> bool {
++    ROUND.lock().as_ref().is_some_and(|r| r.case == 3)
++}
++
+ /// In `do_exit`, after `mm_release`.
+ pub fn exit_released() {
+     if is(PARENT_TO_CHILD, Who::Child) || is(CHILD_TO_PARENT, Who::Child) {
+@@ -529,6 +534,7 @@
+         done: 0,
+         switches: 0,
+     });
++    foundation::mm::user_pt::UNCHECKED.store(case == 3, Relaxed);
+     PHASE.store(serial * PHASES_PER_ROUND, Release);
+ }
+ 
+@@ -540,6 +546,7 @@
+     if round.case != case || round.done != round.steps().len() || round.controller != current().pid {
+         panic!("{round}: PID {} ends case {case} too early", current().pid);
+     }
++    foundation::mm::user_pt::UNCHECKED.store(false, Relaxed);
+     let windows = &WINDOWS[case - 1];
+     windows.store(windows.load(Relaxed) + 1, Relaxed);
+ }
+--- a/kernel/src/kernel/exit.rs
++++ b/kernel/src/kernel/exit.rs
+@@ -68,7 +68,9 @@
+     // other process still has the space: it may unmap a page and then come to
+     // this CPU, or free the whole table (M7 plan, Task 11).
+     let mm = current().mm.lock().take();
+-    activate_kernel_table();
++    if !gate::late_unload() {
++        activate_kernel_table();
++    }
+     drop(mm);
+     // A `vfork` parent has its memory for itself again.
+     mm_release(&current());

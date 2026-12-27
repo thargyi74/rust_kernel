@@ -39,7 +39,7 @@
 //! (study note 07, question 2, option A): with more tasks than CPUs, one CPU
 //! can have more of them than another one for a long time.
 
-use super::smp_selftest;
+use super::{gate, smp_selftest};
 use crate::kernel::softirq;
 use crate::kernel::task::{Task, TaskState};
 use crate::time::sched_clock;
@@ -461,6 +461,9 @@ fn __schedule(new_mask: Option<CpuMask>) {
     if cfg!(feature = "test-smp") {
         smp_selftest::in_switch(&prev, &next);
     }
+    if cfg!(feature = "test-smp-gate") {
+        gate::in_switch(&prev, &next);
+    }
     // No `Arc` may stay on this stack across the switch: a task that never
     // runs again would keep it for good. `foundation` keeps this thread
     // alive until the next one has switched away from it.
@@ -489,7 +492,11 @@ fn __schedule(new_mask: Option<CpuMask>) {
 pub fn finish_switch() {
     let leaving = LEAVING.this().lock().take();
     if let Some(transfer) = leaving {
+        let (pid, to) = (transfer.task.pid, transfer.to);
         transfer.finish();
+        if cfg!(feature = "test-smp-gate") {
+            gate::moved(pid, to);
+        }
     }
 }
 
@@ -521,6 +528,13 @@ pub fn set_cpus_allowed_current(mask: CpuMask) {
 /// self-tests.
 pub fn moves_left() -> usize {
     LEAVING.iter().filter(|leaving| leaving.lock_irqsave().is_some()).count()
+}
+
+/// Whether `cpu` has no task but its idle one. It takes the lock of the queue,
+/// so a `true` comes after all that its last task did up to its last
+/// `schedule()`. For the self-tests.
+pub fn is_idle(cpu: usize) -> bool {
+    with_rq_of(cpu, |rq| rq.fair.is_empty() && Arc::ptr_eq(&rq.curr, &rq.idle))
 }
 
 /// In how many places `t` is queued. For the self-tests: it takes the lock of

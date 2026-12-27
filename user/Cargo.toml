@@ -80,3 +80,8 @@ bench = false
 name = "ttytest"
 test = false
 bench = false
+
+[[bin]]
+name = "vforksmp"
+test = false
+bench = false

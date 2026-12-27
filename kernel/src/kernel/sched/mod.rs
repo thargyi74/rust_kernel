@@ -3,6 +3,7 @@
 //! from `kernel/fork.c`.
 
 pub mod core;
+pub mod gate;
 pub mod idle;
 pub mod selftest;
 pub mod smp_selftest;

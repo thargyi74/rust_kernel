@@ -1,0 +1,70 @@
+--- a/foundation/src/arch/aarch64/mod.rs
++++ b/foundation/src/arch/aarch64/mod.rs
+@@ -207,6 +207,13 @@
+ /// of any CPU goes through the old entry any more, and the page may be freed.
+ pub(crate) fn flush_tlb_user_page(va: u64) {
+     let op = (va >> 12) & ((1 << 44) - 1);
++    if crate::mm::user_pt::LOCAL_TLBI.load(core::sync::atomic::Ordering::Relaxed) {
++        // SAFETY: as below, but only for the TLB of this CPU.
++        unsafe {
++            asm!("dsb ishst", "tlbi vale1, {}", "dsb ish", "isb", in(reg) op, options(nostack, preserves_flags))
++        };
++        return;
++    }
+     // SAFETY: barriers and a TLB invalidate by address: they change no
+     // memory, and the next access walks the tables again. The first `dsb`
+     // makes the cleared entry visible to the walkers, the second waits until
+--- a/foundation/src/mm/user_pt.rs
++++ b/foundation/src/mm/user_pt.rs
+@@ -46,6 +46,8 @@
+ /// store is `Release`, after the switch and its TLB flush: a CPU that reads
+ /// the new value with `Acquire` knows that the old table is out of use.
+ static LOADED: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
++/// Experiment: set by the scenario `gate` for one case only.
++pub static LOCAL_TLBI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum UserMapError {
+--- a/kernel/src/kernel/sched/gate.rs
++++ b/kernel/src/kernel/sched/gate.rs
+@@ -346,6 +346,11 @@
+     }
+ }
+ 
++/// Experiment: whether `do_exit` leaves the page table loaded.
++pub fn late_unload() -> bool {
++    ROUND.lock().as_ref().is_some_and(|r| r.case == 2)
++}
++
+ /// In `do_exit`, after `mm_release`.
+ pub fn exit_released() {
+     if is(PARENT_TO_CHILD, Who::Child) || is(CHILD_TO_PARENT, Who::Child) {
+@@ -529,6 +534,7 @@
+         done: 0,
+         switches: 0,
+     });
++    foundation::mm::user_pt::LOCAL_TLBI.store(case == 2, Relaxed);
+     PHASE.store(serial * PHASES_PER_ROUND, Release);
+ }
+ 
+@@ -540,6 +546,7 @@
+     if round.case != case || round.done != round.steps().len() || round.controller != current().pid {
+         panic!("{round}: PID {} ends case {case} too early", current().pid);
+     }
++    foundation::mm::user_pt::LOCAL_TLBI.store(false, Relaxed);
+     let windows = &WINDOWS[case - 1];
+     windows.store(windows.load(Relaxed) + 1, Relaxed);
+ }
+--- a/kernel/src/kernel/exit.rs
++++ b/kernel/src/kernel/exit.rs
+@@ -68,7 +68,9 @@
+     // other process still has the space: it may unmap a page and then come to
+     // this CPU, or free the whole table (M7 plan, Task 11).
+     let mm = current().mm.lock().take();
+-    activate_kernel_table();
++    if !gate::late_unload() {
++        activate_kernel_table();
++    }
+     drop(mm);
+     // A `vfork` parent has its memory for itself again.
+     mm_release(&current());

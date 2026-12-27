@@ -6,6 +6,7 @@ use crate::drivers::tty::tty_io::{start_ttyd, tty_init};
 use crate::kernel::entry::exit_to_user_mode_loop;
 use crate::kernel::irq::irq_selftest;
 use crate::kernel::sched::core::{current, finish_switch, sched_init};
+use crate::kernel::sched::gate;
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
 use crate::kernel::sched::smp_selftest::smp_sched_selftest;
@@ -252,6 +253,9 @@ fn kernel_init(_: usize) {
     // After the leak test, so its two threads are not counted as children
     // of the forktest runs.
     sched_selftest();
+    if cfg!(feature = "test-smp-gate") {
+        gate::launch();
+    }
     let params = BOOT_PARAMS.lock().take().unwrap_or_default();
     let path = params.rdinit.as_deref().unwrap_or(DEFAULT_INIT);
     let mut argv: Vec<&[u8]> = Vec::from([path]);

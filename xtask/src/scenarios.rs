@@ -161,13 +161,13 @@ pub const SCENARIOS: &[Scenario] = &[
                 // `kernel_init` starts the other CPUs, and there are none.
                 "smp: Brought up 1 node, 1 CPU",
                 // Then it unpacks the built-in archive.
-                "rust_kernel: rootfs: 24 entries unpacked from the built-in initramfs",
+                "rust_kernel: rootfs: 25 entries unpacked from the built-in initramfs",
                 "rust_kernel: path walk self-test OK",
                 // PID 1 is `kernel_init`; its children take PIDs 2-5.
                 "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
                 // Five runs of each after a warm-up leave every live count as
                 // it was.
-                "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, memtest and sigtest; \
+                "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest and sigtest; \
                  pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged)",
                 "rust_kernel: scheduler self-test OK (sched-a ",
                 // PID 1 execs /init, which runs each program as its child.
@@ -385,6 +385,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "memtest: FAIL",
                 "pie: FAIL",
                 "vforktest: FAIL",
+                "vforksmp: FAIL",
                 "sigtest: FAIL",
                 "user panic",
                 "init: FAIL",
@@ -877,6 +878,46 @@ pub const SCENARIOS: &[Scenario] = &[
         },
         allowed_unknown: None,
         timeout: Duration::from_secs(20),
+    },
+    Scenario {
+        // The gate before user programs run on every CPU: `vforksmp`, as
+        // PID 1, uses one address space on two CPUs. The kernel checks the
+        // place and the order of every step, and counts only the rounds in
+        // which the race was there.
+        name: "gate",
+        features: &["test-smp-gate"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "rdinit=/vforksmp",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "smp: Brought up 1 node, 4 CPUs",
+                "rust_kernel: leak self-test OK",
+                "vforksmp: every case once, not held OK",
+                "gate: parent to child: 100 rounds complete (parent on CPU 0, child on CPU 1)",
+                "vforksmp: 100 rounds: the parent cannot use a page that the child has unmapped OK",
+                "gate: child to parent: 50 rounds complete (child on CPU 1, parent from CPU 0 to CPU 1)",
+                "vforksmp: 50 rounds: on the child's CPU, the parent cannot use a page that it has unmapped OK",
+                "gate: parent dies first: 20 rounds complete (parent on CPU 0, child on CPU 1)",
+                "vforksmp: 20 rounds: the parent is killed, and the child execs OK",
+                "gate: leak check OK",
+                "vforksmp: all OK",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[
+                "gate: parent to child: ",
+                "gate: child to parent: ",
+                "gate: parent dies first: ",
+                "gate: leak check OK",
+            ],
+            must_not_contain: &["Kernel panic", "BUG:", "vforksmp: FAIL", "still had page P"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(120),
     },
     Scenario {
         // A read where nothing answers (4 GiB, with the MMU off) takes a

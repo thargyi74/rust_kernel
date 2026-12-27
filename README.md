@@ -321,8 +321,8 @@ Use `-sha256` in place of `-sha1` if the name starts with `.SIGN.RSA256.`. The r
 
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
-`cargo xtask test` boots 25 scenarios. All have one CPU, but for the six `smp` ones. All but `boot`, `el2`, `rdinit`, `tty`, `busybox` and `busybox-ctrl-c` are built with the cargo feature `test-<name>` (`smp-8` with `test-smp`):
-- `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `memtest` and `sigtest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
+`cargo xtask test` boots 26 scenarios. All have one CPU, but for the six `smp` ones and `gate`. All but `boot`, `el2`, `rdinit`, `tty`, `busybox` and `busybox-ctrl-c` are built with the cargo feature `test-<name>` (`smp-8` with `test-smp`):
+- `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `vforksmp`, `memtest` and `sigtest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
 - `panic`: it must print Linux's panic banner and power off.
 - `el2`: QEMU started at EL2; the kernel must refuse with a clear panic message.
 - `fault`: a breakpoint before the MMU is on; it must print Linux's `Internal error: Oops - BRK` report and panic with `Oops - BRK: Fatal exception`.
@@ -341,6 +341,7 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 - `smp-panic`: CPU 2 panics while the others print. They must stop first; one complete report, and nothing after it.
 - `smp-panic-two`: CPUs 1 and 2 panic at the same time. Only one of them may report.
 - `smp-panic-console`: CPU 2 panics while CPU 1 is inside a message that never ends. The report comes all the same, on a new line.
+- `gate`: `vforksmp` runs as PID 1 on two of four CPUs. After `vfork`, parent and child share their memory, and each one runs on its own CPU. A page that one of them unmaps must be gone on both CPUs (100 and 50 rounds), and a parent that is killed must not keep the old page tables in use (20 rounds). The kernel holds the processes at the right places, and counts only rounds in which every step had its place and its order.
 - `sea`: a bus error before the MMU is on; it must die with `synchronous external abort`, as Linux's `do_sea` does.
 - `rdinit`: the boot command line `rdinit=` chooses the first program and its arguments.
 - `tty`: `ttytest` runs as PID 1, and the test types its answers: lines and their editing, raw mode, `ppoll`, and Ctrl-C with job control.
@@ -360,6 +361,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `memtest`: `brk`, `mmap`, `munmap`, their errors, and what happens when memory runs out.
 - `pie`: a static PIE program, which the kernel loads at another address than the one it was linked for.
 - `vforktest`: `vfork`, with an exec, a failed exec and a child that dies.
+- `vforksmp`: `vfork` on two CPUs, for the scenario `gate`. The leak self-test runs it with `quiet`, on one CPU. `init` does not run it.
 - `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions.
 - `ttytest`: the terminal. It runs only in the scenario `tty`, because somebody must type.
 - `spin`: two copies (`spin 1`, `spin 2`) run at once; each checks that `x19`-`x28` and `TPIDR_EL0` survive preemption.

@@ -7,6 +7,7 @@
 //! also lets it choose for the other processes of its user.
 
 use super::core::{current, set_cpus_allowed_current};
+use super::gate;
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::task::{Pid, Task};
 use alloc::sync::Arc;
@@ -17,8 +18,14 @@ use klib::uapi::errno::{EFAULT, EINVAL, EPERM, ESRCH};
 
 /// The CPUs that a user process may ask for (in Linux the cpuset decides,
 /// `cpuset_cpus_allowed`). Only CPU 0, until the rules for an address space
-/// that two CPUs use are there and tested (M7 plan, Tasks 11 and 12).
+/// that two CPUs use are tested (M7 plan, Tasks 11 and 12).
 pub const USER_CPUS: CpuMask = CpuMask::of(0);
+
+/// [`USER_CPUS`], or what the scenario `gate` allows its own processes.
+fn user_cpus() -> CpuMask {
+    let more = if cfg!(feature = "test-smp-gate") { gate::user_cpus() } else { None };
+    more.unwrap_or(USER_CPUS)
+}
 
 /// The bytes of a CPU mask (Linux `cpumask_size`): one `unsigned long`.
 const MASK_SIZE: usize = size_of::<u64>();
@@ -49,7 +56,7 @@ pub fn sys_sched_setaffinity(pid: i32, len: u32, mask: u64) -> i64 {
     if target != current().pid {
         return -EPERM;
     }
-    let mask = CpuMask::from_user(&bytes).and(USER_CPUS).and(online());
+    let mask = CpuMask::from_user(&bytes).and(user_cpus()).and(online());
     if mask.is_empty() {
         return -EINVAL;
     }

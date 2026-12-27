@@ -14,6 +14,7 @@ use crate::fs::ramfs::root;
 use crate::kernel::fork::mm_release;
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::current;
+use crate::kernel::sched::gate;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -80,8 +81,15 @@ fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -
         mm.lock().activate();
         slot.replace(mm)
     };
-    // Not loaded any more, so the last user's drop only frees its pages.
+    // This CPU has the new table loaded, so the last user's drop only frees
+    // the old pages.
+    if cfg!(feature = "test-smp-gate") {
+        gate::exec_frees_space();
+    }
     drop(old);
+    if cfg!(feature = "test-smp-gate") {
+        gate::exec_freed_space();
+    }
     // A `vfork` parent has its memory for itself again. Not earlier: after a
     // failed exec the child still runs in it.
     mm_release(&me);

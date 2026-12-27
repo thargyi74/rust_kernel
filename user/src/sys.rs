@@ -74,6 +74,9 @@ const NR_CLONE: u64 = 220;
 const NR_EXECVE: u64 = 221;
 const NR_MMAP: u64 = 222;
 const NR_WAIT4: u64 = 260;
+/// Only the kernel of the scenario `gate` has this one, for `vforksmp`
+/// (`kernel/src/kernel/sched/gate.rs`).
+pub const NR_GATE: u64 = 0x6761_7465;
 
 /// Error numbers (`errno-base.h:6-36`, `errno.h:8`).
 pub const EPERM: i64 = 1;

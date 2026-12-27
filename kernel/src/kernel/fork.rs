@@ -8,6 +8,7 @@
 use crate::fs::file::dup_fd;
 use crate::kernel::pid::{TASKLIST, alloc_pid};
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_new_task, wake_up_process};
+use crate::kernel::sched::gate;
 use crate::kernel::signal::fatal_signal_pending;
 use crate::kernel::task::{Task, TaskState};
 use crate::mm::mmap::{current_mm, user_pages_available};
@@ -86,9 +87,18 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
         panic!("clone: PID {pid} under {}: {e:?}", me.pid);
     }
     drop(me);
+    if cfg!(feature = "test-smp-gate") && vfork {
+        gate::vfork_starts(&child);
+    }
     wake_up_new_task(child.clone());
     if vfork {
+        if cfg!(feature = "test-smp-gate") {
+            gate::vfork_started();
+        }
         wait_for_vfork_done(&child);
+        if cfg!(feature = "test-smp-gate") {
+            gate::vfork_ends();
+        }
     }
     i64::from(pid)
 }

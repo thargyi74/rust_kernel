@@ -20,6 +20,7 @@ use crate::kernel::exit::{sys_exit, sys_getpid, sys_getppid, sys_wait4};
 use crate::kernel::fork::sys_clone;
 use crate::kernel::reboot::sys_reboot;
 use crate::kernel::sched::core::sys_sched_yield;
+use crate::kernel::sched::gate;
 use crate::kernel::sched::syscalls::{sys_getcpu, sys_sched_getaffinity, sys_sched_setaffinity};
 use crate::kernel::signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigsuspend, sys_tkill,
@@ -58,6 +59,18 @@ fn report_unknown(nr: u64) {
 /// Runs system call `nr` with the argument registers `args`, and returns
 /// what goes to `x0`.
 pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
+    if cfg!(feature = "test-smp-gate") {
+        if nr == gate::NR_GATE {
+            return gate::sys_gate(args);
+        }
+        let result = do_syscall(nr, args);
+        gate::after_syscall(nr, &args, result);
+        return result;
+    }
+    do_syscall(nr, args)
+}
+
+fn do_syscall(nr: u64, args: [u64; 6]) -> i64 {
     match decode(nr, args) {
         Syscall::Read { fd, buf, count } => sys_read(fd, buf, count),
         Syscall::Openat { dfd, filename, flags, mode } => sys_openat(dfd, filename, flags, mode),

@@ -10,16 +10,24 @@
 //! entry: the subtree behind it is the kernel's, and a user table never
 //! writes into it or frees it. There are no ASIDs: every `TTBR0` change
 //! flushes this CPU's TLB (M4 plan, Decision 8).
+//!
+//! **Two CPUs may use one table** (M7 plan, Task 11): `vfork` gives parent and
+//! child the same one. Three rules keep a freed page or table out of every
+//! CPU's reach:
+//! - who gives up its share of a table has loaded another one before
+//!   (`do_exit`, and `exec`);
+//! - an unmap flushes the page on every CPU, before the page is freed;
+//! - `Drop` checks the first rule: no CPU may have the table loaded.
 
 use crate::arch;
 use crate::irq::{local_irq_restore, local_irq_save};
 use crate::mm::kernel_pt::kernel_slot_entry;
 use crate::mm::{alloc_pages, free_page_at, kernel_roots};
 use crate::per_cpu;
-use crate::smp::{PerCpu, this_cpu};
+use crate::smp::PerCpu;
 use core::sync::atomic::{
     AtomicU64,
-    Ordering::{Relaxed, Release},
+    Ordering::{Acquire, Relaxed, Release},
 };
 use klib::arch::aarch64::pgtable::{
     ENTRIES, Table, TableMemory, map, page_addr, table_addr, table_descriptor, translate, user_executable,
@@ -308,16 +316,9 @@ impl UserPageTable {
         Ok(copy)
     }
 
-    /// Loads this table into `TTBR0` (Linux `cpu_switch_mm`).
-    ///
-    /// # Panics
-    ///
-    /// On another CPU than CPU 0, until the rules for a table that two CPUs
-    /// use are there and tested (M7 plan, Task 11): `Drop` looks at this CPU
-    /// only, and a page is flushed from this CPU's TLB only.
+    /// Loads this table into this CPU's `TTBR0` (Linux `cpu_switch_mm`).
     pub fn activate(&self) {
         let flags = local_irq_save();
-        assert_eq!(this_cpu(), 0, "a user page table on another CPU than CPU 0");
         let (loaded, l0) = (LOADED.this(), self.l0.as_u64());
         // Already loaded: its TLB entries are its own (Linux's
         // `switch_mm_irqs_off` does nothing when `prev == next`).
@@ -325,8 +326,8 @@ impl UserPageTable {
             // SAFETY: `l0` is a complete table whose `L1[1]` is the kernel's
             // own slot entry, so the kernel's low mappings are unchanged.
             // `Drop` loads the kernel table first if this one is still
-            // loaded here, so it is never freed while loaded: user tables
-            // are loaded on CPU 0 only.
+            // loaded here, and panics if another CPU has it, so it is never
+            // freed while loaded.
             unsafe { arch::switch_ttbr0(l0) };
             loaded.store(l0, Release);
         }
@@ -371,17 +372,25 @@ fn load_kernel_table() {
 }
 
 impl Drop for UserPageTable {
+    /// # Panics
+    ///
+    /// If another CPU has the table loaded (Linux's `check_mm` is as strict):
+    /// that CPU could still walk it, and use pages that are free by then.
     fn drop(&mut self) {
-        // IRQs stay masked until the table is off this CPU's `TTBR0`. No
-        // other CPU loads a user table yet. Before one does, this must look
-        // at every CPU's `LOADED` (M7 plan, Task 11).
+        let l0 = self.l0.as_u64();
+        // IRQs stay masked until the table is off this CPU's `TTBR0`.
         let flags = local_irq_save();
-        if LOADED.this().load(Relaxed) == self.l0.as_u64() {
+        if LOADED.this().load(Relaxed) == l0 {
             load_kernel_table();
         }
         local_irq_restore(flags);
-        // Not loaded, and its TLB entries went with the last `TTBR0`
-        // change (`tlbi vmalle1`), so the pages may go.
+        // Nobody can load it any more: this is the last user. `Acquire`: who
+        // sees that a CPU has another table also knows that its TLB is flushed.
+        if let Some(cpu) = LOADED.iter().position(|loaded| loaded.load(Acquire) == l0) {
+            panic!("BUG: page table freed while CPU {cpu} has it loaded");
+        }
+        // Loaded nowhere, and on every CPU that had it the TLB entries went
+        // with the next `TTBR0` change (`tlbi vmalle1`), so the pages may go.
         self.free_all();
     }
 }

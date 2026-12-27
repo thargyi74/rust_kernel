@@ -200,19 +200,20 @@ pub(crate) fn flush_tlb_kernel_range(start: u64, size: u64) {
 }
 
 /// Drops the cached translation of the user page at `va`, after its entry
-/// was cleared (Linux `flush_tlb_page`, `asm/tlbflush.h`, with `vale1`, this
-/// CPU only, for its `vale1is`). `vale1` drops the last level only, so the
-/// page's tables must stay. The ASID in bits 63:48 is 0, the only one we
-/// use. When this returns, no access goes through the old entry any more,
-/// and the page may be freed.
+/// was cleared, on every CPU (Linux `flush_tlb_page`, `asm/tlbflush.h`): after
+/// `vfork`, the parent's CPU may still know a page that the child unmaps.
+/// `vale1is` drops the last level only, so the page's tables must stay. The
+/// ASID in bits 63:48 is 0, the only one we use. When this returns, no access
+/// of any CPU goes through the old entry any more, and the page may be freed.
 pub(crate) fn flush_tlb_user_page(va: u64) {
     let op = (va >> 12) & ((1 << 44) - 1);
     // SAFETY: barriers and a TLB invalidate by address: they change no
     // memory, and the next access walks the tables again. The first `dsb`
-    // makes the cleared entry visible to the walker, the second waits for
-    // the invalidate, and the `isb` drops what is already in the pipeline.
+    // makes the cleared entry visible to the walkers, the second waits until
+    // every CPU has done the invalidate, and the `isb` drops what is already
+    // in this CPU's pipeline.
     unsafe {
-        asm!("dsb ishst", "tlbi vale1, {}", "dsb ish", "isb", in(reg) op, options(nostack, preserves_flags))
+        asm!("dsb ishst", "tlbi vale1is, {}", "dsb ish", "isb", in(reg) op, options(nostack, preserves_flags))
     };
 }
 

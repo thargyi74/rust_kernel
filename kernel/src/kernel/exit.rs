@@ -9,6 +9,7 @@ use crate::fs::file::exit_files;
 use crate::kernel::fork::mm_release;
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_process};
+use crate::kernel::sched::gate;
 use crate::kernel::sched::wait::sleep_interruptible;
 use crate::kernel::signal::do_notify_parent;
 use crate::kernel::task::{Pid, Task, TaskState};
@@ -17,6 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::mm::layout::THREAD_SIZE;
+use foundation::mm::user_pt::activate_kernel_table;
 use foundation::uaccess::{UserPtr, put_user_i32};
 use klib::process::{INIT_PID, WaitError, WaitFor, exit_status};
 use klib::signal::ERESTARTSYS;
@@ -61,13 +63,18 @@ pub fn do_exit(status: u32) -> ! {
     if pid == INIT_PID {
         panic!("Attempted to kill init! exitcode=0x{status:08x}");
     }
-    // `exit_mm` (`exit.c:974`): the address space goes first. If this is its
-    // last user and its table is loaded, the drop loads the kernel's own
-    // first (M4 plan, Decision 8).
+    // `exit_mm` (`exit.c:974`): the address space goes first. This CPU stops
+    // using its table before this task gives up its share. After a `vfork` the
+    // other process still has the space: it may unmap a page and then come to
+    // this CPU, or free the whole table (M7 plan, Task 11).
     let mm = current().mm.lock().take();
+    activate_kernel_table();
     drop(mm);
     // A `vfork` parent has its memory for itself again.
     mm_release(&current());
+    if cfg!(feature = "test-smp-gate") {
+        gate::exit_released();
+    }
     // Before the parent hears of the exit (`exit.c:981`): the fds must not
     // stay open for as long as the task is a zombie.
     exit_files(&current());
@@ -79,6 +86,9 @@ pub fn do_exit(status: u32) -> ! {
     check_stack_usage();
     // Dropped here, after the `TASKLIST` guard.
     drop(exit_notify(pid, status));
+    if cfg!(feature = "test-smp-gate") {
+        gate::exit_ends();
+    }
     // This takes the run-queue lock before it stores the state. So a wake-up
     // that has seen an older `Interruptible` has stored its `Running` by now,
     // and none can overwrite `Dead` (Linux: `set_special_state`,

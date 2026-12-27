@@ -1,0 +1,27 @@
+--- a/kernel/src/kernel/sched/gate.rs
++++ b/kernel/src/kernel/sched/gate.rs
+@@ -346,6 +346,11 @@
+     }
+ }
+ 
++/// Experiment: whether `do_exit` leaves the page table loaded.
++pub fn late_unload() -> bool {
++    ROUND.lock().as_ref().is_some_and(|r| r.case == 3)
++}
++
+ /// In `do_exit`, after `mm_release`.
+ pub fn exit_released() {
+     if is(PARENT_TO_CHILD, Who::Child) || is(CHILD_TO_PARENT, Who::Child) {
+--- a/kernel/src/kernel/exit.rs
++++ b/kernel/src/kernel/exit.rs
+@@ -68,7 +68,9 @@
+     // other process still has the space: it may unmap a page and then come to
+     // this CPU, or free the whole table (M7 plan, Task 11).
+     let mm = current().mm.lock().take();
+-    activate_kernel_table();
++    if !gate::late_unload() {
++        activate_kernel_table();
++    }
+     drop(mm);
+     // A `vfork` parent has its memory for itself again.
+     mm_release(&current());

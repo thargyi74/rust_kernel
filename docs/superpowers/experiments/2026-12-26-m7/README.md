@@ -20,8 +20,14 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 3 | `09-mutex-open` | The mutex never makes anybody wait | `cargo xtask scenario smp` fails: `two threads had the lock at once` |
 | 3 | `10-pull-during-switch` | An idle CPU may take a task while the last CPU still saves its registers | `cargo xtask scenario smp` fails in the forced wake-up test: `moves to CPU 1, but still runs on another one` |
 | 3 | `11-no-cpu-recheck` | A wake-up does not look again, under the lock, whether the task still belongs to that CPU | `cargo xtask scenario smp` fails in the forced wake-up test: `enqueue of PID ..., which is already queued` |
+| 4 | `10-local-tlbi` | An unmap flushes the page only on its own CPU (rule 2), in case 1 of the gate | `cargo xtask scenario gate` fails: `vforksmp: FAIL step 1`, and before it the kernel's line `gate: case 1 ... every step was right ... but CPU 0 still had page P` |
+| 4 | `11-local-tlbi-late-unload` | Rules 1 and 2, in case 2 | `cargo xtask scenario gate` fails: `vforksmp: FAIL step 2`, and before it `gate: case 2 ... every step was right ... but CPU 1 still had page P` |
+| 4 | `12-late-unload` | A dead process leaves its page table loaded until its last switch (rule 1), in case 3 | `cargo xtask scenario gate` fails: `BUG: page table freed while CPU 0 has it loaded` |
+| 4 | `13-late-unload-unchecked` | Rules 1 and 3, in case 3: nobody checks that the freed table is out of use | Only to look at: write down what `cargo xtask scenario gate` does. If it passes, that proves nothing |
 
-The numbers 06 to 08 are used twice, because the M7 plan had fixed the names for Part 3 before Part 2 needed more patches. Always use the full name.
+The three rules are in the head comment of `foundation/src/mm/user_pt.rs`. Each patch of Part 4 breaks its rule only in the rounds of its own case, so an earlier case cannot fail first. Rule 2 alone also protects case 2; that is why patch 11 takes out both.
+
+The numbers 06 to 08, 10 and 11 are used twice, because the M7 plan had fixed the names for Parts 3 and 4 before other parts needed more patches. Always use the full name.
 
 From Part 2 on, run the scenario that the table names, not all of them: `cargo xtask test` stops at the first one that fails, and with patch 04 that may be `smp-panic`.
 
