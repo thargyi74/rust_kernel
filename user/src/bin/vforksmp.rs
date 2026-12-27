@@ -44,12 +44,13 @@ const OP_LEAK_START: u64 = 5;
 const OP_LEAK_END: u64 = 6;
 
 const PAGE: u64 = 4096;
-/// A TLB finds a page by the low bits of its number, and QEMU's has 256
-/// places at first. Page P gets a place that no page of the program or its
-/// stack has. Otherwise P could be pushed out of the TLB, and a missing flush
-/// would do no harm that can be seen.
+/// A TLB finds a page by the low bits of its number. QEMU's has 256 places at
+/// first, and no less than 64 later. Page P gets a place that no page of the
+/// program (from 0 up) or of its stack (from the last one down) has: 160 of
+/// 256 is 32 of 64 and of 128. Otherwise P could be pushed out of the TLB, and
+/// a missing flush would do no harm that can be seen.
 const PLACES: u64 = 256;
-const PLACE: u64 = 128;
+const PLACE: u64 = 160;
 /// So many pages have every place, and one to spare below P.
 const REGION: u64 = (PLACES + 1) * PAGE;
 /// Where in page P the reads go. If the page is free by then, by mistake,

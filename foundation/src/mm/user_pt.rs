@@ -269,7 +269,9 @@ impl UserPageTable {
             // SAFETY: `dst` is a mapped user page of this table, through the
             // linear map, and `len` stays inside that page. The page is
             // owned by this table, and `&mut self` excludes other users of
-            // it in Rust; EL0 does not run while the kernel is here.
+            // it in Rust. No program uses it meanwhile, on any CPU: exec
+            // calls this before it loads the new table for the first time,
+            // and the self-tests have no program.
             unsafe { dst.copy_from_nonoverlapping(bytes[off..].as_ptr(), len) };
             if user_executable(desc) {
                 arch::sync_icache(dst as u64, len as u64);
@@ -363,6 +365,11 @@ pub fn activate_kernel_table() {
     local_irq_restore(flags);
 }
 
+/// Whether this CPU has a program's table loaded. For the self-tests.
+pub fn user_table_loaded() -> bool {
+    LOADED.this().load(Relaxed) != 0
+}
+
 /// The caller has masked IRQs.
 fn load_kernel_table() {
     // SAFETY: the kernel's own low table, made by `paging_init`, lives as
@@ -374,8 +381,10 @@ fn load_kernel_table() {
 impl Drop for UserPageTable {
     /// # Panics
     ///
-    /// If another CPU has the table loaded (Linux's `check_mm` is as strict):
-    /// that CPU could still walk it, and use pages that are free by then.
+    /// If another CPU has the table loaded: that CPU could still walk it, and
+    /// use pages that are free by then. (Linux lets a CPU keep the table of a
+    /// dead process for a while, and counts it: `mmgrab_lazy_tlb`. `__mmdrop`,
+    /// `kernel/fork.c:724`, warns if this CPU still has it.)
     fn drop(&mut self) {
         let l0 = self.l0.as_u64();
         // IRQs stay masked until the table is off this CPU's `TTBR0`.

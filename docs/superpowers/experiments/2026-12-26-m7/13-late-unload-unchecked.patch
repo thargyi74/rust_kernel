@@ -9,7 +9,7 @@
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
  pub enum UserMapError {
-@@ -386,7 +388,9 @@
+@@ -395,7 +397,9 @@
          local_irq_restore(flags);
          // Nobody can load it any more: this is the last user. `Acquire`: who
          // sees that a CPU has another table also knows that its TLB is flushed.
@@ -22,7 +22,7 @@
          // Loaded nowhere, and on every CPU that had it the TLB entries went
 --- a/kernel/src/kernel/sched/gate.rs
 +++ b/kernel/src/kernel/sched/gate.rs
-@@ -346,6 +346,11 @@
+@@ -360,6 +360,11 @@
      }
  }
  
@@ -34,7 +34,7 @@
  /// In `do_exit`, after `mm_release`.
  pub fn exit_released() {
      if is(PARENT_TO_CHILD, Who::Child) || is(CHILD_TO_PARENT, Who::Child) {
-@@ -529,6 +534,7 @@
+@@ -543,6 +548,7 @@
          done: 0,
          switches: 0,
      });
@@ -42,7 +42,7 @@
      PHASE.store(serial * PHASES_PER_ROUND, Release);
  }
  
-@@ -540,6 +546,7 @@
+@@ -554,6 +560,7 @@
      if round.case != case || round.done != round.steps().len() || round.controller != current().pid {
          panic!("{round}: PID {} ends case {case} too early", current().pid);
      }
@@ -60,6 +60,6 @@
 +    if !gate::late_unload() {
 +        activate_kernel_table();
 +    }
-     drop(mm);
-     // A `vfork` parent has its memory for itself again.
-     mm_release(&current());
+     if cfg!(feature = "test-smp-gate") {
+         gate::exit_unloaded();
+     }

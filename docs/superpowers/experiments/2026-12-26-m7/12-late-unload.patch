@@ -1,6 +1,6 @@
 --- a/kernel/src/kernel/sched/gate.rs
 +++ b/kernel/src/kernel/sched/gate.rs
-@@ -346,6 +346,11 @@
+@@ -360,6 +360,11 @@
      }
  }
  
@@ -22,6 +22,6 @@
 +    if !gate::late_unload() {
 +        activate_kernel_table();
 +    }
-     drop(mm);
-     // A `vfork` parent has its memory for itself again.
-     mm_release(&current());
+     if cfg!(feature = "test-smp-gate") {
+         gate::exit_unloaded();
+     }

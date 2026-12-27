@@ -69,6 +69,9 @@ pub fn do_exit(status: u32) -> ! {
     // this CPU, or free the whole table (M7 plan, Task 11).
     let mm = current().mm.lock().take();
     activate_kernel_table();
+    if cfg!(feature = "test-smp-gate") {
+        gate::exit_unloaded();
+    }
     drop(mm);
     // A `vfork` parent has its memory for itself again.
     mm_release(&current());

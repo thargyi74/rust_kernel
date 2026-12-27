@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The scenario `gate`: may two CPUs use one address space? (M7 plan,
 //! Task 11; study note 07, "When may a page table be loaded?".) Linux
-//! counterpart: none; `exit_mm` (`kernel/exit.c:543`), `flush_tlb_page`
-//! (`arch/arm64/include/asm/tlbflush.h`) and `check_mm` (`kernel/fork.c`)
-//! have the rules that it tests.
+//! counterpart: none. Of the rules that it tests, Linux has the flush on every
+//! CPU (`flush_tlb_page`, `arch/arm64/include/asm/tlbflush.h:645`). A dead
+//! process's table may stay loaded there, because the CPU counts as a user of
+//! it (`exit_mm`, `kernel/exit.c:558`); our `do_exit` unloads it.
 //!
 //! Only `vfork` gives one address space to two processes. `vforksmp` runs as
 //! PID 1 and makes three races, each many times. A race that comes by chance
@@ -32,6 +33,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
+use foundation::mm::user_pt::user_table_loaded;
 use foundation::per_cpu;
 use foundation::smp::{PerCpu, this_cpu};
 use foundation::sync::{SpinLock, locks_held};
@@ -343,6 +345,18 @@ pub fn vfork_started() {
 pub fn vfork_ends() {
     if is(CHILD_TO_PARENT, Who::Parent) {
         hold_until(Event::Release);
+    }
+}
+
+/// In `do_exit`, just before the task gives up its share of the address space.
+/// The rounds only see whether the table is out of use before the last
+/// `schedule()`. This sees whether it is before the share is gone. It looks at
+/// all exits outside the rounds, so that a patch which breaks the rule in one
+/// case gets as far as that case.
+pub fn exit_unloaded() {
+    if ROUND.lock().is_none() && user_table_loaded() {
+        let (pid, cpu) = (current().pid, this_cpu());
+        panic!("gate: PID {pid} gives up its address space, but CPU {cpu} still has a user table loaded");
     }
 }
 

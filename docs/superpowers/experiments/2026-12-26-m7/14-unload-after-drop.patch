@@ -1,0 +1,18 @@
+--- a/kernel/src/kernel/exit.rs
++++ b/kernel/src/kernel/exit.rs
+@@ -68,7 +68,6 @@
+     // other process still has the space: it may unmap a page and then come to
+     // this CPU, or free the whole table (M7 plan, Task 11).
+     let mm = current().mm.lock().take();
+-    activate_kernel_table();
+     if cfg!(feature = "test-smp-gate") {
+         gate::exit_unloaded();
+     }
+@@ -89,6 +88,7 @@
+     check_stack_usage();
+     // Dropped here, after the `TASKLIST` guard.
+     drop(exit_notify(pid, status));
++    activate_kernel_table();
+     if cfg!(feature = "test-smp-gate") {
+         gate::exit_ends();
+     }

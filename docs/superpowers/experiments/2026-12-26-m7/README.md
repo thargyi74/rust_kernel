@@ -24,8 +24,9 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 4 | `11-local-tlbi-late-unload` | Rules 1 and 2, in case 2 | `cargo xtask scenario gate` fails: `vforksmp: FAIL step 2`, and before it `gate: case 2 ... every step was right ... but CPU 1 still had page P` |
 | 4 | `12-late-unload` | A dead process leaves its page table loaded until its last switch (rule 1), in case 3 | `cargo xtask scenario gate` fails: `BUG: page table freed while CPU 0 has it loaded` |
 | 4 | `13-late-unload-unchecked` | Rules 1 and 3, in case 3: nobody checks that the freed table is out of use | Only to look at: write down what `cargo xtask scenario gate` does. If it passes, that proves nothing |
+| 4 | `14-unload-after-drop` | `do_exit` unloads the table, but only after it has given up its share (rule 1, too late), in every exit | `cargo xtask scenario gate` fails before the first round: `gives up its address space, but CPU 0 still has a user table loaded` |
 
-The three rules are in the head comment of `foundation/src/mm/user_pt.rs`. Each patch of Part 4 breaks its rule only in the rounds of its own case, so an earlier case cannot fail first. Rule 2 alone also protects case 2; that is why patch 11 takes out both.
+The three rules are in the head comment of `foundation/src/mm/user_pt.rs`. The patches 10 to 13 break their rules only in the rounds of their own case, so an earlier case cannot fail first. Rule 2 alone also protects case 2; that is why patch 11 takes out both.
 
 The numbers 06 to 08, 10 and 11 are used twice, because the M7 plan had fixed the names for Parts 3 and 4 before other parts needed more patches. Always use the full name.
 

@@ -27,7 +27,7 @@
  pub enum UserMapError {
 --- a/kernel/src/kernel/sched/gate.rs
 +++ b/kernel/src/kernel/sched/gate.rs
-@@ -529,6 +529,7 @@
+@@ -543,6 +543,7 @@
          done: 0,
          switches: 0,
      });
@@ -35,7 +35,7 @@
      PHASE.store(serial * PHASES_PER_ROUND, Release);
  }
  
-@@ -540,6 +541,7 @@
+@@ -554,6 +555,7 @@
      if round.case != case || round.done != round.steps().len() || round.controller != current().pid {
          panic!("{round}: PID {} ends case {case} too early", current().pid);
      }
