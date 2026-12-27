@@ -3,8 +3,10 @@
 //! from `kernel/fork.c`.
 
 pub mod core;
+pub mod cputime;
 pub mod gate;
 pub mod idle;
+pub mod loadavg;
 pub mod measure;
 pub mod selftest;
 pub mod smp_selftest;

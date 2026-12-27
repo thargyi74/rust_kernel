@@ -29,7 +29,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// `clock_getres`, `gettimeofday`, `clock_nanosleep` and `restart_syscall` at
 /// `:146`, `:148`, `:208`, `:150`, `:164`; `lseek` and
 /// `readv` at `:81`, `:84`; `mkdirat` and `umask` at `:47`, `:204`;
-/// `membarrier`, which the kernel does not know, at `:333`).
+/// `sysinfo` at `:220`; `membarrier`, which the kernel does not know, at `:333`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_FCNTL: u64 = 25;
@@ -81,6 +81,7 @@ pub const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
 /// The first of `getuid`, `geteuid`, `getgid` and `getegid`.
 pub const NR_GETUID: u64 = 174;
+const NR_SYSINFO: u64 = 179;
 const NR_BRK: u64 = 214;
 const NR_MUNMAP: u64 = 215;
 const NR_CLONE: u64 = 220;
@@ -1105,6 +1106,17 @@ pub fn sendfile(to: u32, from: u32, offset: Option<&mut i64>, count: usize) -> i
 /// those.
 pub fn sendfile_raw(to: u32, from: u32, offset: u64, count: usize) -> i64 {
     syscall6(NR_SENDFILE, [to as u64, from as u64, offset, count as u64, 0, 0])
+}
+
+/// `sysinfo(info)`: 0 with a `struct sysinfo` in `info`, or a negative errno.
+pub fn sysinfo(info: &mut [u8; 112]) -> i64 {
+    sysinfo_raw(info.as_mut_ptr() as u64)
+}
+
+/// `sysinfo` with any address, so a program can hand the kernel a bad one. It
+/// must not be the address of a Rust object: use [`sysinfo`] for those.
+pub fn sysinfo_raw(addr: u64) -> i64 {
+    syscall3(NR_SYSINFO, addr, 0, 0)
 }
 
 /// `uname(name)`: 0 with six fields of 65 bytes in `name`, or a negative

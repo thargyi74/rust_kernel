@@ -87,6 +87,7 @@ Known limits of the several CPUs:
 
 **What M6 left over (M7)**
 - Clocks: the time of day, from the machine's clock chip, the time since the boot, and the CPU time of a program. No time ever goes back when a program changes its CPU. Without a clock chip, the time of day starts in 1970.
+- `sysinfo`: the time since the boot, the load average, the memory and the number of processes. The kernel counts how long each CPU and each program runs in user mode and in the kernel.
 - Files: `lseek`, `readv`, and `sendfile`, which copies inside the kernel. A `sendfile` that waits for a full pipe never keeps another program from the file.
 - Directories: `mkdir` and `rmdir` in `/tmp`, at most 64 at once, and `umask`. A program can stay in a directory that is removed, but there it finds and makes nothing.
 
@@ -129,12 +130,13 @@ Known limits of the several CPUs:
 | 169 | `gettimeofday` | The time zone is always UTC |
 | 172, 173 | `getpid`, `getppid` | |
 | 174–177 | `getuid`, `geteuid`, `getgid`, `getegid` | Always 0 |
+| 179 | `sysinfo` | Shared memory, buffers and swap are always 0 |
 | 214, 215, 222 | `brk`, `munmap`, `mmap` | Private memory only; no file mappings |
 | 220 | `clone` | As `fork` and `vfork` only; no threads |
 | 221 | `execve` | Programs from the boot archive |
 | 260 | `wait4` | `WNOHANG`, `WUNTRACED` and `WCONTINUED` |
 
-Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `poweroff` asks for one of them, `socket`, and works without. `free`, `uptime`, `ps` and `top` do not work yet: they need `sysinfo` or `/proc`.
+Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `poweroff` asks for one of them, `socket`, and works without. `free`, `ps` and `top` do not work yet: they need `/proc`.
 
 ## What comes next
 
@@ -399,6 +401,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `vforksmp`: `vfork` on two CPUs, for the scenario `gate`. The leak self-test runs it with `quiet`. `init` does not run it.
 - `smptest`: what two programs on two CPUs must not break: pipes and files that they share, moves between CPUs, and signals. With one CPU it does nothing. `smptest measure` prints how long some things take.
 - `timetest`: the time of day, the clock numbers and the CPU time. No time may go back, on whatever CPU a program reads it. Then sleeps, also with a stop in the middle.
+- `proctest`: `sysinfo`.
 - `loadtest`: runs the other test programs, many at the same time, for the scenario `load`. `init` does not run it.
 - `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions, and stopping and continuing a process.
 - `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp`, `tty-load` and `tty-race`, because somebody must type.

@@ -20,7 +20,7 @@ use crate::mm::kstack::KernelStack;
 use crate::per_cpu;
 use crate::smp::{self, PerCpu, this_cpu};
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use klib::drivers::irqchip::gic::{GicError, find_gicv2, intid, sgi_to_mask, sgi_to_self};
 use klib::mm::addr::{PhysAddr, PhysRange, VirtAddr};
 
@@ -109,6 +109,9 @@ static HANDLERS: [AtomicUsize; NR_IRQS as usize] = [const { AtomicUsize::new(0) 
 /// Interrupts that each CPU took from user mode. One writer, that CPU's IRQ
 /// path, which runs with interrupts masked: a load and a store.
 static IRQS_FROM_USER: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
+/// Whether the interrupt that each CPU handles came from user mode. Written as
+/// [`IRQS_FROM_USER`].
+static FROM_USER: PerCpu<AtomicBool> = per_cpu!(AtomicBool::new(false));
 
 /// Each CPU's IRQ stack, bottom and top (Linux: the per-CPU
 /// `irq_stack_ptr`), both 0 until [`make_irq_stack`]. Written once, before
@@ -267,6 +270,13 @@ pub fn irqs_from_user() -> u64 {
     IRQS_FROM_USER.iter().map(|n| n.load(Relaxed)).sum()
 }
 
+/// In an interrupt handler: whether the interrupt came while this CPU was in
+/// user mode (Linux `user_mode(get_irq_regs())`). Anywhere else the answer says
+/// nothing.
+pub fn interrupted_user() -> bool {
+    FROM_USER.this().load(Relaxed)
+}
+
 /// This CPU's IRQ stack as `(bottom, top)`; `(0, 0)` before it has one.
 pub fn irq_stack() -> (u64, u64) {
     (IRQ_STACK_BOTTOM.this().load(Relaxed), IRQ_STACK_TOP.this().load(Relaxed))
@@ -321,6 +331,7 @@ fn handler(intid: u32) -> Option<fn()> {
 /// unmasks: `kernel_exit` relies on that. It takes no lock and allocates
 /// nothing, so it cannot wait on the code it interrupted.
 fn handle_irq(from_user: bool) {
+    FROM_USER.this().store(from_user, Relaxed);
     if from_user {
         let n = IRQS_FROM_USER.this();
         n.store(n.load(Relaxed) + 1, Relaxed);

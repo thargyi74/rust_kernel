@@ -5,7 +5,9 @@
 //! `include/vdso/jiffies.h` (`TICK_NSEC`).
 
 pub mod balance;
+pub mod cputime;
 pub mod fair;
+pub mod loadavg;
 
 use crate::time::HZ;
 

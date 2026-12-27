@@ -39,12 +39,13 @@
 //! (study note 07, question 2, option A): with more tasks than CPUs, one CPU
 //! can have more of them than another one for a long time.
 
-use super::{gate, measure, smp_selftest};
+use super::{cputime, gate, measure, smp_selftest};
 use crate::kernel::softirq;
 use crate::kernel::task::{Task, TaskState};
 use crate::time::sched_clock;
 use alloc::format;
 use alloc::sync::Arc;
+use core::hint::spin_loop;
 use core::sync::atomic::{
     AtomicBool, AtomicU32,
     Ordering::{Relaxed, SeqCst},
@@ -114,6 +115,15 @@ impl Transfer {
             rq.resched_if_idle();
         });
     }
+}
+
+/// What a task has used so far.
+pub struct Usage {
+    /// Ticks that found it in user mode, and in the kernel.
+    pub user_ticks: u64,
+    pub system_ticks: u64,
+    /// Its exact run time in nanoseconds (`sum_exec_runtime`).
+    pub runtime_ns: u64,
 }
 
 /// What [`RunQueue::try_to_wake_up`] has done.
@@ -199,6 +209,7 @@ impl RunQueue {
             return None;
         }
         let prev = core::mem::replace(&mut self.curr, next.clone());
+        cputime::task_switched(self.cpu, &prev, Arc::ptr_eq(&next, &self.idle));
         Some((prev, next))
     }
 
@@ -279,6 +290,32 @@ impl RunQueue {
         let i = self.index_of(&self.curr)?;
         self.fair.update_curr(i, delta);
         Some(i)
+    }
+
+    /// What `t` has used so far, or `None` if it does not belong to this queue,
+    /// or is on its way into one.
+    fn usage(&self, t: &Arc<Task>) -> Option<Usage> {
+        if t.cpu() != Some(self.cpu) {
+            return None;
+        }
+        let (user_ticks, system_ticks) = t.ticks();
+        let mut used = Usage { user_ticks, system_ticks, runtime_ns: 0 };
+        match self.index_of(t).and_then(|i| self.fair.get(i)) {
+            Some((_, se)) => used.runtime_ns = se.sum_exec_runtime,
+            // It sleeps, has ended or is new. If the running task is about to
+            // leave, it has been charged, and gets its ticks in a moment.
+            None => {
+                used.runtime_ns = t.se_runtime()?;
+                return Some(used);
+            }
+        }
+        if Arc::ptr_eq(t, &self.curr) {
+            let (user, system) = cputime::task_ticks(self.cpu);
+            used.user_ticks += user;
+            used.system_ticks += system;
+            used.runtime_ns += sched_clock().saturating_sub(self.exec_start);
+        }
+        Some(used)
     }
 
     /// Updates [`NR_QUEUED`].
@@ -604,6 +641,12 @@ pub fn loads() -> Load {
     core::array::from_fn(|cpu| NR_QUEUED.of(cpu).load(Relaxed))
 }
 
+/// How many tasks run or are ready to run (`nr_running`, `core.c:5545`). For
+/// interrupt handlers too: it takes no lock.
+pub fn nr_running() -> u64 {
+    loads().into_iter().map(u64::from).sum()
+}
+
 /// Queues a new task, with half a slice so it starts soon (Linux
 /// `wake_up_new_task`), on the emptiest of the online CPUs that it may use
 /// (`select_task_rq`). It has never run, so no CPU is still saving its
@@ -680,6 +723,20 @@ pub fn current() -> Arc<Task> {
 /// The running task, or `None` before [`sched_init`].
 pub fn try_current() -> Option<Arc<Task>> {
     RQ.this().lock_irqsave().as_ref().map(|rq| rq.curr.clone())
+}
+
+/// What `t` has used so far, the part since its last charge and its last switch
+/// included (`task_sched_runtime`, `core.c:5694`). Call it with no run queue
+/// locked.
+pub fn usage(t: &Arc<Task>) -> Usage {
+    loop {
+        // While it moves to another CPU, its mover holds no lock that the caller
+        // could wait for, and puts it into the other queue at once.
+        if let Some(used) = t.cpu().and_then(|cpu| with_rq_of(cpu, |rq| rq.usage(t))) {
+            return used;
+        }
+        spin_loop();
+    }
 }
 
 /// The running task's run time so far, in nanoseconds, the part since its

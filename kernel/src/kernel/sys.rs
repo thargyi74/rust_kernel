@@ -2,13 +2,21 @@
 //! Small calls that tell a program where it runs. Linux counterparts:
 //! `kernel/sys.c`, `ksys_sync` in `fs/sync.c`, and `set_tid_address` in
 //! `kernel/fork.c`. Also process groups and sessions, whose rules are in
-//! `klib::process`.
+//! `klib::process`. And `sysinfo`: the time, the load and the memory at a
+//! glance.
 
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::current;
+use crate::kernel::sched::loadavg::avenrun;
 use crate::kernel::task::Pid;
+use crate::time::timekeeping::ktime_get;
+use foundation::mm::{nr_free_pages, totalram_pages};
 use foundation::uaccess::{UserPtr, copy_to_user};
+use klib::mm::addr::PAGE_SIZE;
+use klib::sched::loadavg::FSHIFT;
+use klib::time::timer::NSEC_PER_SEC;
 use klib::uapi::errno::{EFAULT, ESRCH};
+use klib::uapi::sysinfo::{SI_LOAD_SHIFT, SysInfo};
 
 /// The length of each field of `struct new_utsname`, its NUL included
 /// (`include/uapi/linux/utsname.h:23-32`).
@@ -26,6 +34,22 @@ pub fn sys_uname(name: u64) -> i64 {
         field[..text.len()].copy_from_slice(text.as_bytes());
     }
     if copy_to_user(UserPtr(name), &b).is_ok() { 0 } else { -EFAULT }
+}
+
+/// `sysinfo(info)` (`do_sysinfo`, `sys.c:2934-3008`): the time since the boot,
+/// the load, the memory and the number of processes. `-EFAULT` for a bad
+/// pointer.
+pub fn sys_sysinfo(info: u64) -> i64 {
+    let procs = TASKLIST.lock().len();
+    let sysinfo = SysInfo {
+        uptime: ktime_get().div_ceil(NSEC_PER_SEC as u64) as i64,
+        loads: avenrun().map(|load| load << (SI_LOAD_SHIFT - FSHIFT)),
+        totalram: totalram_pages() * PAGE_SIZE,
+        freeram: nr_free_pages() * PAGE_SIZE,
+        // Linux cuts the number to 16 bits, too.
+        procs: procs as u16,
+    };
+    if copy_to_user(UserPtr(info), &sysinfo.to_bytes()).is_ok() { 0 } else { -EFAULT }
 }
 
 /// `umask(mask)` (`sys.c:1960-1964`): a new file or directory of the caller

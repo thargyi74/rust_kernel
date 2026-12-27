@@ -14,6 +14,8 @@
 //! interrupts masked, writes `JIFFIES` (on CPU 0) and its CPU's `NEXT`.
 
 use crate::kernel::sched::core::sched_tick;
+use crate::kernel::sched::cputime::account_process_tick;
+use crate::kernel::sched::loadavg::calc_global_load;
 use crate::pr_info;
 use crate::time::timer::run_local_timers;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -111,9 +113,11 @@ fn do_timer(ticks: u64) {
 /// The timer's interrupt handler (`timer_handler` → `tick_handle_periodic`,
 /// `tick-common.c:108-147`). It moves the deadline on before `handle_irq`
 /// writes the EOI, which also lowers the level-triggered line. It runs in
-/// interrupt context: no lock, no allocation. Last, `run_local_timers` and
-/// `sched_tick` (Linux calls both from `update_process_times`). The jiffies
-/// and the sleepers are the work of one CPU (`tick_periodic`, `:86-102`).
+/// interrupt context: no lock, no allocation. Last, `run_local_timers`,
+/// `account_process_tick` and `sched_tick` (Linux calls all three from
+/// `update_process_times`). The jiffies, the load and the sleepers are the work
+/// of one CPU (`tick_periodic`, `:86-102`). If ticks were lost, this one stands
+/// for them all.
 fn tick_handle_periodic() {
     if !ack() {
         return;
@@ -124,8 +128,10 @@ fn tick_handle_periodic() {
     set_next_event(next);
     if this_cpu() == TIMEKEEPER {
         do_timer(1 + extra);
+        calc_global_load();
         run_local_timers();
     }
+    account_process_tick(1 + extra);
     sched_tick();
 }
 

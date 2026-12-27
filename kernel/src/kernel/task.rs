@@ -6,6 +6,7 @@
 use crate::fs::file_table::File;
 use crate::fs::inode::Inode;
 use crate::mm::mmap::SharedMm;
+use crate::time::timekeeping::ktime_get;
 use crate::time::timer::Deadline;
 use alloc::sync::{Arc, Weak};
 use core::fmt;
@@ -20,6 +21,7 @@ use foundation::task::Thread;
 use klib::cpumask::CpuMask;
 use klib::fs::fdtable::FdTable;
 use klib::sched::NICE_0_WEIGHT;
+use klib::sched::cputime::CpuTime;
 use klib::process::INIT_PID;
 use klib::sched::fair::Entity;
 use klib::signal::SignalState;
@@ -97,6 +99,17 @@ pub struct Task {
     /// The task's EEVDF entity while it is not queued. While it is queued,
     /// the entity lives in the run queue and this is `None`.
     se: SpinLock<Option<Entity>>,
+    /// The ticks that found the task in user mode, and in the kernel, up to its
+    /// last switch (Linux `utime` and `stime`, in nanoseconds). Plain loads and
+    /// stores: written under the lock of its run queue.
+    user_ticks: AtomicU64,
+    system_ticks: AtomicU64,
+    /// The last answer of `sched::cputime::task_cputime` (Linux
+    /// `prev_cputime`). A leaf lock.
+    pub cputime: SpinLock<CpuTime>,
+    /// When the task was made, in nanoseconds since the boot (Linux
+    /// `start_time`). An `execve` does not change it.
+    pub start_ns: u64,
     /// The name, NUL-padded (Linux `comm`).
     comm: SpinLock<[u8; TASK_COMM_LEN]>,
     /// The user address space; `None` for a kernel thread, which runs on
@@ -151,6 +164,10 @@ impl Task {
             cpu: AtomicU32::new(0),
             cpus_allowed: AtomicU64::new(allowed.bits()),
             se: SpinLock::new(Some(Entity::new(NICE_0_WEIGHT))),
+            user_ticks: AtomicU64::new(0),
+            system_ticks: AtomicU64::new(0),
+            cputime: SpinLock::new(CpuTime::default()),
+            start_ns: ktime_get(),
             comm: SpinLock::new(comm_bytes(comm.as_bytes())),
             mm: SpinLock::new(None),
             files: SpinLock::new(FdTable::new()),
@@ -252,6 +269,19 @@ impl Task {
     /// Puts the entity back after a dequeue.
     pub(crate) fn put_se(&self, se: Entity) {
         *self.se.lock() = Some(se);
+    }
+
+    /// Under the lock of the run queue that the task has just run on: it gets
+    /// the ticks since its last switch.
+    pub(crate) fn add_ticks(&self, user: u64, system: u64) {
+        self.user_ticks.store(self.user_ticks.load(Relaxed) + user, Relaxed);
+        self.system_ticks.store(self.system_ticks.load(Relaxed) + system, Relaxed);
+    }
+
+    /// The ticks in user mode and in the kernel, up to the last switch. Under
+    /// the lock of the task's run queue.
+    pub(crate) fn ticks(&self) -> (u64, u64) {
+        (self.user_ticks.load(Relaxed), self.system_ticks.load(Relaxed))
     }
 
     /// The entity's run time, while the task is not queued.

@@ -109,6 +109,8 @@ pub const NR_GETEUID: u64 = 175;
 pub const NR_GETGID: u64 = 176;
 /// `getegid()` (`syscall.tbl:218`).
 pub const NR_GETEGID: u64 = 177;
+/// `sysinfo(info)` (`syscall.tbl:220`).
+pub const NR_SYSINFO: u64 = 179;
 /// `brk(brk)` (`syscall.tbl:258`).
 pub const NR_BRK: u64 = 214;
 /// `munmap(addr, len)` (`syscall.tbl:259`).

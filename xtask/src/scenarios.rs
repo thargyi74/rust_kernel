@@ -245,11 +245,12 @@ const fn total<T>(parts: &[&[T]]) -> usize {
 
 /// The scenario `boot`: one CPU.
 const BOOT_PARTS: &[&[&str]] =
-    &[BOOT_START, ONE_CPU, BOOT_PROGRAMS, SMPTEST_ONE_CPU, TIMETEST, SPIN_ONE_CPU, POWER_DOWN];
+    &[BOOT_START, ONE_CPU, BOOT_PROGRAMS, SMPTEST_ONE_CPU, TIMETEST, PROCTEST, SPIN_ONE_CPU, POWER_DOWN];
 const BOOT: [&str; total(BOOT_PARTS)] = join(BOOT_PARTS);
 
 /// The scenario `boot-smp`: the same programs on four CPUs.
-const BOOT_SMP_PARTS: &[&[&str]] = &[BOOT_START, FOUR_CPUS, BOOT_PROGRAMS, SMPTEST, TIMETEST, SPIN_SMP, POWER_DOWN];
+const BOOT_SMP_PARTS: &[&[&str]] =
+    &[BOOT_START, FOUR_CPUS, BOOT_PROGRAMS, SMPTEST, TIMETEST, PROCTEST, SPIN_SMP, POWER_DOWN];
 const BOOT_SMP: [&str; total(BOOT_SMP_PARTS)] = join(BOOT_SMP_PARTS);
 const BOOT_SMP_ANYWHERE_PARTS: &[&[&str]] = &[BOOT_ANYWHERE, SPIN_SMP_ANYWHERE];
 const BOOT_SMP_ANYWHERE: [&str; total(BOOT_SMP_ANYWHERE_PARTS)] = join(BOOT_SMP_ANYWHERE_PARTS);
@@ -298,7 +299,7 @@ const FOUR_CPUS: &[&str] = &["smp: Brought up 1 node, 4 CPUs", "rust_kernel: smp
 /// for each program, and the programs wait for the children that print.
 const BOOT_PROGRAMS: &[&str] = &[
     // Then it unpacks the built-in archive.
-    "rust_kernel: rootfs: 29 entries unpacked from the built-in initramfs",
+    "rust_kernel: rootfs: 30 entries unpacked from the built-in initramfs",
     "rust_kernel: path walk self-test OK",
     // PID 1 is `kernel_init`; its children take PIDs 2-5.
     "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
@@ -536,6 +537,9 @@ const TIMETEST: &[&str] = &[
     "] exited with code 0",
 ];
 
+/// What the kernel tells about itself (M7 leftovers plan, Task 8).
+const PROCTEST: &[&str] = &["proctest: sysinfo OK", "init: proctest[", "] exited with code 0"];
+
 const SPIN_ONE_CPU: &[&str] = &[
     // Two spinning processes interleave under preemption, each
     // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
@@ -589,6 +593,7 @@ const BOOT_FORBIDDEN: &[&str] = &[
     "sigtest: FAIL",
     "smptest: FAIL",
     "timetest: FAIL",
+    "proctest: FAIL",
     "user panic",
     "init: FAIL",
     "spin 1: FAIL",

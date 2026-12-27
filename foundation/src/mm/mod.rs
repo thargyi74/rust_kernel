@@ -240,6 +240,10 @@ pub fn boot_stack_unused() -> u64 {
 /// zone's `free_area`). Lock order: the heap lock first, then this one.
 static PAGES: SpinLock<Option<BuddyAllocator<'static>>> = SpinLock::new(None);
 
+/// How many pages were free when the page allocator began. Written once, by
+/// [`init_page_allocator`].
+static TOTALRAM_PAGES: AtomicU64 = AtomicU64::new(0);
+
 /// Hands all free memory of the boot memblock to the buddy allocator
 /// (Linux: `memblock_free_all` from `mm_core_init`). Inside `foundation`:
 /// - the frame array is taken from the memblock in whole pages, so all of
@@ -288,7 +292,9 @@ pub fn init_page_allocator(memblock: BootMemblock, mmu: &MmuOn) {
     // buddy never hands the pages out and nothing else can reach them: this
     // slice is their only user for the rest of the kernel's life.
     let frames: &'static mut [Frame] = unsafe { core::slice::from_raw_parts_mut(frames, count) };
-    *pages = Some(memblock.into_page_allocator(frames, base));
+    let buddy = memblock.into_page_allocator(frames, base);
+    TOTALRAM_PAGES.store(buddy.free_pages(), Relaxed);
+    *pages = Some(buddy);
 }
 
 /// 2^order pages from [`alloc_pages`]. Only `alloc_pages` makes one, and it
@@ -374,6 +380,13 @@ pub(crate) fn free_page_at(pa: PhysAddr) {
         }
         None => panic!("free_page_at: no page allocator"),
     }
+}
+
+/// How many pages the page allocator got at the boot: all RAM but the kernel's
+/// image and what the boot has used (Linux: `totalram_pages`). 0 before it
+/// exists.
+pub fn totalram_pages() -> u64 {
+    TOTALRAM_PAGES.load(Relaxed)
 }
 
 /// Free pages in the page allocator, 0 before it exists (Linux:

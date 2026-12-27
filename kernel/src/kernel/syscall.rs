@@ -26,8 +26,8 @@ use crate::kernel::signal::{
     sys_kill, sys_restart_syscall, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigsuspend, sys_tkill,
 };
 use crate::kernel::sys::{
-    sys_getpgid, sys_getsid, sys_getuid, sys_set_tid_address, sys_setpgid, sys_setsid, sys_sync, sys_umask,
-    sys_uname,
+    sys_getpgid, sys_getsid, sys_getuid, sys_set_tid_address, sys_setpgid, sys_setsid, sys_sync,
+    sys_sysinfo, sys_umask, sys_uname,
 };
 use crate::mm::mmap::{sys_brk, sys_mmap, sys_munmap};
 use crate::pr_info;
@@ -126,6 +126,7 @@ fn do_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Getsid { pid } => sys_getsid(pid),
         Syscall::Setsid => sys_setsid(),
         Syscall::Uname { name } => sys_uname(name),
+        Syscall::Sysinfo { info } => sys_sysinfo(info),
         Syscall::Umask { mask } => sys_umask(mask),
         Syscall::Sync => sys_sync(),
         Syscall::SetTidAddress { tidptr } => sys_set_tid_address(tidptr),
