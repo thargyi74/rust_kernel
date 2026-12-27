@@ -6,4 +6,5 @@ pub mod fdtable;
 pub mod open;
 pub mod path;
 pub mod pipe;
+pub mod proc;
 pub mod seek;

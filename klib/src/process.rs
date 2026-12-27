@@ -185,6 +185,19 @@ impl<T> ProcessTree<T> {
         self.nodes.values().map(|n| &n.item)
     }
 
+    /// The first process with this PID or a higher one, zombies too. A listing
+    /// goes on with it, whoever has left the tree meanwhile (`next_tgid`,
+    /// `fs/proc/base.c:3528`).
+    pub fn next_from(&self, pid: Pid) -> Option<(Pid, &T)> {
+        self.nodes.range(pid..).next().map(|(&pid, n)| (pid, &n.item))
+    }
+
+    /// Whether `pid` still belongs to the item that `same` knows. Somebody who
+    /// has kept only the number could find another process there.
+    pub fn holds(&self, pid: Pid, same: impl Fn(&T) -> bool) -> bool {
+        self.get(pid).is_some_and(same)
+    }
+
     pub fn parent(&self, pid: Pid) -> Option<Pid> {
         self.nodes.get(&pid).map(|n| n.parent)
     }
@@ -432,6 +445,37 @@ mod tests {
         assert_eq!(t.iter().copied().collect::<Vec<_>>(), ["init", "a", "b", "c", "d"]);
         reap(&mut t, 1, WaitFor::Pid(2)).unwrap();
         assert_eq!(t.iter().copied().collect::<Vec<_>>(), ["init", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn listing_goes_on_after_an_exit() {
+        let mut t = ProcessTree::new();
+        t.insert(1, 0, "init").unwrap();
+        for (pid, item) in [(3, "a"), (5, "b"), (9, "c")] {
+            t.insert(pid, 1, item).unwrap();
+        }
+        assert_eq!(t.next_from(0), Some((1, &"init")));
+        assert_eq!(t.next_from(3), Some((3, &"a")));
+        assert_eq!(t.next_from(4), Some((5, &"b")));
+        t.exit(5, 0).unwrap();
+        assert_eq!(t.next_from(4), Some((5, &"b")), "a zombie is still there");
+        reap(&mut t, 1, WaitFor::Pid(5)).unwrap();
+        assert_eq!(t.next_from(4), Some((9, &"c")));
+        assert_eq!((t.next_from(10), t.next_from(Pid::MAX)), (None, None));
+    }
+
+    #[test]
+    fn a_reused_pid_is_another_process() {
+        let mut t = ProcessTree::new();
+        t.insert(1, 0, "init").unwrap();
+        t.insert(5, 1, "A").unwrap();
+        assert!(t.holds(5, |&item| item == "A"));
+        t.exit(5, 0).unwrap();
+        assert!(t.holds(5, |&item| item == "A"), "a zombie is still itself");
+        reap(&mut t, 1, WaitFor::Pid(5)).unwrap();
+        assert!(!t.holds(5, |&item| item == "A"));
+        t.insert(5, 1, "B").unwrap();
+        assert!(!t.holds(5, |&item| item == "A") && t.holds(5, |&item| item == "B"));
     }
 
     #[test]
