@@ -13,7 +13,7 @@
 use core::arch::{asm, global_asm};
 use core::ffi::CStr;
 use core::panic::PanicInfo;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// System-call numbers (`scripts/syscall.tbl:83`, `:120`, `:159`, `:179`,
 /// `:213-214`, `:264-265`, `:309`; `dup3`, `unlinkat`, `openat`, `close`,
@@ -1008,6 +1008,65 @@ pub fn write_raw(fd: u32, addr: u64, len: u64) -> i64 {
     syscall3(NR_WRITE, fd as u64, addr, len)
 }
 
+/// Where a test program says what works: fd 1, or nowhere, or [`LOAD_FD`]. What
+/// fails always goes to fd 1.
+static REPORT_FD: AtomicU32 = AtomicU32::new(1);
+const NOWHERE: u32 = u32::MAX;
+/// Under load, `loadtest` listens here. So it can tell how far a program came
+/// that does not end.
+pub const LOAD_FD: u32 = 2;
+
+/// How a test program runs, from its first argument: `quiet` for the leak
+/// self-test, `load` for `loadtest`, and otherwise loud.
+pub fn set_mode(mode: Option<&[u8]>) {
+    match mode {
+        Some(b"quiet") => REPORT_FD.store(NOWHERE, Relaxed),
+        Some(b"load") => REPORT_FD.store(LOAD_FD, Relaxed),
+        _ => {}
+    }
+}
+
+/// Whether what works is printed.
+pub fn loud() -> bool {
+    REPORT_FD.load(Relaxed) == 1
+}
+
+/// Whether many other programs run at the same time.
+pub fn under_load() -> bool {
+    REPORT_FD.load(Relaxed) == LOAD_FD
+}
+
+/// A time limit of `ms` milliseconds, or ten times that under load.
+pub fn patience(ms: u64) -> u64 {
+    if under_load() { 10 * ms } else { ms }
+}
+
+/// Says that something works, in one `write`.
+pub fn report(line: &[u8]) {
+    let fd = REPORT_FD.load(Relaxed);
+    if fd != NOWHERE {
+        write(fd, line);
+    }
+}
+
+/// Says `<program>: <what> OK`.
+pub fn report_ok(program: &[u8], what: &[u8]) {
+    let mut line = Line::new();
+    line.push(program).push(b": ").push(what).push(b" OK\n");
+    report(line.bytes());
+}
+
+/// `vforktest wait` runs until something comes from this fd. So whoever starts
+/// it knows that it still runs.
+pub const WAIT_FD: u32 = 9;
+
+/// The decimal number `digits`.
+pub fn number(digits: &[u8]) -> Option<u64> {
+    let digit = |b: u8| b.is_ascii_digit().then(|| u64::from(b - b'0'));
+    let more = |n: Option<u64>, &b: &u8| n?.checked_mul(10)?.checked_add(digit(b)?);
+    if digits.is_empty() { None } else { digits.iter().fold(Some(0), more) }
+}
+
 /// A line built in a stack buffer, so that it goes out in one `write`
 /// (M4 plan, Global Constraints: one line, one `write`). Bytes past the
 /// buffer are dropped.
@@ -1052,6 +1111,10 @@ impl Line {
             self.push(b"-");
         }
         self.num(n.unsigned_abs())
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
 
     /// Writes the line to fd 1.

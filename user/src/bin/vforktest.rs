@@ -2,8 +2,9 @@
 //! `vfork` (M6 plan, Task 9): the child runs in its parent's memory, and the
 //! parent sleeps until the child has a new program or has ended. Each step
 //! prints `vforktest: <what> OK`, or `vforktest: FAIL step N` and returns N.
-//! With `argv[1] == "quiet"` it prints only failures; with
-//! `argv[1] == "spin"` it only spins and exits 5 (step 2 execs it so).
+//! With `argv[1] == "quiet"` it prints only failures; with `load` it says on
+//! fd 2 what works, for `loadtest`; with `argv[1] == "wait"` it only waits for
+//! its starter's word and exits 5 (step 2 execs it so, and `sigtest`).
 //! Linux counterpart: none (`tools/testing/selftests/exec` and `clone3` have
 //! similar checks).
 #![no_std]
@@ -14,27 +15,27 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use sys::{AT_FDCWD, CLONE_FS, CLONE_VFORK, CLONE_VM, EINVAL, ENOENT, Line, O_RDONLY, SIGCHLD, VFORK, WNOHANG};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use sys::{
+    AT_FDCWD, CLONE_FS, CLONE_VFORK, CLONE_VM, EINVAL, ENOENT, Line, O_CLOEXEC, O_RDONLY, POLLIN, PollFd, SIGCHLD,
+    VFORK, WAIT_FD, WNOHANG,
+};
 
 /// How long a child spins before it writes: many ticks of 4 ms, so a parent
 /// that does not sleep runs first.
 const SPIN_MS: u64 = 20;
-/// How long the program that step 2 execs spins.
-const PROGRAM_MS: u64 = 60;
+/// How long the program that step 2 execs waits for a word that does not come.
+/// It would not come if the parent slept until the program's end.
+const WAIT_LIMIT_MS: u64 = 20_000;
 /// Past the program and far below the stack: no area holds it.
 const UNMAPPED: u64 = 0x50_0000;
 const PAGE: u64 = 4096;
 
-/// Whether to print the OK lines.
-static LOUD: AtomicBool = AtomicBool::new(true);
 /// What the last child wrote.
 static VALUE: AtomicU64 = AtomicU64::new(0);
 
 fn ok(what: &[u8]) {
-    if LOUD.load(Relaxed) {
-        Line::new().push(b"vforktest: ").push(what).push(b" OK\n").print();
-    }
+    sys::report_ok(b"vforktest", what);
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -43,12 +44,11 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 
 fn main(args: &sys::Args) -> i32 {
     match args.arg(1) {
-        Some(b"spin") => {
-            sys::spin_ms(PROGRAM_MS);
+        Some(b"wait") => {
+            sys::ppoll(&mut [PollFd::new(WAIT_FD as i32, POLLIN)], Some(WAIT_LIMIT_MS));
             return 5;
         }
-        Some(b"quiet") => LOUD.store(false, Relaxed),
-        _ => {}
+        mode => sys::set_mode(mode),
     }
     match run() {
         Ok(()) => 0,
@@ -106,11 +106,18 @@ fn run() -> Result<(), u8> {
     check(status_of(pid) == 3 << 8, 1)?;
     ok(b"the child's write is seen, and the parent did not run early");
 
-    let argv = [c"vforktest".as_ptr().cast(), c"spin".as_ptr().cast(), core::ptr::null()];
+    // The program gets only `WAIT_FD` of this pipe.
+    let mut fds = [0; 2];
+    check(sys::pipe2(&mut fds, O_CLOEXEC) == 0, 2)?;
+    let (word, tell) = (fds[0] as u32, fds[1] as u32);
+    check(sys::dup3(word, WAIT_FD, 0) == i64::from(WAIT_FD), 2)?;
+    let argv = [c"vforktest".as_ptr().cast(), c"wait".as_ptr().cast(), core::ptr::null()];
     let pid = sys::vfork_exec(c"/vforktest", &argv);
     let mut status = -1;
     check(pid > 0 && sys::wait4(pid as i32, &mut status, WNOHANG) == 0, 2)?;
+    check(sys::write(tell, b"g") == 1, 2)?;
     check(status_of(pid) == 5 << 8 && VALUE.load(Relaxed) == 1, 2)?;
+    check([word, tell, WAIT_FD].iter().all(|&fd| sys::close(fd) == 0), 2)?;
     ok(b"exec releases the parent");
 
     let pid = sys::vfork_run(exec_nothing, 2, &mut stack);

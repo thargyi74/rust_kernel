@@ -2,10 +2,13 @@
 //! Programs on several CPUs at once (M7 plan, Task 12): two readers of one
 //! pipe and of one open file, two writers that append to one file, busy
 //! programs that spread over the CPUs, a program that moves between two busy
-//! CPUs, and a signal to a program that runs on another CPU. Each step prints
+//! CPUs, a signal to a program that runs on another CPU, and a signal to a
+//! process group while one of it forks. Each step prints
 //! `smptest: <what> OK`, or `smptest: FAIL step N` and returns N. With
-//! `argv[1] == "quiet"` it prints only failures, and moves less often. With
-//! one CPU there is nothing to test: it says so and returns 0.
+//! `argv[1] == "quiet"` it prints only failures, and moves less often; with
+//! `load` it does so too, leaves `/tmp` alone (steps 3 and 4), and says on fd 2
+//! what works, for `loadtest`. With one CPU there is nothing to test: it says
+//! so and returns 0.
 //!
 //! Children tell this program through a pipe that they are ready, and wait for
 //! its word through another one. So no step needs a sleep to get the timing
@@ -19,7 +22,7 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, Line, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, POLLIN, PollFd, SA_RESTART, SIG_IGN, SIGKILL,
     SIGPIPE, SIGUSR1, close, getcpu, read, read_cntvct, write,
@@ -52,11 +55,14 @@ const LARGE_ROUNDS: usize = 5;
 const BUSY: usize = 8;
 const BUSY_MS: u64 = 50;
 
-/// How long a program may be stuck in steps 6 and 7.
+/// Step 8: how often it runs, and how many children the program makes that is
+/// killed meanwhile.
+const GROUP_ROUNDS: u64 = 8;
+const GROUP_CHILDREN: usize = 8;
+
+/// How long a program may be stuck in steps 6 to 8.
 const LIMIT_MS: u64 = 20_000;
 
-/// Whether to print the OK lines.
-static LOUD: AtomicBool = AtomicBool::new(true);
 /// How many signals step 6's program has got.
 static COUNT: AtomicU32 = AtomicU32::new(0);
 /// The counter when step 7's signal came, and the CPU.
@@ -64,9 +70,7 @@ static ARRIVED: AtomicU64 = AtomicU64::new(0);
 static ARRIVED_ON: AtomicI64 = AtomicI64::new(-1);
 
 fn ok(what: &[u8]) {
-    if LOUD.load(Relaxed) {
-        Line::new().push(b"smptest: ").push(what).push(b" OK\n").print();
-    }
+    sys::report_ok(b"smptest", what);
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -74,9 +78,7 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 }
 
 fn main(args: &sys::Args) -> i32 {
-    if args.arg(1) == Some(b"quiet") {
-        LOUD.store(false, Relaxed);
-    }
+    sys::set_mode(args.arg(1));
     match run() {
         Ok(()) => 0,
         Err(step) => {
@@ -92,9 +94,7 @@ fn run() -> Result<(), u8> {
     let usable = sys::sched_getaffinity();
     check(usable != 0, 1)?;
     if usable.count_ones() < 2 {
-        if LOUD.load(Relaxed) {
-            Line::new().push(b"smptest: skipped, there is only one CPU\n").print();
-        }
+        sys::report(b"smptest: skipped, there is only one CPU\n");
         return Ok(());
     }
     let cpus = [usable, usable & (usable - 1)].map(|mask| u64::from(mask.trailing_zeros()));
@@ -106,16 +106,22 @@ fn run() -> Result<(), u8> {
     ok(b"a read gives no more than a full pipe");
     check(shared_pipe(cpus), 2)?;
     ok(b"two readers of one pipe get every word once");
-    check(shared_file(cpus), 3)?;
-    ok(b"two readers of one open file get every word once");
-    let large = || append::<2000>(cpus, LARGE_RECORDS);
-    check(append::<16>(cpus, 500) && (0..LARGE_ROUNDS).all(|_| large()), 4)?;
-    ok(b"two programs that append never mix their records");
+    // Under load, `/tmp` belongs to `fstest`.
+    if !sys::under_load() {
+        check(shared_file(cpus), 3)?;
+        ok(b"two readers of one open file get every word once");
+        let large = || append::<2000>(cpus, LARGE_RECORDS);
+        check(append::<16>(cpus, 500) && (0..LARGE_ROUNDS).all(|_| large()), 4)?;
+        ok(b"two programs that append never mix their records");
+    }
     check(spread(usable), 5)?;
     ok(b"8 busy programs use more than one CPU");
     check(moves(cpus), 6)?;
     ok(b"a program moves between two busy CPUs");
-    remote_signal(cpus, usable)
+    remote_signal(cpus, usable)?;
+    check((0..GROUP_ROUNDS).all(|round| group_signal(cpus, round)), 8)?;
+    ok(b"a signal to a group misses no new child");
+    Ok(())
 }
 
 /// Forks a child that runs `child` and exits with what it returns. The
@@ -360,7 +366,7 @@ extern "C" fn count(_: i32, _: u64, _: u64) {
 /// Step 6: a program moves between two CPUs, on which two others each are
 /// always busy, and gets a signal for each move. This program is the watchdog.
 fn moves(cpus: Cpus) -> bool {
-    let want = if LOUD.load(Relaxed) { 200 } else { 40 };
+    let want = if sys::loud() { 200 } else { 40 };
     // Before the pipe, so that only the mover has its write end.
     let load: [i32; 4] = core::array::from_fn(|i| {
         spawn(|| {
@@ -415,6 +421,33 @@ fn watch_moves(cpus: Cpus, want: usize) -> bool {
     status_of(mover) == 0 && good && close(from) == 0
 }
 
+/// Step 8: a program forks, and forks again, while this one kills its whole
+/// group from another CPU, a bit later in each round. A child that is just
+/// being made must die too, or never start. Each child sleeps for good, and
+/// holds the write end of the pipe `alive`; so that pipe ends once all are
+/// dead.
+fn group_signal(cpus: Cpus, round: u64) -> bool {
+    let (Some((alive, hold)), Some((never, end))) = (pipe(), pipe()) else { return false };
+    let leader = spawn(|| {
+        close(end);
+        let ready = sys::setpgid(0, 0) == 0 && pin(cpus[1]) && write(hold, b"r") == 1;
+        for _ in 0..GROUP_CHILDREN {
+            if !ready || sys::fork() == 0 {
+                break;
+            }
+        }
+        read(never, &mut [0]);
+        1
+    });
+    let started = leader > 0 && close(hold) == 0 && close(never) == 0 && read_whole(alive, &mut [0]);
+    sys::spin_ms(round);
+    let killed = started && sys::kill(-leader, SIGKILL) == 0 && status_of(leader) == SIGKILL;
+    // Only the end of the pipe can come now.
+    let dead = sys::ppoll(&mut [PollFd::new(alive as i32, POLLIN)], Some(LIMIT_MS)) == 1;
+    // A child that has survived wakes up here, and ends.
+    killed && dead && close(end) == 0 && close(alive) == 0
+}
+
 extern "C" fn arrive(_: i32, _: u64, _: u64) {
     ARRIVED.store(read_cntvct(), Relaxed);
     ARRIVED_ON.store(getcpu(), Relaxed);
@@ -442,10 +475,9 @@ fn remote_signal(cpus: Cpus, usable: u64) -> Result<(), u8> {
     check(status_of(receiver) == 0 && close(from) == 0, 7)?;
     let ticks = u64::from_le_bytes(arrived).checked_sub(sent).ok_or(7)?;
     check(sys::sched_setaffinity(usable) == 0, 7)?;
-    if LOUD.load(Relaxed) {
-        let mut line = Line::new();
-        line.push(b"smptest: a signal from CPU ").num(cpus[0]).push(b" to a busy CPU ").num(cpus[1]);
-        line.push(b" OK, after ").num(ticks).push(b" ticks at ").num(sys::read_cntfrq()).push(b" Hz\n").print();
-    }
+    let mut line = Line::new();
+    line.push(b"smptest: a signal from CPU ").num(cpus[0]).push(b" to a busy CPU ").num(cpus[1]);
+    line.push(b" OK, after ").num(ticks).push(b" ticks at ").num(sys::read_cntfrq()).push(b" Hz\n");
+    sys::report(line.bytes());
     Ok(())
 }

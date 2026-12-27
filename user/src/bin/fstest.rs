@@ -5,8 +5,10 @@
 //! `getdents64`, `chdir` and `getcwd` (M6 plan, Task 13); `fcntl`, `O_APPEND`,
 //! `writev` and the small calls (Task 14); hard links and `/dev/null`
 //! (Task 18). Each step prints `fstest: <what> OK`, or `fstest: FAIL step N`
-//! and returns N. With `argv[1] == "quiet"` it prints only failures. It must
-//! start with only fds 0-2 open. Linux counterpart: none
+//! and returns N. With `argv[1] == "quiet"` it prints only failures; with
+//! `load` it says on fd 2 what works, for `loadtest`. It must
+//! start with only fds 0-2 open, and nobody else may use `/tmp` meanwhile.
+//! Linux counterpart: none
 //! (`tools/testing/selftests` has similar checks).
 #![no_std]
 #![no_main]
@@ -16,7 +18,6 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
     AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EBADF, EEXIST, EFAULT,
     EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOSPC, ENOSYS, ENOTDIR, ERANGE, F_DUPFD,
@@ -34,13 +35,9 @@ const MESSAGE: &[u8] = b"/etc/message\0";
 /// How many fds a process can have.
 const FD_SLOTS: i64 = 64;
 
-/// Whether to print the OK lines.
-static LOUD: AtomicBool = AtomicBool::new(true);
 
 fn ok(what: &[u8]) {
-    if LOUD.load(Relaxed) {
-        Line::new().push(b"fstest: ").push(what).push(b" OK\n").print();
-    }
+    sys::report_ok(b"fstest", what);
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -71,9 +68,7 @@ fn is_message(bytes: &[u8], from: usize) -> bool {
 }
 
 fn main(args: &sys::Args) -> i32 {
-    if args.arg(1) == Some(b"quiet") {
-        LOUD.store(false, Relaxed);
-    }
+    sys::set_mode(args.arg(1));
     match run() {
         Ok(()) => 0,
         Err(step) => {
@@ -436,7 +431,7 @@ fn has_bin() -> bool {
 }
 
 /// Where `bin` is in `ROOT_NAMES`.
-const BIN: usize = 23;
+const BIN: usize = 24;
 
 /// What `/` holds (`xtask/src/initramfs.rs`), after `.` and `..`. The last one
 /// is there only in the image with busybox.
@@ -463,6 +458,7 @@ const ROOT_NAMES: [&[u8]; BIN + 1] = [
     b"smptest",
     b"ttytest",
     b"vforksmp",
+    b"loadtest",
     b"junk",
     b"bin",
 ];

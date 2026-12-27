@@ -214,7 +214,7 @@ const FOUR_CPUS: &[&str] = &["smp: Brought up 1 node, 4 CPUs", "rust_kernel: smp
 /// for each program, and the programs wait for the children that print.
 const BOOT_PROGRAMS: &[&str] = &[
     // Then it unpacks the built-in archive.
-    "rust_kernel: rootfs: 26 entries unpacked from the built-in initramfs",
+    "rust_kernel: rootfs: 27 entries unpacked from the built-in initramfs",
     "rust_kernel: path walk self-test OK",
     // PID 1 is `kernel_init`; its children take PIDs 2-5.
     "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
@@ -408,6 +408,7 @@ const SMPTEST: &[&str] = &[
     "smptest: 8 busy programs use more than one CPU OK",
     "smptest: a program moves between two busy CPUs OK",
     "smptest: a signal from CPU 0 to a busy CPU 1 OK, after ",
+    "smptest: a signal to a group misses no new child OK",
     "init: smptest[",
     "] exited with code 0",
 ];
@@ -511,6 +512,14 @@ const TTY_PARTS: &[&[&str]] = &[&["Kernel command line: rdinit=/ttytest"], ONE_C
 const TTY: [&str; total(TTY_PARTS)] = join(TTY_PARTS);
 const TTY_SMP_PARTS: &[&[&str]] = &[&["Kernel command line: rdinit=/ttytest"], FOUR_CPUS, TTYTEST, POWER_DOWN];
 const TTY_SMP: [&str; total(TTY_SMP_PARTS)] = join(TTY_SMP_PARTS);
+const TTY_LOAD_PARTS: &[&[&str]] = &[
+    &["Kernel command line: rdinit=/ttytest -- load"],
+    FOUR_CPUS,
+    TTYTEST,
+    &["ttytest: 6 other programs were busy all the time OK"],
+    POWER_DOWN,
+];
+const TTY_LOAD: [&str; total(TTY_LOAD_PARTS)] = join(TTY_LOAD_PARTS);
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -1220,6 +1229,60 @@ pub const SCENARIOS: &[Scenario] = &[
         },
         allowed_unknown: None,
         timeout: Duration::from_secs(60),
+    },
+    Scenario {
+        // And while six other programs never stop (M7 plan, Task 13).
+        name: "tty-load",
+        features: &[],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "rdinit=/ttytest -- load",
+        script: TTY_SCRIPT,
+        expect: Expect {
+            must_contain: &TTY_LOAD,
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["Kernel panic", "ttytest: FAIL"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(120),
+    },
+    Scenario {
+        // Eight lanes of test programs at the same time (M7 plan, Task 13).
+        // They end in any order.
+        name: "load",
+        features: &[],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "rdinit=/loadtest",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/loadtest",
+                "smp: Brought up 1 node, 4 CPUs",
+                // No program was skipped.
+                "loadtest: 8 lanes OK (180 programs, 0 skipped, ",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[
+                "loadtest: lane 1 OK (10 rounds)",
+                "loadtest: lane 2 OK (10 rounds)",
+                "loadtest: lane 3 OK (10 rounds)",
+                "loadtest: lane 4 OK (10 rounds)",
+                "loadtest: lane 5 OK (10 rounds)",
+                "loadtest: lane 6 OK (10 rounds)",
+                "loadtest: lane 7 OK (10 rounds)",
+                "loadtest: lane 8 OK (10 rounds)",
+            ],
+            once: &["loadtest: 8 lanes OK "],
+            must_not_contain: &["FAIL", "Kernel panic", "Out of memory", "user panic"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(300),
     },
     Scenario {
         // The M6 exit test: PID 1 is the shell of a real Linux program.

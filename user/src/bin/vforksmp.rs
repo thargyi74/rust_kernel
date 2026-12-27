@@ -14,9 +14,10 @@
 //! processes at the right places, and checks every step
 //! (`kernel/src/kernel/sched/gate.rs`). With `argv[1] == "quiet"` it runs each
 //! case once, on CPU 0 and with any kernel, and prints only failures: that is
-//! for the leak self-test and says nothing about two CPUs. With `argv[1] ==
-//! "child"` it is the new program of case 3. A case that fails prints
-//! `vforksmp: FAIL step N`, with its number; step 0 is all the rest.
+//! for the leak self-test and says nothing about two CPUs. `load` is the same,
+//! for `loadtest`, with more time. With `argv[1] == "child"` it is the new
+//! program of case 3. A case that fails prints `vforksmp: FAIL step N`, with
+//! its number; step 0 is all the rest.
 //! Linux counterpart: none.
 #![no_std]
 #![no_main]
@@ -101,7 +102,10 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 fn main(args: &sys::Args) -> i32 {
     let result = match args.arg(1) {
         Some(b"child") => return i32::from(sys::write(PIPE[1] as u32, b"c") != 1),
-        Some(b"quiet") => quiet(),
+        mode @ Some(b"quiet" | b"load") => {
+            sys::set_mode(mode);
+            quiet()
+        }
         _ => gate(),
     };
     let code = match result {
@@ -253,7 +257,7 @@ extern "C" fn outlives_its_parent(parent: u64) -> ! {
     if sys::write(PIPE[1] as u32, b"r") != 1 {
         sys::exit(2);
     }
-    let limit = sys::read_cntfrq() * LIMIT_MS / 1000;
+    let limit = sys::read_cntfrq() * sys::patience(LIMIT_MS) / 1000;
     let start = sys::read_cntvct();
     while sys::getppid() as u64 == parent {
         if sys::read_cntvct().wrapping_sub(start) > limit {

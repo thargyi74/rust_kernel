@@ -3,7 +3,8 @@
 //! errors, and what happens when memory runs out. Each step prints
 //! `memtest: <what> OK`, or `memtest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures and skips steps 8 to 10,
-//! which use nearly all memory. With `argv[1] == "reserve"` it runs only step
+//! which use nearly all memory; with `load` it skips them too, and says on
+//! fd 2 what works, for `loadtest`. With `argv[1] == "reserve"` it runs only step
 //! 11 (M7 plan, Task 12), as PID 1 in the scenario `reserve-smp`: `argv[2]` is
 //! how many pages each of its two programs fills. Linux counterpart: none
 //! (`tools/testing/selftests/mm` has similar checks).
@@ -15,7 +16,7 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, EACCES, EEXIST, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EPERM, Line, MAP_ANONYMOUS, MAP_FIXED,
     MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, NR_RESERVE, O_RDONLY, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
@@ -42,16 +43,12 @@ const RESERVE_ROUNDS: u64 = 5;
 /// The exit code of a program whose `fork` gave `-ENOMEM`, as it may.
 const REFUSED: i32 = 1;
 
-/// Whether to print the OK lines.
-static LOUD: AtomicBool = AtomicBool::new(true);
 /// The address that a child touches (its code is a plain `fn`, which
 /// captures nothing).
 static TARGET: AtomicU64 = AtomicU64::new(0);
 
 fn ok(what: &[u8]) {
-    if LOUD.load(Relaxed) {
-        Line::new().push(b"memtest: ").push(what).push(b" OK\n").print();
-    }
+    sys::report_ok(b"memtest", what);
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -59,9 +56,7 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 }
 
 fn main(args: &sys::Args) -> i32 {
-    if args.arg(1) == Some(b"quiet") {
-        LOUD.store(false, Relaxed);
-    }
+    sys::set_mode(args.arg(1));
     let result = match args.arg(1) {
         Some(b"reserve") => reserve(args.arg(2)),
         _ => run(),
@@ -189,7 +184,7 @@ fn run() -> Result<(), u8> {
     area_limit()?;
     ok(b"the area limit gives -ENOMEM");
 
-    if !LOUD.load(Relaxed) {
+    if !sys::loud() {
         return Ok(());
     }
 
@@ -238,7 +233,7 @@ fn run() -> Result<(), u8> {
 /// round at the right place, compares the sizes, watches each page, and looks
 /// for leaks.
 fn reserve(pages: Option<&[u8]>) -> Result<(), u8> {
-    let pages = pages.and_then(number).ok_or(11)?;
+    let pages = pages.and_then(sys::number).ok_or(11)?;
     let kernel = |op: u64, a: u64| sys::syscall3(NR_RESERVE, op, a, 0) == 0;
     two_forks_at_once(pages)?;
     check(kernel(OP_END, 0) && kernel(OP_START, 0), 11)?;
@@ -249,13 +244,6 @@ fn reserve(pages: Option<&[u8]>) -> Result<(), u8> {
     check(kernel(OP_REPORT, RESERVE_ROUNDS), 11)?;
     ok(b"two forks at once cannot take the kernel's reserve");
     Ok(())
-}
-
-/// The decimal number `digits`.
-fn number(digits: &[u8]) -> Option<u64> {
-    let digit = |b: u8| b.is_ascii_digit().then(|| u64::from(b - b'0'));
-    let more = |n: Option<u64>, &b: &u8| n?.checked_mul(10)?.checked_add(digit(b)?);
-    if digits.is_empty() { None } else { digits.iter().fold(Some(0), more) }
 }
 
 /// One round: two programs, on CPUs 0 and 1. There is room for one copy of

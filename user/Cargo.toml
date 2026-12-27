@@ -90,3 +90,8 @@ bench = false
 name = "vforksmp"
 test = false
 bench = false
+
+[[bin]]
+name = "loadtest"
+test = false
+bench = false

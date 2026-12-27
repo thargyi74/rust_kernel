@@ -4,7 +4,9 @@
 //! nonblocking reads; `ppoll` on it, and `nanosleep` (Task 17); sessions,
 //! process groups and Ctrl-C (Task 22). It runs as PID 1 (`rdinit=/ttytest`),
 //! and somebody must type: `cargo xtask test` does it in the scenario `tty`,
-//! one answer for each `ttytest: ready N`. Each step prints
+//! one answer for each `ttytest: ready N`. With `argv[1] == "load"` six other
+//! programs are busy all the time (M7 plan, Task 13; scenario `tty-load`): then
+//! it has more patience, and waits for no child without a limit. Each step prints
 //! `ttytest: <what> OK`, or `ttytest: FAIL step N`; then it powers the machine
 //! off. Linux counterpart: none (`tools/testing/selftests/tty` has a few
 //! checks).
@@ -37,12 +39,21 @@ const CHILD_MS: u64 = 40;
 const LONG_MS: u64 = 5_000;
 /// No process has this PID.
 const NO_PID: i32 = 30_000;
+/// How long the sleep of 30 ms in step 10 may take, and the same under load.
+const SLEEP_LIMIT_MS: u64 = 100;
+const SLEEP_LIMIT_LOAD_MS: u64 = 1_000;
+/// Under load: how many programs are busy, and how long this one waits for a
+/// child.
+const BUSY: usize = 6;
+const CHILD_LIMIT_MS: u64 = 20_000;
 
 /// How many `SIGCHLD`s have come.
 static CHILDREN: AtomicU32 = AtomicU32::new(0);
 
-fn main(_: &sys::Args) -> i32 {
-    if let Err(step) = run() {
+fn main(args: &sys::Args) -> i32 {
+    sys::set_mode(args.arg(1));
+    let result = if sys::under_load() { run_under_load() } else { run() };
+    if let Err(step) = result {
         Line::new().push(b"ttytest: FAIL step ").num(u64::from(step)).push(b"\n").print();
     }
     let e = sys::reboot(sys::LINUX_REBOOT_MAGIC1, sys::LINUX_REBOOT_MAGIC2, sys::LINUX_REBOOT_CMD_POWER_OFF, 0);
@@ -61,6 +72,41 @@ fn run() -> Result<(), u8> {
     poll_the_terminal(&normal)?;
     sleeping()?;
     job_control(&normal)
+}
+
+/// All steps, while [`BUSY`] other programs never stop. Each of them is in a
+/// process group of its own, which is never in front of the terminal. Step 0 is
+/// their start and their end.
+fn run_under_load() -> Result<(), u8> {
+    let mut fds = [-1; 2];
+    check(sys::pipe2(&mut fds, 0) == 0, 0)?;
+    let (from, to) = (fds[0] as u32, fds[1] as u32);
+    let busy: [i32; BUSY] = core::array::from_fn(|_| {
+        spawn(|| {
+            if sys::setpgid(0, 0) == 0 {
+                sys::write(to, b"r");
+            }
+            sys::close(from);
+            sys::close(to);
+            loop {
+                sys::spin_ms(LONG_MS);
+            }
+        })
+    });
+    // Step 7 wants fd 3, so both ends are closed again.
+    check(busy.iter().all(|&pid| pid > 0) && sys::close(to) == 0, 0)?;
+    for _ in 0..BUSY {
+        check(sys::read(from, &mut [0; 1]) == 1, 0)?;
+    }
+    check(sys::close(from) == 0, 0)?;
+
+    run()?;
+
+    // None has ended before: a zombie would give its own status.
+    let stopped = busy.map(|pid| sys::kill(pid, SIGKILL) == 0 && status_of(pid) == SIGKILL);
+    check(stopped == [true; BUSY], 0)?;
+    ok(b"6 other programs were busy all the time");
+    Ok(())
 }
 
 fn ok(what: &[u8]) {
@@ -222,20 +268,21 @@ fn sleeping() -> Result<(), u8> {
     let mut rem = [-1; 2];
     let start = sys::read_cntvct();
     check(nanosleep(0, 30_000_000, &mut rem) == 0, 10)?;
-    check((30..=100).contains(&sys::ms_since(start)), 10)?;
+    let limit = if sys::under_load() { SLEEP_LIMIT_LOAD_MS } else { SLEEP_LIMIT_MS };
+    check((30..=limit).contains(&sys::ms_since(start)), 10)?;
     check(nanosleep(0, 1_000_000_000, &mut rem) == -EINVAL && nanosleep(-1, 0, &mut rem) == -EINVAL, 10)?;
     check(rem == [-1; 2], 10)?;
 
     check(sys::sigaction(SIGCHLD as i32, sys::handler(on_child), 0, 0) == 0, 10)?;
     let pid = sys::fork();
     if pid == 0 {
-        sys::spin_ms(CHILD_MS);
+        sys::spin_ms(sys::patience(CHILD_MS));
         sys::exit(0);
     }
     check(pid > 0 && nanosleep(10, 0, &mut rem) == -EINTR, 10)?;
     check(CHILDREN.load(Relaxed) == 1 && rem[0] == 9 && (0..1_000_000_000).contains(&rem[1]), 10)?;
     let mut status = -1;
-    check(sys::wait4(pid as i32, &mut status, 0) == pid && status == 0, 10)?;
+    check(wait(pid as i32, &mut status) == pid && status == 0, 10)?;
     check(sys::sigaction(SIGCHLD as i32, SIG_DFL, 0, 0) == 0, 10)?;
     ok(b"nanosleep");
     Ok(())
@@ -250,10 +297,26 @@ fn spawn(child: impl FnOnce() -> i32) -> i32 {
     }
 }
 
+/// `wait4` for child `pid`, or for any one with -1. Under load it gives up
+/// after [`CHILD_LIMIT_MS`], with 0: then the test fails, and does not hang.
+fn wait(pid: i32, status: &mut i32) -> i64 {
+    if !sys::under_load() {
+        return sys::wait4(pid, status, 0);
+    }
+    let start = sys::read_cntvct();
+    loop {
+        let reaped = sys::wait4(pid, status, WNOHANG);
+        if reaped != 0 || sys::ms_since(start) > CHILD_LIMIT_MS {
+            return reaped;
+        }
+        nanosleep(0, 1_000_000, &mut [0; 2]);
+    }
+}
+
 /// Reaps child `pid`; its wait status, or -1.
 fn status_of(pid: i32) -> i32 {
     let mut status = -1;
-    if pid > 0 && sys::wait4(pid, &mut status, 0) == i64::from(pid) { status } else { -1 }
+    if pid > 0 && wait(pid, &mut status) == i64::from(pid) { status } else { -1 }
 }
 
 /// Whether `child`, run in a child process, exits with code 0.
@@ -277,7 +340,7 @@ fn job_control(normal: &[u8; 36]) -> Result<(), u8> {
     let leader = spawn(|| {
         let took = sys::setsid() == sys::getpid() && take_terminal(0) == 0;
         let front = spawn(|| {
-            sys::spin_ms(LONG_MS);
+            sys::spin_ms(sys::patience(LONG_MS));
             1
         });
         i32::from(!(took && sys::setpgid(front, 0) == 0 && tcsetpgrp(0, front) == 0))
@@ -285,7 +348,7 @@ fn job_control(normal: &[u8; 36]) -> Result<(), u8> {
     check(status_of(leader) == 0, 11)?;
     // This process has adopted it.
     let mut status = -1;
-    check(sys::wait4(-1, &mut status, 0) > 0 && status == SIGHUP, 11)?;
+    check(wait(-1, &mut status) > 0 && status == SIGHUP, 11)?;
 
     // Fd 0 is still the console, but not the new session's terminal.
     check(sys::setsid() == me && tcgetpgrp(0) == Err(-ENOTTY), 11)?;
@@ -299,7 +362,7 @@ fn job_control(normal: &[u8; 36]) -> Result<(), u8> {
     // nothing, because no signal ends PID 1; so there is another one in its
     // group.
     let bystander = spawn(|| {
-        sys::spin_ms(LONG_MS);
+        sys::spin_ms(sys::patience(LONG_MS));
         1
     });
     let child = spawn(|| {
@@ -313,7 +376,7 @@ fn job_control(normal: &[u8; 36]) -> Result<(), u8> {
     check(sys::setpgid(child, 0) == 0 && tcsetpgrp(0, child) == 0, 11)?;
     check(status_of(child) == SIGINT, 11)?;
     // Time to end, if the signal went to it too.
-    sys::spin_ms(CHILD_MS);
+    sys::spin_ms(sys::patience(CHILD_MS));
     check(sys::wait4(bystander, &mut status, WNOHANG) == 0, 11)?;
     check(sys::kill(bystander, SIGKILL) == 0 && status_of(bystander) == SIGKILL, 11)?;
     // Now this process is behind. To come back it must block SIGTTOU, or

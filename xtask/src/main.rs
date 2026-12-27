@@ -25,9 +25,9 @@ use std::process::{Command, ExitCode};
 const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
 /// The user programs in the boot archive (`user/src/bin`): `init`, then
-/// the programs in the order `init` runs them, then `ttytest` and `vforksmp`,
-/// which run alone as PID 1.
-const USER_PROGRAMS: [&str; 17] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest", "pie", "vforktest", "sigtest", "smptest", "ttytest", "vforksmp"];
+/// the programs in the order `init` runs them, then `ttytest`, `vforksmp` and
+/// `loadtest`, which run alone as PID 1.
+const USER_PROGRAMS: [&str; 18] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest", "pie", "vforktest", "sigtest", "smptest", "ttytest", "vforksmp", "loadtest"];
 
 /// The environment variable that tells the kernel crate where the boot
 /// archive is (`kernel/src/usr/initramfs_data.rs`).

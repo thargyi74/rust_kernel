@@ -4,7 +4,8 @@
 //! calls, `SIGCHLD`, `SIGPIPE` and `rt_sigsuspend`; then process groups and
 //! sessions, and processes that are killed in their sleep. Each step prints
 //! `sigtest: <what> OK`, or `sigtest: FAIL step N` and returns N. With
-//! `argv[1] == "quiet"` it prints only failures; with
+//! `argv[1] == "quiet"` it prints only failures; with `load` it says on fd 2
+//! what works, for `loadtest`, and has more patience; with
 //! `argv[1] == "after-exec"` it checks what step 10 left to it. Linux
 //! counterpart: none (`tools/testing/selftests/signal` and
 //! `.../arm64/signal` have similar checks).
@@ -24,19 +25,24 @@ use sys::{
     EACCES, EAGAIN, ECHILD, EINTR, EINVAL, EPERM, ESRCH, Handler, Line, MAP_ANONYMOUS, MAP_PRIVATE, NR_GETPID, NR_KILL,
     O_CLOEXEC, O_NONBLOCK, PROT_READ, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK,
     SIG_DFL, SIG_IGN, SIG_UNBLOCK, SIGCHLD, SIGKILL, SIGPIPE, SIGSEGV, SIGTERM, SIGTRAP, SIGTSTP, SIGUSR1, SIGUSR2,
-    WUNTRACED, handler, kill, sigaction, sigbit,
+    WAIT_FD, WUNTRACED, handler, kill, sigaction, sigbit,
 };
 
 /// How long a child runs that a signal must end: so long that the test sees
 /// it, and yet the program ends if the signal never comes.
 const LONG_MS: u64 = 5_000;
-/// How long the `vfork` child of step 6 still runs after its parent's death.
+/// How long step 21 sleeps. So long that a sleeper which is left behind cannot
+/// go away by itself: the leak self-test must see it.
+const HOUR_S: i64 = 3600;
+/// How long the `vfork` child of step 6 runs at least, meanwhile its parent
+/// dies.
 const ORPHAN_MS: u64 = 60;
 /// No process has this PID.
-const NO_PID: i32 = 30_000;
-/// How long a helper waits, so that the other process is surely where the
-/// step wants it: many ticks of 4 ms.
-const HELPER_MS: u64 = 20;
+const NO_PID: i32 = 999_999;
+/// How long [`pause`] is: many ticks of 4 ms. Under load a process may wait for
+/// a CPU, so then it is longer.
+const PAUSE_MS: u64 = 20;
+const LOAD_PAUSE_NS: i64 = 100_000_000;
 /// Past the program and far below the stack: no area holds it.
 const UNMAPPED: u64 = 0x50_0000;
 const PAGE: u64 = 4096;
@@ -61,8 +67,6 @@ const FPSIMD_SIZE: u64 = 0x210;
 const ESR_MAGIC: u32 = 0x4553_5201;
 const ESR_SIZE: u64 = 0x10;
 
-/// Whether to print the OK lines.
-static LOUD: AtomicBool = AtomicBool::new(true);
 /// How many handlers have started.
 static COUNT: AtomicU32 = AtomicU32::new(0);
 /// `COUNT` when the first handler ended.
@@ -71,6 +75,8 @@ static DURING: AtomicU32 = AtomicU32::new(0);
 static AGAIN: AtomicI32 = AtomicI32::new(0);
 /// Whether `look` saw what it should.
 static SEEN: AtomicBool = AtomicBool::new(false);
+/// Where `just_count` says that it has run; 0 is nowhere.
+static TOLD: AtomicU32 = AtomicU32::new(0);
 /// The PID that `look` expects.
 static SENDER: AtomicI32 = AtomicI32::new(0);
 /// How `forge` changes its frame.
@@ -80,9 +86,7 @@ static FAULT: AtomicU64 = AtomicU64::new(0);
 static FAULT_CODE: AtomicI32 = AtomicI32::new(0);
 
 fn ok(what: &[u8]) {
-    if LOUD.load(Relaxed) {
-        Line::new().push(b"sigtest: ").push(what).push(b" OK\n").print();
-    }
+    sys::report_ok(b"sigtest", what);
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -95,8 +99,7 @@ fn main(args: &sys::Args) -> i32 {
             let reset = sys::sigaction_get(SIGUSR1)[0] == SIG_DFL;
             return i32::from(!(reset && sys::sigaction_get(SIGUSR2)[0] == SIG_IGN));
         }
-        Some(b"quiet") => LOUD.store(false, Relaxed),
-        _ => {}
+        mode => sys::set_mode(mode),
     }
     match run() {
         Ok(()) => 0,
@@ -159,12 +162,26 @@ extern "C" fn kill_myself(_: u64) -> ! {
     sys::exit(1)
 }
 
-/// Writes a byte to fd `out`, goes on for a while, and writes another one.
-extern "C" fn outlive_the_parent(out: u64) -> ! {
-    sys::write(out as u32, b"1");
+/// Writes a byte to one fd, goes on for a while and until a byte comes from the
+/// other one, and writes another byte. `fds` has both, the second one in its
+/// upper half.
+extern "C" fn outlive_the_parent(fds: u64) -> ! {
+    let (out, word) = (fds as u32, (fds >> 32) as u32);
+    sys::write(out, b"1");
     sys::spin_ms(ORPHAN_MS);
-    sys::write(out as u32, b"2");
+    poll_byte(word);
+    sys::write(out, b"2");
     sys::exit(0)
+}
+
+/// Gives another process the time to get where the step wants it: asleep in a
+/// call. Under load this process sleeps too, and leaves its CPU to others.
+fn pause() {
+    if sys::under_load() {
+        sys::nanosleep(0, LOAD_PAUSE_NS, &mut [0; 2]);
+    } else {
+        sys::spin_ms(PAUSE_MS);
+    }
 }
 
 /// Counts this handler, and returns the new count.
@@ -176,6 +193,10 @@ fn count() -> u32 {
 
 extern "C" fn just_count(_: i32, _: u64, _: u64) {
     count();
+    let told = TOLD.load(Relaxed);
+    if told != 0 {
+        sys::write(told, b"h");
+    }
 }
 
 /// For `SIGUSR1` with `SA_SIGINFO`: looks at the details, and makes every
@@ -252,7 +273,7 @@ fn run() -> Result<(), u8> {
 /// A child that only waits for a signal.
 fn victim() -> i32 {
     spawn(|| {
-        sys::spin_ms(LONG_MS);
+        sys::spin_ms(sys::patience(LONG_MS));
         1
     })
 }
@@ -300,7 +321,7 @@ fn killed_asleep() -> Result<(), u8> {
                 0 => sys::read(from, &mut [0; 1]),
                 // The terminal.
                 1 => sys::read(0, &mut [0; 1]),
-                2 => sys::nanosleep(LONG_MS as i64 / 1000, 0, &mut [0; 2]),
+                2 => sys::nanosleep(HOUR_S, 0, &mut [0; 2]),
                 _ => {
                     // The signal must end its child too.
                     sys::setpgid(0, 0);
@@ -313,7 +334,7 @@ fn killed_asleep() -> Result<(), u8> {
         if call == 3 {
             sys::setpgid(child, 0);
         }
-        sys::spin_ms(HELPER_MS);
+        pause();
         let target = if call == 3 { -child } else { child };
         check(child > 0 && kill(target, SIGKILL) == 0 && status_of(child) == SIGKILL, 21)?;
     }
@@ -348,7 +369,7 @@ fn child_rules() -> bool {
     let away = spawn(|| {
         sys::setsid();
         sys::write(to, b"s");
-        sys::spin_ms(LONG_MS);
+        sys::spin_ms(sys::patience(LONG_MS));
         1
     });
     let other_session = read_byte(from) == Some(b's') && sys::setpgid(away, 0) == -EPERM;
@@ -357,27 +378,45 @@ fn child_rules() -> bool {
     kill(away, SIGKILL);
     let gone = status_of(away) == SIGKILL;
 
-    // The pipe closes when the new program starts.
+    // The pipe closes when the new program starts. The program runs until it
+    // gets a byte from another one.
+    let Some((word, tell)) = pipe(O_CLOEXEC) else { return false };
     let program = spawn(|| {
-        let argv = [c"vforktest".as_ptr() as u64, c"spin".as_ptr() as u64, 0];
+        sys::dup3(word, WAIT_FD, 0);
+        let argv = [c"vforktest".as_ptr() as u64, c"wait".as_ptr() as u64, 0];
         sys::execve(c"/vforktest".as_ptr() as u64, argv.as_ptr() as u64, [0u64].as_ptr() as u64);
         1
     });
     sys::close(to);
     let execed = read_byte(from).is_none() && sys::setpgid(program, 0) == -EACCES;
+    sys::write(tell, b"g");
     no_group && ended && other_session && other_group && gone && execed && status_of(program) == 5 << 8
 }
 
-/// Forks a helper that sends `SIGUSR1` to this process after `HELPER_MS`,
-/// runs `then` after as long again, and exits with what that returns.
+/// Forks a helper that sends `SIGUSR1` to this process, once it sleeps in the
+/// call that comes next. When the handler has run, and with it the call has its
+/// result or has started again, the helper runs `then` and exits with what that
+/// returns. The handler must be `just_count`.
 fn interrupt_me(then: impl FnOnce() -> i32) -> i32 {
     let target = me();
-    spawn(|| {
-        sys::spin_ms(HELPER_MS);
+    let (Some((ready, tell)), Some((handled, told))) = (pipe(0), pipe(0)) else { return -1 };
+    let helper = spawn(|| {
+        // So `handled` ends if the target does.
+        sys::close(told);
+        read_byte(ready);
+        pause();
         kill(target, SIGUSR1);
-        sys::spin_ms(HELPER_MS);
+        read_byte(handled);
+        pause();
         then()
-    })
+    });
+    TOLD.store(told, Relaxed);
+    for fd in [ready, handled] {
+        sys::close(fd);
+    }
+    // The last thing before the call.
+    sys::write(tell, b"r");
+    helper
 }
 
 /// Steps 11-13: a signal comes while a call sleeps. Each runs in a child of its
@@ -472,7 +511,7 @@ fn children() -> Result<(), u8> {
     // The child is gone, not a zombie: `kill` does not find it either.
     let leaves_nothing = || {
         let child = spawn(|| {
-            sys::spin_ms(HELPER_MS);
+            sys::spin_ms(PAUSE_MS);
             3
         });
         let mut status = -1;
@@ -542,7 +581,8 @@ fn handling() -> Result<(), u8> {
     let checked = passes(|| {
         SENDER.store(me(), Relaxed);
         on(SIGUSR1, look, SA_SIGINFO, 0);
-        let same = sys::check_all_registers_across(NR_KILL, me() as u64, SIGUSR1 as u64, &COUNT, LONG_MS);
+        let limit = sys::patience(LONG_MS);
+        let same = sys::check_all_registers_across(NR_KILL, me() as u64, SIGUSR1 as u64, &COUNT, limit);
         same && SEEN.load(Relaxed) && COUNT.load(Relaxed) == 1
     });
     check(checked, 8)?;
@@ -552,13 +592,13 @@ fn handling() -> Result<(), u8> {
     let child = spawn(|| {
         on(SIGUSR1, look, SA_SIGINFO, 0);
         sys::write(to, b"r");
-        let same = sys::check_all_registers_across(NR_GETPID, 0, 0, &COUNT, LONG_MS);
+        let same = sys::check_all_registers_across(NR_GETPID, 0, 0, &COUNT, sys::patience(LONG_MS));
         i32::from(!(same && SEEN.load(Relaxed) && COUNT.load(Relaxed) == 1))
     });
     sys::close(to);
     check(read_byte(from) == Some(b'r'), 8)?;
     sys::close(from);
-    sys::spin_ms(HELPER_MS);
+    pause();
     check(kill(child, SIGUSR1) == 0 && status_of(child) == 0, 8)?;
     ok(b"a handler runs, and every register comes back");
 
@@ -609,10 +649,7 @@ fn handling() -> Result<(), u8> {
 
 /// Steps 1-7: sending, the mask and the default actions.
 fn sending() -> Result<(), u8> {
-    let child = spawn(|| {
-        sys::spin_ms(LONG_MS);
-        1
-    });
+    let child = victim();
     check(child > 0 && kill(child, SIGTERM) == 0 && status_of(child) == SIGTERM, 1)?;
     ok(b"a default signal kills a child");
 
@@ -664,16 +701,21 @@ fn sending() -> Result<(), u8> {
     // This process kills its child, which sleeps in `vfork`. The grandchild
     // goes on in the memory of its dead parent.
     let (from, to) = pipe(O_NONBLOCK).ok_or(6)?;
+    let (word, tell) = pipe(O_NONBLOCK).ok_or(6)?;
     let parent = spawn(|| {
-        sys::vfork_run(outlive_the_parent, u64::from(to), &mut stack);
+        // So `word` ends if the test does.
+        sys::close(tell);
+        sys::vfork_run(outlive_the_parent, u64::from(to) | (u64::from(word) << 32), &mut stack);
         1
     });
     sys::close(to);
+    sys::close(word);
     check(poll_byte(from) == 1 && kill(parent, SIGKILL) == 0 && status_of(parent) == SIGKILL, 6)?;
     // Still nothing new to read: the grandchild has not finished.
-    check(sys::read(from, &mut [0u8; 1]) == -EAGAIN, 6)?;
+    check(sys::read(from, &mut [0u8; 1]) == -EAGAIN && sys::write(tell, b"g") == 1, 6)?;
     check(poll_byte(from) == 1 && poll_byte(from) == 0, 6)?;
     sys::close(from);
+    sys::close(tell);
     ok(b"vfork and SIGKILL");
 
     let child = spawn(|| {

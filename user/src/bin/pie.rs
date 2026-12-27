@@ -2,7 +2,8 @@
 //! A static position-independent program (M6 plan, Task 8): the kernel
 //! loads it at `ELF_ET_DYN_BASE`, and its start code relocates it. Each step
 //! prints `pie: <what> OK`, or `pie: FAIL step N` and returns N. Then it
-//! prints its arguments. As PID 1 (the `rdinit` scenario) it then powers the
+//! prints its arguments. With `argv[1] == "load"` all that goes to fd 2, for
+//! `loadtest`. As PID 1 (the `rdinit` scenario) it then powers the
 //! machine off. Linux counterpart: none.
 #![no_std]
 #![no_main]
@@ -33,10 +34,11 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 }
 
 fn ok(what: &[u8]) {
-    Line::new().push(b"pie: ").push(what).push(b" OK\n").print();
+    sys::report_ok(b"pie", what);
 }
 
 fn main(args: &sys::Args) -> i32 {
+    sys::set_mode(args.arg(1));
     let code = match run(args) {
         Ok(()) => 0,
         Err(step) => {
@@ -74,6 +76,7 @@ fn run(args: &sys::Args) -> Result<(), u8> {
     for i in 1..args.argc() {
         line.push(b" [").push(args.arg(i).unwrap_or_default()).push(b"]");
     }
-    line.push(b"\n").print();
+    line.push(b"\n");
+    sys::report(line.bytes());
     Ok(())
 }

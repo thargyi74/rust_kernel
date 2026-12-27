@@ -4,7 +4,8 @@
 //! `fork` child gets a copy, and a new program starts with zeros. Each step
 //! prints `fptest: <what> OK`, or `fptest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures; with `argv[1] == "zero"` it
-//! only checks for zeros (step 5 execs it so). Linux counterpart: none
+//! only checks for zeros (step 5 execs it so); with `load` it says on fd 2
+//! what works, for `loadtest`. Linux counterpart: none
 //! (`tools/testing/selftests/arm64/fp` has similar checks).
 #![no_std]
 #![no_main]
@@ -14,20 +15,15 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{ENOENT, ENOEXEC, Line, fp_check, fp_check_for, fp_fill};
 
 /// How long the two processes of step 4 each check their registers: many
 /// ticks of 4 ms.
 const PREEMPT_MS: u64 = 60;
 
-/// Whether to print the OK lines.
-static LOUD: AtomicBool = AtomicBool::new(true);
 
 fn ok(what: &[u8]) {
-    if LOUD.load(Relaxed) {
-        Line::new().push(b"fptest: ").push(what).push(b" OK\n").print();
-    }
+    sys::report_ok(b"fptest", what);
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -39,8 +35,7 @@ fn main(args: &sys::Args) -> i32 {
     let zero = fp_check(0);
     match args.arg(1) {
         Some(b"zero") => return i32::from(!zero),
-        Some(b"quiet") => LOUD.store(false, Relaxed),
-        _ => {}
+        mode => sys::set_mode(mode),
     }
     match run(zero) {
         Ok(()) => 0,

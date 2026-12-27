@@ -5,7 +5,8 @@
 //! 10 is M5's exit test); small `writev`s and `ppoll` (M6 plan, Tasks 14
 //! and 17). Each step prints `pipetest: <what> OK`, or
 //! `pipetest: FAIL step N` and returns N. With `argv[1] == "quiet"` it
-//! prints only failures. It must start with only fds 0-2 open; each step
+//! prints only failures; with `load` it says on fd 2 what works, for
+//! `loadtest`. It must start with only fds 0-2 open; each step
 //! starts and ends that way too, so a new pipe is always fds 3 and 4.
 //! Linux counterpart: none (`tools/testing/selftests` has similar checks).
 #![no_std]
@@ -16,7 +17,6 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, EAGAIN, EBADF, EFAULT, EINVAL, EMFILE, EPIPE, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
     POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, SIG_DFL, SIG_IGN, SIGPIPE, close, dup3, message_byte, piece,
@@ -36,13 +36,9 @@ const PIPE_BUF: usize = 4096;
 const R: u32 = 3;
 const W: u32 = 4;
 
-/// Whether to print the OK lines.
-static LOUD: AtomicBool = AtomicBool::new(true);
 
 fn ok(what: &[u8]) {
-    if LOUD.load(Relaxed) {
-        Line::new().push(b"pipetest: ").push(what).push(b" OK\n").print();
-    }
+    sys::report_ok(b"pipetest", what);
 }
 
 fn check(cond: bool, step: u8) -> Result<(), u8> {
@@ -50,9 +46,7 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 }
 
 fn main(args: &sys::Args) -> i32 {
-    if args.arg(1) == Some(b"quiet") {
-        LOUD.store(false, Relaxed);
-    }
+    sys::set_mode(args.arg(1));
     match run() {
         Ok(()) => 0,
         Err(step) => {

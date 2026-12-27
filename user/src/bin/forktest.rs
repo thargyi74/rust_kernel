@@ -4,7 +4,8 @@
 //! `sched_yield` and preemption at EL0 (Task 18); `sched_setaffinity`,
 //! `sched_getaffinity` and `getcpu` (M7 plan, Task 10). Each step
 //! prints `forktest: <what> OK`, or `forktest: FAIL step N` and returns N.
-//! With `argv[1] == "quiet"` it prints only failures; with
+//! With `argv[1] == "quiet"` it prints only failures; with `load <PID>` it
+//! says on fd 2 what works, for `loadtest`, whose lane has that PID; with
 //! `argv[1] == "exit"` it exits 0 at once (step 13 execs it so in quiet
 //! mode), with `argv[1] == "letters"` it only checks step 15's
 //! arguments, and with `argv[1] == "cpu-0"` that it is held on CPU 0 (step
@@ -80,17 +81,11 @@ const STACK_AREA_BOTTOM: u64 = 0x3f80_0000;
 /// A `.data` static that a child changes in its own copy (step 3).
 static SHARED: AtomicU64 = AtomicU64::new(1);
 
-/// The parent's PID, for a child to check `getppid` against (a child's
-/// code is a plain `fn`, which captures nothing).
+/// The parent's PID, for a child to check `getppid` against.
 static PARENT: AtomicU64 = AtomicU64::new(0);
 
-/// Whether to print the OK lines.
-static LOUD: AtomicU64 = AtomicU64::new(1);
-
 fn ok(line: &[u8]) {
-    if LOUD.load(Relaxed) != 0 {
-        sys::write(1, line);
-    }
+    sys::report(line);
 }
 
 /// Prints `forktest: FAIL step N` in one `write` and returns N (N < 100).
@@ -110,7 +105,7 @@ fn fail(step: u8) -> i32 {
 
 /// Forks a child that runs `child` and exits with what it returns.
 /// The parent gets the child's PID; `None` if the fork failed.
-fn spawn(child: fn() -> i32) -> Option<i32> {
+fn spawn(child: impl FnOnce() -> i32) -> Option<i32> {
     match sys::fork() {
         0 => sys::exit(child()),
         pid if pid > 0 => Some(pid as i32),
@@ -130,13 +125,12 @@ fn exec(path: u64, argv: &[u64], envp: &[u64]) -> i64 {
 
 fn main(args: &sys::Args) -> i32 {
     match args.arg(1) {
-        Some(b"quiet") => LOUD.store(0, Relaxed),
         Some(b"exit") => return 0,
         Some(b"letters") => return i32::from(!letters_arrived(args)),
         Some(b"cpu-0") => return i32::from(!held_on_cpu_0()),
-        _ => {}
+        mode => sys::set_mode(mode),
     }
-    match run() {
+    match run(args) {
         Ok(()) => 0,
         Err(step) => fail(step),
     }
@@ -156,10 +150,12 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
     if cond { Ok(()) } else { Err(step) }
 }
 
-fn run() -> Result<(), u8> {
-    // 1. `kernel_init` (PID 1) started us.
-    check(sys::getppid() == 1, 1)?;
-    ok(b"forktest: getppid is 1 OK\n");
+fn run(args: &sys::Args) -> Result<(), u8> {
+    // 1. PID 1 started us; under load a lane of `loadtest`, which says who it
+    // is.
+    let starter = if sys::under_load() { args.arg(2).and_then(sys::number) } else { Some(1) };
+    check(starter == Some(sys::getppid() as u64), 1)?;
+    ok(if sys::under_load() { b"forktest: getppid is the lane OK\n" } else { b"forktest: getppid is 1 OK\n" });
 
     // 2. Only plain `fork` and `vfork` are supported.
     check(sys::clone(sys::SIGCHLD | CLONE_VM) == -EINVAL, 2)?;
@@ -186,18 +182,25 @@ fn run() -> Result<(), u8> {
     check(sys::wait4(sys::getpid() as i32, &mut st, 0) == -ECHILD, 4)?;
     ok(b"forktest: wait4 with no child gives -ECHILD OK\n");
 
-    // 5. WNOHANG returns 0 while the child runs; a blocking wait reaps it.
+    // 5. WNOHANG returns 0 while the child runs, and it runs until it gets a
+    // byte; a blocking wait reaps it.
     // The blocking wait's status goes to an untouched page of the stack
     // area: the kernel's `STTR` takes a translation fault there, and
     // demand paging maps the page during the copy.
+    let mut fds = [0; 2];
+    check(sys::pipe2(&mut fds, 0) == 0, 5)?;
+    let (word, tell) = (fds[0] as u32, fds[1] as u32);
     let child = spawn(|| {
+        sys::read(word, &mut [0]);
         sys::spin_ms(50);
         5
     })
     .ok_or(5)?;
-    check(sys::wait4(child, &mut st, sys::WNOHANG) == 0, 5)?;
+    let runs = sys::wait4(child, &mut st, sys::WNOHANG) == 0;
+    check(sys::write(tell, b"g") == 1 && runs, 5)?;
     check(sys::wait4(child, STACK_AREA_BOTTOM as *mut i32, 0) == i64::from(child), 5)?;
     check(sys::peek_i32(STACK_AREA_BOTTOM) == 5 << 8, 5)?;
+    check(sys::close(word) == 0 && sys::close(tell) == 0, 5)?;
     ok(b"forktest: wait4 WNOHANG OK\n");
 
     // 6. An option that we do not have (Linux's `__WALL`).
@@ -252,7 +255,7 @@ fn run() -> Result<(), u8> {
     // in quiet mode it execs `forktest exit`, which prints nothing. Either
     // way the exec frees the child's copy of this address space, which the
     // leak self-test counts.
-    let child = if LOUD.load(Relaxed) != 0 {
+    let child = if sys::loud() {
         spawn(|| {
             let argv = [addr(b"hello\0"), addr(b"from-exec\0"), 0];
             let envp = [addr(b"K=V\0"), 0];
