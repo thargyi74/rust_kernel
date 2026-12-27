@@ -44,6 +44,8 @@ test-smp-panic-off = []
 test-smp-gate = []
 # `memtest reserve`, as PID 1, forks on two CPUs at once with little memory.
 test-smp-reserve = ["foundation/test-smp-reserve"]
+# A read of the terminal waits between its check and the taking of the line.
+test-tty-race = []
 # The machine seems to have no clock chip.
 test-no-rtc = ["foundation/test-no-rtc"]
 test-sea = ["foundation/test-hooks"]

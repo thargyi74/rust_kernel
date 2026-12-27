@@ -1,0 +1,25 @@
+--- a/kernel/src/drivers/tty/tty_jobctrl.rs
++++ b/kernel/src/drivers/tty/tty_jobctrl.rs
+@@ -76,13 +76,17 @@
+         if access != Access::Allowed {
+             return Err(access);
+         }
+-        if cfg!(feature = "test-tty-race") && sig == SIGTTIN {
+-            wait_in_the_gap();
+-        }
+-        Ok(f(&tree, tty))
++        Ok(())
+     })?;
+     match answer {
+-        Ok(result) => result,
++        Ok(()) => {
++            drop(tree);
++            if cfg!(feature = "test-tty-race") && sig == SIGTTIN {
++                wait_in_the_gap();
++            }
++            let tree = TASKLIST.lock();
++            with_tty(|tty| f(&tree, tty))?
++        }
+         Err(Access::Signal) => {
+             // The terminal is free again, but the group is still the one that
+             // was behind.

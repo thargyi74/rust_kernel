@@ -50,6 +50,7 @@ pub fn populate_rootfs() {
             }
             NodeKind::Console => device(node.perm, 5, 1),
             NodeKind::Null => device(node.perm, 1, 3),
+            NodeKind::Tty => device(node.perm, 5, 0),
         };
         let InodeKind::Dir(d) = &parent.kind else { panic!("initramfs: the parent is not a directory") };
         d.add(name, inode.clone());

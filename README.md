@@ -68,7 +68,7 @@ Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 **Busybox (M6)**
 - The shell of Alpine Linux's static busybox runs as PID 1, unchanged. `echo`, `ls`, `cat`, `grep`, `wc`, pipes, background jobs and files in `/tmp` work. Try it with `cargo xtask run --busybox`.
 - Signals: handlers, masks, `SIGCHLD`, `SIGPIPE`, and calls that a signal interrupts and restarts. A process can stop and go on (`SIGSTOP`, `SIGCONT`), and `wait4` reports it.
-- A terminal with line and raw mode, echo and erasing. Sessions and process groups: Ctrl-C and Ctrl-\ reach only the group in front.
+- A terminal with line and raw mode, echo and erasing. Sessions and process groups: Ctrl-C, Ctrl-\ and Ctrl-Z reach only the group in front. A program in the background that reads stops until it is in front again. `/dev/tty` is the terminal of a program's own session.
 - `mmap`, `munmap` and `brk` for private memory, `vfork`, position-independent programs, and FP/SIMD registers for programs. The kernel keeps a small memory reserve: a program that uses up all the rest is killed alone.
 
 **Several CPUs (M7)**
@@ -349,7 +349,7 @@ Use `-sha256` in place of `-sha1` if the name starts with `.SIGN.RSA256.`. The r
 
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
-`cargo xtask test` boots 35 scenarios. In each one, the machine's clock starts at 2026-01-02 03:04:05 UTC; with `cargo xtask run` it shows the real time. All have one CPU, but for `gate`, `load`, `tty-load` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
+`cargo xtask test` boots 36 scenarios. In each one, the machine's clock starts at 2026-01-02 03:04:05 UTC; with `cargo xtask run` it shows the real time. All have one CPU, but for `gate`, `load`, `tty-load`, `tty-race` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
 - `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `vforksmp`, `memtest`, `sigtest` and `smptest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
 - `boot-smp`, `tty-smp`, `busybox-smp` and `busybox-ctrl-c-smp`: the same as `boot`, `tty`, `busybox` and `busybox-ctrl-c`, but with 4 CPUs. In `boot-smp`, `smptest` really has several CPUs.
 - `panic`: it must print Linux's panic banner and power off.
@@ -375,12 +375,13 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 - `reserve-smp`: two programs with much memory `fork` at the same time on two CPUs, and there is not enough for both. The kernel must keep its memory reserve, both parents must live on, and all pages must come back.
 - `load`: `loadtest` runs as PID 1. Eight lanes run the test programs of M4 to M6 and `smptest` at the same time, ten rounds each.
 - `tty-load`: `ttytest` with six busy programs beside it.
+- `tty-race`: in this kernel, a read of the terminal waits 50 ms between its check and the taking of the line. In this time another program puts the reader into the background. The reader must not get a line that is typed afterwards.
 - `sea`: a bus error before the MMU is on; it must die with `synchronous external abort`, as Linux's `do_sea` does.
 - `rdinit`: the boot command line `rdinit=` chooses the first program and its arguments.
 - `no-rtc`: the kernel finds no clock chip. It must boot all the same, and the time of day starts in 1970.
-- `tty`: `ttytest` runs as PID 1, and the test types its answers: lines and their editing, raw mode, `ppoll`, and Ctrl-C with job control.
+- `tty`: `ttytest` runs as PID 1, and the test types its answers: lines and their editing, raw mode, `ppoll`, Ctrl-C and Ctrl-Z, and programs in the background that use the terminal.
 - `busybox`: M6's exit test. The shell of Alpine's busybox is PID 1. The test types commands, among them `echo`, `ls /` and `cat`, and checks what they print.
-- `busybox-ctrl-c`: the same shell in a session of its own. Ctrl-C and Ctrl-\\ must end the program that runs, and not the shell.
+- `busybox-ctrl-c`: the same shell in a session of its own. Ctrl-C and Ctrl-\\ must end the program that runs, and not the shell. Ctrl-Z must stop it, and `jobs`, `bg` and `fg` must work.
 
 The user programs are ELF files built into the kernel (`user/src/bin`):
 - `init`: PID 1. It runs each program below as its child, reaps it and any orphan it adopts, prints how each one ended, then calls `reboot(POWER_OFF)`.
@@ -400,7 +401,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `timetest`: the time of day, the clock numbers and the CPU time. No time may go back, on whatever CPU a program reads it. Then sleeps, also with a stop in the middle.
 - `loadtest`: runs the other test programs, many at the same time, for the scenario `load`. `init` does not run it.
 - `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions, and stopping and continuing a process.
-- `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp` and `tty-load`, because somebody must type.
+- `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp`, `tty-load` and `tty-race`, because somebody must type.
 - `spin`: two copies (`spin 1`, `spin 2`) run at once; each checks that `x19`-`x28` and `TPIDR_EL0` survive preemption.
 
 It also checks that the kernel depends on no outside crates, that `unsafe` appears in the user programs only in `user/src/sys.rs`, and it runs clippy on every kernel crate and the user crate. It disassembles the default kernel, too: no atomic read-modify-write outside an allowlist (`SpinLock`, `Arc`), and no `dc zva`, because neither is reliable with the MMU off; and both exception-return paths must mask all of DAIF first. It prints one `xtask: policy:` line for each of these rules.

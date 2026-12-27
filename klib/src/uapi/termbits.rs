@@ -42,6 +42,8 @@ pub const ECHOE: u32 = 0x10;
 pub const ECHOK: u32 = 0x20;
 /// Echo `\n` even without `ECHO`.
 pub const ECHONL: u32 = 0x40;
+/// A write from a program in the background stops it.
+pub const TOSTOP: u32 = 0x100;
 /// A signal does not empty the input.
 pub const NOFLSH: u32 = 0x80;
 /// Echo control characters as `^X`.

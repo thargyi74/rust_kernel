@@ -47,6 +47,10 @@ pub fn path_walk_selftest() {
         "path walk self-test: /dev/null is not device 1:3"
     );
     assert!(
+        matches!(find("/dev/tty").kind, InodeKind::CharDev { major: 5, minor: 0 }),
+        "path walk self-test: /dev/tty is not device 5:0"
+    );
+    assert!(
         Arc::ptr_eq(&find("/etc/link-a"), &find("/etc/link-b")),
         "path walk self-test: /etc/link-a and /etc/link-b are two files"
     );

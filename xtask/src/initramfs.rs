@@ -33,6 +33,7 @@ pub fn archive(user_dir: &Path, busybox: Option<&[u8]>) -> Result<Vec<u8>, Strin
     w.dir("dev", 0o755);
     w.char_dev("dev/console", 0o600, 5, 1);
     w.char_dev("dev/null", 0o666, 1, 3);
+    w.char_dev("dev/tty", 0o666, 5, 0);
     w.dir("etc", 0o755);
     w.file("etc/message", 0o644, &message());
     w.linked_file(&["etc/link-a", "etc/link-b"], 0o644, b"linked\n");
@@ -99,6 +100,7 @@ mod tests {
             ("dev".to_string(), 0o040_755),
             ("dev/console".to_string(), 0o020_600),
             ("dev/null".to_string(), 0o020_666),
+            ("dev/tty".to_string(), 0o020_666),
             ("etc".to_string(), 0o040_755),
             ("etc/message".to_string(), 0o100_644),
             ("etc/link-a".to_string(), 0o100_644),
@@ -111,10 +113,11 @@ mod tests {
 
         assert_eq!((found[1].rdev_major, found[1].rdev_minor), (5, 1));
         assert_eq!((found[2].rdev_major, found[2].rdev_minor), (1, 3));
-        assert_eq!(found[4].data, message());
-        assert_eq!((found[5].data, found[6].data), (&b"linked\n"[..], &b""[..]));
-        assert_eq!((found[5].ino, found[5].nlink), (found[6].ino, 2));
-        assert_eq!(found[8].data, b"elf of init");
+        assert_eq!((found[3].rdev_major, found[3].rdev_minor), (5, 0));
+        assert_eq!(found[5].data, message());
+        assert_eq!((found[6].data, found[7].data), (&b"linked\n"[..], &b""[..]));
+        assert_eq!((found[6].ino, found[6].nlink), (found[7].ino, 2));
+        assert_eq!(found[9].data, b"elf of init");
         assert_eq!(found.last().unwrap().data, b"#!/bin/not-elf\n");
     }
 

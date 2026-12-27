@@ -1,0 +1,22 @@
+--- a/kernel/src/drivers/tty/tty_io.rs
++++ b/kernel/src/drivers/tty/tty_io.rs
+@@ -180,8 +180,9 @@
+         }
+         let me = current();
+         let mut stage = [0; N_TTY_BUF_SIZE];
++        with_front(SIGTTIN, |_, _| Ok(()))?;
+         let n = loop {
+-            let ready = with_front(SIGTTIN, |_, tty| {
++            let ready = with_tty(|tty| {
+                 if let Some(n) = tty.ldisc.read(&mut stage[..count.min(N_TTY_BUF_SIZE)]) {
+                     return Ok(Some(n));
+                 }
+@@ -194,7 +195,7 @@
+                 // under it.
+                 me.set_state(TaskState::Interruptible);
+                 Ok(None)
+-            })?;
++            })??;
+             if let Some(n) = ready {
+                 break n;
+             }

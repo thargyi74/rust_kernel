@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The terminal behind `/dev/console`. Linux counterpart:
+//! The terminal behind `/dev/console` and `/dev/tty`. Linux counterpart:
 //! `drivers/tty/tty_io.c` (`tty_read` at `:903`, `file_tty_write` at
 //! `:1037`), with the way of a key from `drivers/tty/tty_buffer.c`.
 //!
@@ -13,7 +13,7 @@
 //! no wake-up and no signal. No interrupt handler takes it.
 
 use crate::drivers::tty::tty_ioctl::tty_ioctl;
-use crate::drivers::tty::tty_jobctrl::{signal_front_group, tty_check_change};
+use crate::drivers::tty::tty_jobctrl::{signal_front_group, with_front};
 use crate::fs::file_table::{File, FileOps};
 use crate::kernel::sched::core::{cond_resched, current, schedule, set_current_state, wake_up_process};
 use crate::kernel::sched::kernel_thread_on;
@@ -33,7 +33,8 @@ use klib::drivers::tty::n_tty::{N_TTY_BUF_SIZE, NTty};
 use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{EAGAIN, EFAULT, EIO};
 use klib::uapi::poll::{POLLIN, POLLOUT};
-use klib::uapi::signal::SIGTTIN;
+use klib::uapi::signal::{SIGTTIN, SIGTTOU};
+use klib::uapi::termbits::TOSTOP;
 
 /// How much a write copies from user memory at a time, on the stack.
 const CHUNK: usize = 256;
@@ -41,7 +42,9 @@ const CHUNK: usize = 256;
 /// How many keys `ttyd` takes at a time.
 const KEYS: usize = 256;
 
-/// The one terminal (Linux `struct tty_struct`).
+/// The one terminal (Linux `struct tty_struct`). `session` and `pgrp` change
+/// only with `TASKLIST` and [`TTY`] held, so each of the two locks alone keeps
+/// them as they are.
 pub struct Tty {
     pub ldisc: NTty,
     /// Readers that wait for a line, or in raw mode for a key.
@@ -154,7 +157,7 @@ fn receive(key: u8) {
     wake_all(readers);
 }
 
-/// The console, device 5:1.
+/// The terminal as an open file: `/dev/console`, device 5:1, or `/dev/tty`.
 pub struct ConsoleFile;
 
 impl FileOps for ConsoleFile {
@@ -163,17 +166,22 @@ impl FileOps for ConsoleFile {
     /// there. It sleeps until there is something, or gives `-EAGAIN` with
     /// `O_NONBLOCK`; a signal ends the sleep with `-ERESTARTSYS`. One call
     /// gives at most the terminal's whole buffer. Bytes that cannot be copied
-    /// out are lost, as in Linux; `-EFAULT` if that is all of them. A process
-    /// group that is not in front gets `-EIO`.
+    /// out are lost, as in Linux; `-EFAULT` if that is all of them.
+    ///
+    /// Only the group in front may read ([`with_front`]). Linux does this in
+    /// another way. It lets everybody read `/dev/console` (`n_tty.c:2096`); for
+    /// us it is a terminal like any other, until Oakar has an init system that
+    /// gives the shell a terminal of its own (study note 07-leftovers, question
+    /// 3). And Linux looks only once, before the first sleep (`:2094`). We look
+    /// after each sleep, in one step with the taking of the line.
     fn read(&self, file: &File, to: &mut Dest<'_>, count: usize) -> Result<usize, i64> {
         if count == 0 {
             return Ok(0);
         }
-        tty_check_change(SIGTTIN)?;
         let me = current();
         let mut stage = [0; N_TTY_BUF_SIZE];
         let n = loop {
-            let ready = with_tty(|tty| {
+            let ready = with_front(SIGTTIN, |_, tty| {
                 if let Some(n) = tty.ldisc.read(&mut stage[..count.min(N_TTY_BUF_SIZE)]) {
                     return Ok(Some(n));
                 }
@@ -186,7 +194,7 @@ impl FileOps for ConsoleFile {
                 // under it.
                 me.set_state(TaskState::Interruptible);
                 Ok(None)
-            })??;
+            })?;
             if let Some(n) = ready {
                 break n;
             }
@@ -205,10 +213,20 @@ impl FileOps for ConsoleFile {
     /// not printed; the call returns the bytes printed before it, or
     /// `-EFAULT` if there are none (`iterate_tty_write`, `tty_io.c:1004-1036`,
     /// M4 plan Decision 16).
+    ///
+    /// With `TOSTOP`, a write from behind stops the program (`n_tty_write`,
+    /// `n_tty.c:2343`). It takes no input, so the check and the output need not
+    /// be one step: if the front group changes in between, this one chunk comes
+    /// through.
     fn write(&self, _: &File, from: &Source<'_>, count: usize) -> Result<usize, i64> {
         let mut chunk = [0u8; CHUNK];
         let mut done = 0;
         while done < count {
+            if with_tty(|tty| tty.ldisc.termios().lflag & TOSTOP != 0)?
+                && let Err(e) = with_front(SIGTTOU, |_, _| Ok(()))
+            {
+                return if done > 0 { Ok(done) } else { Err(e) };
+            }
             let n = (count - done).min(CHUNK);
             if from.get(done, &mut chunk[..n]).is_err() {
                 return if done > 0 { Ok(done) } else { Err(-EFAULT) };

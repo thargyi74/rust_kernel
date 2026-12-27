@@ -2,14 +2,20 @@
 //! The terminal (M6 plan, Task 16): lines and their editing, Ctrl-D, a line
 //! that is too long, raw mode, keys that come early, the `ioctl`s and
 //! nonblocking reads; `ppoll` on it, and `nanosleep` (Task 17); sessions,
-//! process groups and Ctrl-C (Task 22). It runs as PID 1 (`rdinit=/ttytest`),
-//! and somebody must type: `cargo xtask test` does it in the scenario `tty`,
-//! one answer for each `ttytest: ready N`. With `argv[1] == "load"` six other
-//! programs are busy all the time (M7 plan, Task 13; scenario `tty-load`): then
-//! it has more patience, and waits for no child without a limit. Each step prints
-//! `ttytest: <what> OK`, or `ttytest: FAIL step N`; then it powers the machine
-//! off. Linux counterpart: none (`tools/testing/selftests/tty` has a few
-//! checks).
+//! process groups and Ctrl-C (Task 22). Then, with a child that works as a
+//! shell, programs behind that use the terminal, `/dev/tty` and Ctrl-Z (M7
+//! leftovers plan, Task 7). It runs as PID 1 (`rdinit=/ttytest`), and somebody
+//! must type: `cargo xtask test` does it in the scenario `tty`, one answer for
+//! each `ttytest: ready N`.
+//!
+//! With `argv[1] == "load"` six other programs are busy all the time (M7 plan,
+//! Task 13; scenario `tty-load`): then it has more patience, and waits for no
+//! child without a limit. With `race` it runs only [`races`], for the scenario
+//! `tty-race`.
+//!
+//! Each step prints `ttytest: <what> OK`, or `ttytest: FAIL step N`; then it
+//! powers the machine off. Linux counterpart: none
+//! (`tools/testing/selftests/tty` has a few checks).
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
@@ -20,9 +26,10 @@ mod sys;
 
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, EAGAIN, EBADF, ECHO, EFAULT, EINTR, EINVAL, EIO, ENOTTY, EPERM, ESRCH, F_GETFL, F_SETFL, ICANON, ISIG,
-    Line, O_NONBLOCK, O_RDONLY, POLLIN, POLLOUT, PollFd, SIG_BLOCK, SIG_DFL, SIGCHLD, SIGHUP, SIGINT, SIGKILL,
-    SIGTTOU, TCGETS, TCSETS, TCSETSF, TIOCSCTTY, TIOCSPGRP, TIOCSTI, nanosleep, ppoll, tcgetpgrp, tcsetpgrp, WNOHANG,
+    AT_FDCWD, EAGAIN, EBADF, ECHO, EFAULT, EINTR, EINVAL, EIO, ENOTTY, ENXIO, EPERM, ESRCH, F_GETFL, F_SETFL, ICANON,
+    ISIG, Line, O_NONBLOCK, O_RDONLY, O_RDWR, POLLIN, POLLOUT, PollFd, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK,
+    SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGTSTP, SIGTTIN, SIGTTOU, TCGETS, TCSETS, TCSETSF, TIOCSCTTY,
+    TIOCSPGRP, TIOCSTI, TOSTOP, WNOHANG, WUNTRACED, nanosleep, ppoll, stopped_by, tcgetpgrp, tcsetpgrp,
 };
 
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
@@ -46,13 +53,32 @@ const SLEEP_LIMIT_LOAD_MS: u64 = 1_000;
 /// child.
 const BUSY: usize = 6;
 const CHILD_LIMIT_MS: u64 = 20_000;
+/// The signals of job control.
+const JOB_SIGNALS: [i32; 4] = [SIGTTIN, SIGTTOU, SIGTSTP, SIGCONT];
+/// Step 13: how long a program gets to fall asleep in `read`.
+const ASLEEP_MS: u64 = 50;
+/// Step 17: how many lines are typed, and how many at a time; what a reader
+/// tells about anything else; and how long all of it may take.
+const LINES: u32 = 40;
+const BATCH: u32 = 10;
+const BAD_LINE: u8 = 0xff;
+const LINES_LIMIT_MS: u64 = 20_000;
+/// The scenario `tty-race`: how many rounds of each kind, and how long the
+/// reader is in front. By then it has begun a `read`, and the kernel of this
+/// scenario makes it wait there for 50 ms.
+const RACES: u64 = 10;
+const IN_FRONT_NS: i64 = 10_000_000;
 
 /// How many `SIGCHLD`s have come.
 static CHILDREN: AtomicU32 = AtomicU32::new(0);
 
 fn main(args: &sys::Args) -> i32 {
     sys::set_mode(args.arg(1));
-    let result = if sys::under_load() { run_under_load() } else { run() };
+    let result = match args.arg(1) {
+        Some(b"race") => races(),
+        _ if sys::under_load() => run_under_load(),
+        _ => run(),
+    };
     if let Err(step) = result {
         Line::new().push(b"ttytest: FAIL step ").num(u64::from(step)).push(b"\n").print();
     }
@@ -71,7 +97,8 @@ fn run() -> Result<(), u8> {
     nonblocking()?;
     poll_the_terminal(&normal)?;
     sleeping()?;
-    job_control(&normal)
+    job_control(&normal)?;
+    with_a_shell(&normal)
 }
 
 /// All steps, while [`BUSY`] other programs never stop. Each of them is in a
@@ -174,6 +201,15 @@ fn without(termios: &[u8; 36], off: u32) -> [u8; 36] {
     let mut new = *termios;
     for (byte, off) in new[12..16].iter_mut().zip(off.to_le_bytes()) {
         *byte &= !off;
+    }
+    new
+}
+
+/// `termios` with the flags `on` in `c_lflag`.
+fn with(termios: &[u8; 36], on: u32) -> [u8; 36] {
+    let mut new = *termios;
+    for (byte, on) in new[12..16].iter_mut().zip(on.to_le_bytes()) {
+        *byte |= on;
     }
     new
 }
@@ -393,5 +429,338 @@ fn job_control(normal: &[u8; 36]) -> Result<(), u8> {
     });
     check(other && tcgetpgrp(0) == Ok(me), 11)?;
     ok(b"job control");
+    Ok(())
+}
+
+/// Steps 12-17. PID 1 has no parent that could continue it, so its group cannot
+/// be stopped, and neither can those of its children. So it starts a child that
+/// works as a shell: that one's children, each in a group of its own, can.
+fn with_a_shell(normal: &[u8; 36]) -> Result<(), u8> {
+    let shell = spawn(|| shell(normal).err().map_or(0, i32::from));
+    check(shell > 0, 12)?;
+    // It gives up in time, whatever happens, so there is no limit here.
+    let mut status = -1;
+    check(sys::wait4(shell, &mut status, 0) == i64::from(shell), 12)?;
+    if status != 0 {
+        // Its exit code is the step that failed. 12, if a signal has ended it.
+        return Err(if status & 0x7f == 0 { (status >> 8) as u8 } else { 12 });
+    }
+    // `SIGTTOU` is still blocked, since step 11.
+    check(tcsetpgrp(0, sys::getpid() as i32) == 0, 17)
+}
+
+/// The shell: it puts one program or another in front, and takes the front back.
+fn shell(normal: &[u8; 36]) -> Result<(), u8> {
+    let me = sys::getpid() as i32;
+    check(sys::setpgid(0, 0) == 0 && clean_signals(), 12)?;
+    // As every shell does it: else it could not come back from behind.
+    check(sys::sigaction(SIGTTOU, SIG_IGN, 0, 0) == 0 && tcsetpgrp(0, me) == 0, 12)?;
+    let keys = open_keys().ok_or(12)?;
+
+    read_from_behind(me)?;
+    behind_while_asleep(me, keys)?;
+    change_from_behind(me, normal)?;
+    write_from_behind(me, normal)?;
+    dev_tty()?;
+    ctrl_z(me)?;
+    everything_at_once(me)
+}
+
+/// Blocks no signal, and makes the signals of job control do what they do by
+/// default. A child inherits both from its parent. So each program that must
+/// stop starts with this: otherwise a stop that is missing would look right.
+fn clean_signals() -> bool {
+    let default = JOB_SIGNALS.iter().all(|&sig| sys::sigaction(sig, SIG_DFL, 0, 0) == 0);
+    default && sys::sigprocmask(SIG_SETMASK, 0) == 0
+}
+
+/// Whether [`clean_signals`] has worked.
+fn signals_are_clean() -> bool {
+    sys::blocked() == 0 && JOB_SIGNALS.iter().all(|&sig| sys::sigaction_get(sig)[0] == SIG_DFL)
+}
+
+/// The terminal as a file of its own, whose reads never wait. The flag belongs
+/// to the open file, and fd 0 is one that all processes share.
+fn open_keys() -> Option<u32> {
+    u32::try_from(sys::openat(AT_FDCWD, b"/dev/console\0", O_RDONLY | O_NONBLOCK, 0)).ok()
+}
+
+/// Starts `program` in a process group of its own, behind the shell, with clean
+/// signals. It exits with code 0 if `program` gives `true`.
+fn job(program: impl FnOnce() -> bool) -> i32 {
+    let pid = spawn(|| {
+        let ready = sys::setpgid(0, 0) == 0 && clean_signals() && signals_are_clean();
+        i32::from(!(ready && program()))
+    });
+    // Here too, as a shell does it: the child may start late.
+    sys::setpgid(pid, 0);
+    pid
+}
+
+/// What `wait4` says about the child `pid`, or -1 if it says nothing in time.
+fn status_in_time(pid: i32, options: i32) -> i32 {
+    let start = sys::read_cntvct();
+    let mut status = -1;
+    while pid > 0 && sys::ms_since(start) <= sys::patience(LONG_MS) {
+        let reaped = sys::wait4(pid, &mut status, options | WNOHANG);
+        if reaped != 0 {
+            return if reaped == i64::from(pid) { status } else { -1 };
+        }
+        nanosleep(0, 1_000_000, &mut [0; 2]);
+    }
+    -1
+}
+
+/// Whether the child `pid` stops in time, by `sig`.
+fn stops(pid: i32, sig: i32) -> bool {
+    status_in_time(pid, WUNTRACED) == stopped_by(sig)
+}
+
+/// Whether the child `pid` ends in time, with code 0.
+fn succeeds(pid: i32) -> bool {
+    status_in_time(pid, 0) == 0
+}
+
+/// Puts the stopped child `pid` in front and continues it, as `fg` does.
+fn foreground(pid: i32) -> bool {
+    pid > 0 && tcsetpgrp(0, pid) == 0 && sys::kill(pid, SIGCONT) == 0
+}
+
+/// Waits until this program's group is in front.
+fn wait_for_the_front() {
+    while tcgetpgrp(0) != Ok(sys::getpid()) {
+        sys::sched_yield();
+    }
+}
+
+/// Whether the next line that can be read from `keys` ([`open_keys`]) is `want`,
+/// and comes in time.
+fn line_in_time(keys: u32, want: &[u8]) -> bool {
+    let start = sys::read_cntvct();
+    let mut buf = [0; 64];
+    while sys::ms_since(start) <= sys::patience(LONG_MS) {
+        let n = sys::read(keys, &mut buf);
+        if n != -EAGAIN {
+            return n == want.len() as i64 && buf[..want.len()] == *want;
+        }
+        ppoll(&mut [PollFd::new(keys as i32, POLLIN)], Some(50));
+    }
+    false
+}
+
+/// Step 12: a program that reads from behind stops. In front it gets the line.
+fn read_from_behind(me: i32) -> Result<(), u8> {
+    let reader = job(|| read_gives(b"job 12\n", 12).is_ok());
+    check(stops(reader, SIGTTIN) && foreground(reader), 12)?;
+    ready(b"12");
+    check(succeeds(reader) && tcsetpgrp(0, me) == 0, 12)?;
+    ok(b"a read from behind stops the program");
+    Ok(())
+}
+
+/// Step 13: a program that falls behind while it sleeps in `read` does not get
+/// the next line. It stops.
+fn behind_while_asleep(me: i32, keys: u32) -> Result<(), u8> {
+    let mut fds = [-1; 2];
+    check(sys::pipe2(&mut fds, 0) == 0, 13)?;
+    let (from, to) = (fds[0] as u32, fds[1] as u32);
+    let reader = job(|| {
+        wait_for_the_front();
+        sys::write(to, b"r") == 1 && read_gives(b"job 13\n", 13).is_ok()
+    });
+    sys::close(to);
+    check(reader > 0 && tcsetpgrp(0, reader) == 0 && sys::read(from, &mut [0; 1]) == 1, 13)?;
+    nanosleep(0, sys::patience(ASLEEP_MS) as i64 * 1_000_000, &mut [0; 2]);
+    check(tcsetpgrp(0, me) == 0 && sys::close(from) == 0, 13)?;
+    ready(b"13");
+    check(line_in_time(keys, b"shell 13\n") && stops(reader, SIGTTIN) && foreground(reader), 13)?;
+    ready(b"13b");
+    check(succeeds(reader) && tcsetpgrp(0, me) == 0, 13)?;
+    ok(b"no line for a program that fell behind in its sleep");
+    Ok(())
+}
+
+/// Step 14: what else a program behind may do.
+fn change_from_behind(me: i32, normal: &[u8; 36]) -> Result<(), u8> {
+    // Nothing would stop these two, so they get an error.
+    let blocks = job(|| {
+        sys::sigprocmask(SIG_BLOCK, sys::sigbit(SIGTTIN)) == 0 && sys::read(0, &mut [0; 1]) == -EIO
+    });
+    check(succeeds(blocks), 14)?;
+    let ignores =
+        job(|| sys::sigaction(SIGTTIN, SIG_IGN, 0, 0) == 0 && sys::read(0, &mut [0; 1]) == -EIO);
+    check(succeeds(ignores), 14)?;
+
+    let changes = job(|| sys::tcsets(0, TCSETS, normal) == 0);
+    check(stops(changes, SIGTTOU) && foreground(changes) && succeeds(changes), 14)?;
+    check(tcsetpgrp(0, me) == 0, 14)?;
+    let ignores = job(|| sys::sigaction(SIGTTOU, SIG_IGN, 0, 0) == 0 && sys::tcsets(0, TCSETS, normal) == 0);
+    check(succeeds(ignores), 14)?;
+    ok(b"changes from behind");
+    Ok(())
+}
+
+/// Step 14 too: a write from behind is fine, but not with `TOSTOP`.
+fn write_from_behind(me: i32, normal: &[u8; 36]) -> Result<(), u8> {
+    let text = b"ttytest: a line from behind\n";
+    let writes = || sys::write(1, text) == text.len() as i64;
+    check(succeeds(job(writes)), 14)?;
+    check(sys::tcsets(0, TCSETS, &with(normal, TOSTOP)) == 0, 14)?;
+    let writer = job(writes);
+    check(stops(writer, SIGTTOU), 14)?;
+    // Before its line. The shell ignores the signal, so it may write anywhere.
+    Line::new().push(b"ttytest: stopped by TOSTOP\n").print();
+    check(foreground(writer) && succeeds(writer) && tcsetpgrp(0, me) == 0, 14)?;
+    check(sys::tcsets(0, TCSETS, normal) == 0, 14)?;
+    ok(b"writes from behind");
+    Ok(())
+}
+
+/// Step 15: `/dev/tty` is the terminal of the session, if it has one.
+fn dev_tty() -> Result<(), u8> {
+    let open = || sys::openat(AT_FDCWD, b"/dev/tty\0", O_RDWR, 0);
+    let stat = sys::fstatat(AT_FDCWD, b"/dev/tty\0", 0).map_err(|_| 15)?;
+    check(stat.mode == 0o020_666 && stat.rdev == 0x500, 15)?;
+    let fd = u32::try_from(open()).map_err(|_| 15)?;
+    check(tcgetpgrp(fd) == Ok(sys::getpid()) && sys::fstat(fd) == Ok(stat) && sys::close(fd) == 0, 15)?;
+    check(passes(|| sys::setsid() == sys::getpid() && open() == -ENXIO), 15)?;
+    ok(b"/dev/tty");
+    Ok(())
+}
+
+/// Step 16: Ctrl-Z.
+fn ctrl_z(me: i32) -> Result<(), u8> {
+    let sleeper = job(|| {
+        wait_for_the_front();
+        ready(b"16");
+        sys::read(0, &mut [0; 1]);
+        false
+    });
+    check(sleeper > 0 && tcsetpgrp(0, sleeper) == 0 && stops(sleeper, SIGTSTP), 16)?;
+    check(tcsetpgrp(0, me) == 0 && sys::kill(sleeper, SIGKILL) == 0, 16)?;
+    check(status_in_time(sleeper, 0) == SIGKILL, 16)?;
+    ok(b"Ctrl-Z stops the program in front");
+    Ok(())
+}
+
+/// Step 17: everything at once. Two readers in two groups; the shell puts one and
+/// then the other in front without a pause, and moves a third reader from one
+/// group to the other. Each line must arrive whole, and only once.
+fn everything_at_once(me: i32) -> Result<(), u8> {
+    let mut fds = [-1; 2];
+    check(sys::pipe2(&mut fds, O_NONBLOCK) == 0, 17)?;
+    let (from, to) = (fds[0] as u32, fds[1] as u32);
+    let readers: [i32; 3] = core::array::from_fn(|_| job(|| read_lines(to)));
+    check(readers.iter().all(|&pid| pid > 0) && sys::close(to) == 0, 17)?;
+    let [a, b, third] = readers;
+
+    let asks = [&b"17"[..], b"17b", b"17c", b"17d"];
+    let mut asked = 0;
+    let mut seen = 0u64;
+    let mut good = true;
+    let start = sys::read_cntvct();
+    while good && seen.count_ones() < LINES && sys::ms_since(start) <= LINES_LIMIT_MS {
+        if seen.count_ones() == asked * BATCH {
+            ready(asks[asked as usize]);
+            asked += 1;
+        }
+        // The third reader is in front in every second round.
+        for (front, home) in [(a, a), (b, a), (b, b), (a, b)] {
+            good = good && tcsetpgrp(0, front) == 0 && sys::setpgid(third, home) == 0;
+        }
+        good = good && take_reports(from, &mut seen);
+    }
+    let ended = readers.map(|pid| sys::kill(pid, SIGKILL) == 0 && status_in_time(pid, 0) == SIGKILL);
+    // Nobody has told of one more line.
+    good = good && take_reports(from, &mut seen) && seen.count_ones() == LINES;
+    check(good && ended == [true; 3] && sys::close(from) == 0, 17)?;
+    check(tcsetpgrp(0, me) == 0, 17)?;
+    ok(b"40 lines for three readers, each one whole and once");
+    Ok(())
+}
+
+/// A reader of step 17: it takes lines whenever its group is in front, and tells
+/// the number of each one, or [`BAD_LINE`]. It never ends by itself.
+fn read_lines(to: u32) -> bool {
+    // So a read from behind gives an error, and does not stop it.
+    if sys::sigaction(SIGTTIN, SIG_IGN, 0, 0) != 0 {
+        return false;
+    }
+    let mut buf = [0; 64];
+    loop {
+        let n = sys::read(0, &mut buf);
+        if n == -EIO {
+            sys::sched_yield();
+            continue;
+        }
+        let number = match &buf[..usize::try_from(n).unwrap_or(0)] {
+            [b'l', b'i', b'n', b'e', b' ', tens @ b'0'..=b'9', ones @ b'0'..=b'9', b'\n'] => {
+                (tens - b'0') * 10 + (ones - b'0')
+            }
+            _ => BAD_LINE,
+        };
+        sys::write(to, &[number]);
+    }
+}
+
+/// Takes what the readers have told so far. Whether each line was a good one, and
+/// new in `seen`.
+fn take_reports(from: u32, seen: &mut u64) -> bool {
+    let mut number = [0];
+    while sys::read(from, &mut number) == 1 {
+        let [number] = number;
+        if u32::from(number) >= LINES || *seen >> number & 1 != 0 {
+            return false;
+        }
+        *seen |= 1 << number;
+    }
+    true
+}
+
+/// The scenario `tty-race`, for a kernel with the feature `test-tty-race`. There a
+/// `read` waits 50 ms between its two parts: the check whether the caller is in
+/// front, and the taking of a line. A reader is in front and reads. This process
+/// puts it behind, on another CPU, and then asks for a line. The line is for this
+/// process: when the call has returned, the reader must not get any more. Step 1
+/// moves the reader to another group, and step 2 changes the group in front.
+fn races() -> Result<(), u8> {
+    let me = sys::getpid() as i32;
+    check(sys::setsid() == sys::getpid() && take_terminal(0) == 0, 0)?;
+    check(sys::sigaction(SIGTTOU, SIG_IGN, 0, 0) == 0 && sys::sched_setaffinity(1 << 2) == 0, 0)?;
+    let keys = open_keys().ok_or(0)?;
+    let mut fds = [-1; 2];
+    check(sys::pipe2(&mut fds, 0) == 0, 0)?;
+    let (from, to) = (fds[0] as u32, fds[1] as u32);
+    let reader = spawn(|| {
+        let alone = sys::sigaction(SIGTTIN, SIG_IGN, 0, 0) == 0 && sys::sched_setaffinity(1 << 1) == 0;
+        if !alone {
+            return 1;
+        }
+        sys::write(to, b"r");
+        loop {
+            if sys::read(keys, &mut [0; 64]) > 0 {
+                sys::write(to, b"!");
+            }
+            nanosleep(0, 1_000_000, &mut [0; 2]);
+        }
+    });
+    check(reader > 0 && sys::close(to) == 0 && sys::read(from, &mut [0; 1]) == 1, 0)?;
+
+    for round in 1..=2 * RACES {
+        let by_group = round <= RACES;
+        let step = if by_group { 1 } else { 2 };
+        let front = if by_group { sys::setpgid(reader, me) } else { tcsetpgrp(0, reader) };
+        nanosleep(0, IN_FRONT_NS, &mut [0; 2]);
+        let behind = if by_group { sys::setpgid(reader, reader) } else { tcsetpgrp(0, me) };
+        check(front == 0 && behind == 0, step)?;
+        let mut line = Line::new();
+        line.push(b"L").num(round);
+        ready(line.bytes());
+        check(line_in_time(keys, line.push(b"\n").bytes()), step)?;
+        // The reader has said nothing, and it is still there.
+        check(ppoll(&mut [PollFd::new(from as i32, POLLIN)], Some(0)) == 0, step)?;
+    }
+    check(sys::kill(reader, SIGKILL) == 0 && status_of(reader) == SIGKILL, 0)?;
+    ok(b"20 races, no line for the wrong group");
     Ok(())
 }

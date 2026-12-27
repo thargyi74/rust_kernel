@@ -177,10 +177,11 @@ pub const TIOCGPGRP: u32 = 0x540f;
 pub const TIOCSPGRP: u32 = 0x5410;
 pub const TIOCSTI: u32 = 0x5412;
 pub const TIOCGWINSZ: u32 = 0x5413;
-/// Flags in `c_lflag` (`asm-generic/termbits.h:127-131`).
+/// Flags in `c_lflag` (`asm-generic/termbits.h:127-135`).
 pub const ISIG: u32 = 1;
 pub const ICANON: u32 = 2;
 pub const ECHO: u32 = 8;
+pub const TOSTOP: u32 = 0x100;
 
 /// `poll`'s events (`asm-generic/poll.h:6-11`).
 pub const POLLIN: i16 = 1;

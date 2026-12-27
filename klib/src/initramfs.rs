@@ -194,6 +194,9 @@ const PERM_BITS: u32 = 0o7777;
 /// The console's major (`TTYAUX_MAJOR`, `uapi/linux/major.h:19`) and minor
 /// number.
 const CONSOLE_DEV: (u32, u32) = (5, 1);
+/// The number of `/dev/tty`, the caller's own terminal
+/// (`drivers/tty/tty_io.c:3648`).
+const TTY_DEV: (u32, u32) = (5, 0);
 /// The null device's (`MEM_MAJOR`, `uapi/linux/major.h:12`;
 /// `drivers/char/mem.c:697`).
 const NULL_DEV: (u32, u32) = (1, 3);
@@ -205,8 +208,10 @@ pub enum NodeKind<'a> {
     File(&'a [u8]),
     /// `dev/console`.
     Console,
-    /// `dev/null`, the only other device.
+    /// `dev/null`.
     Null,
+    /// `dev/tty`. There are no other devices.
+    Tty,
     /// One more name of a file: its index in `validate`'s result.
     Link(usize),
 }
@@ -263,7 +268,7 @@ impl fmt::Display for UnpackError {
 /// Checks every entry of `archive` and says what it makes, in order. Each
 /// entry's parent comes before it. Stricter than Linux, which makes what
 /// it can and skips the rest (`do_name`, `initramfs.c:370-425`): only
-/// directories, regular files, the console and the null device.
+/// directories, regular files, the console, `dev/null` and `dev/tty`.
 ///
 /// A file with several names has one entry for each. They have the same
 /// inode number, and the first one holds the data (`maybe_link`,
@@ -350,6 +355,7 @@ fn check_entry<'a>(before: &[Node<'a>], entry: &Entry<'a>) -> Result<Node<'a>, U
         S_IFDIR => NodeKind::Dir,
         S_IFCHR if path == b"dev/console" && (entry.rdev_major, entry.rdev_minor) == CONSOLE_DEV => NodeKind::Console,
         S_IFCHR if path == b"dev/null" && (entry.rdev_major, entry.rdev_minor) == NULL_DEV => NodeKind::Null,
+        S_IFCHR if path == b"dev/tty" && (entry.rdev_major, entry.rdev_minor) == TTY_DEV => NodeKind::Tty,
         S_IFCHR => return Err(UnpackError::BadDevice { offset }),
         _ => return Err(UnpackError::Unsupported { offset, mode }),
     };
@@ -724,10 +730,10 @@ mod tests {
     }
 
     #[test]
-    fn dev_null_is_accepted_and_other_devices_are_not() {
-        let a = archive(&[dir("dev"), device("dev/console", 5, 1), device("dev/null", 1, 3)]);
+    fn three_devices_are_accepted_and_others_are_not() {
+        let a = archive(&[dir("dev"), device("dev/console", 5, 1), device("dev/null", 1, 3), device("dev/tty", 5, 0)]);
         let kinds: Vec<_> = validate(&a).unwrap().iter().map(|n| n.kind).collect();
-        assert_eq!(kinds, [NodeKind::Dir, NodeKind::Console, NodeKind::Null]);
+        assert_eq!(kinds, [NodeKind::Dir, NodeKind::Console, NodeKind::Null, NodeKind::Tty]);
         for (name, major, minor) in
             [("dev/null", 1, 5), ("dev/null", 3, 1), ("dev/null", 5, 1), ("dev/console", 1, 3), ("dev/zero", 1, 3), ("null", 1, 3)]
         {
@@ -738,7 +744,7 @@ mod tests {
     #[test]
     fn rejects_other_devices() {
         for (name, major, minor) in
-            [("dev/console", 5, 2), ("dev/console", 4, 1), ("dev/tty", 5, 1), ("console", 5, 1)]
+            [("dev/console", 5, 2), ("dev/console", 5, 0), ("dev/tty", 5, 1), ("dev/tty", 4, 0), ("tty", 5, 0), ("console", 5, 1)]
         {
             refuses(&[dir("dev")], device(name, major, minor), |offset| UnpackError::BadDevice { offset });
         }

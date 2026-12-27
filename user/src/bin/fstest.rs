@@ -3,7 +3,7 @@
 //! Linux gives for them, what `fork` and `execve` do with fds, and scratch
 //! files in `/tmp` with `unlinkat` (M5 plan, Tasks 8-10); `newfstatat`,
 //! `getdents64`, `chdir` and `getcwd` (M6 plan, Task 13); `fcntl`, `O_APPEND`,
-//! `writev` and the small calls (Task 14); hard links and `/dev/null`
+//! `writev` and the small calls (Task 14); hard links, `/dev/null`, `/dev/tty`
 //! (Task 18); `lseek`, `readv` and `sendfile` (M7 leftovers plan, Task 2);
 //! `mkdirat`, `unlinkat` with `AT_REMOVEDIR`, and `umask` (its Task 3). Each
 //! step prints `fstest: <what> OK`, or `fstest: FAIL step N`
@@ -711,6 +711,9 @@ fn links_and_null() -> Result<(), u8> {
     // It never looks at the bytes, but they must be in user space.
     check(sys::write_raw(3, UNMAPPED, 10) == 10 && sys::write_raw(3, u64::MAX - 5, 10) == -EFAULT, 27)?;
     check(sys::close(3) == 0, 27)?;
+    // This program has no terminal of its own, whatever its fds are.
+    let tty = stat(b"/dev/tty\0").map_err(|_| 27)?;
+    check(tty.mode == 0o020_666 && tty.rdev == 0x500 && open(b"/dev/tty\0", O_RDWR) == -ENXIO, 27)?;
     ok(b"/dev/null");
     Ok(())
 }

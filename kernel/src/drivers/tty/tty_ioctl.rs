@@ -5,7 +5,7 @@
 //! (`drivers/tty/tty_io.c:2658`).
 
 use crate::drivers::tty::tty_io::with_tty;
-use crate::drivers::tty::tty_jobctrl::{tiocgpgrp, tiocsctty, tiocspgrp, tty_check_change};
+use crate::drivers::tty::tty_jobctrl::{tiocgpgrp, tiocsctty, tiocspgrp, with_front};
 use crate::fs::file_table::File;
 use crate::kernel::sched::wait::wake_all;
 use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user};
@@ -40,19 +40,19 @@ pub fn tty_ioctl(file: &File, cmd: u32, arg: u64) -> Result<i64, i64> {
 }
 
 /// Changes the settings (`set_termios`, `tty_ioctl.c`). With `flush` it
-/// throws the unread input away first. `-EIO` for a process group that is not
-/// in front, unless it ignores or blocks `SIGTTOU`.
+/// throws the unread input away first. From behind it stops the program, unless
+/// that ignores or blocks `SIGTTOU` ([`with_front`]). The settings are copied in
+/// before that check, which Linux makes first: no lock may be held for a copy.
 fn set_termios(arg: u64, flush: bool) -> Result<(), i64> {
-    tty_check_change(SIGTTOU)?;
     let mut bytes = [0; 36];
     copy_from_user(&mut bytes, UserPtr(arg)).map_err(|_| -EFAULT)?;
-    let readers = with_tty(|tty| {
+    let readers = with_front(SIGTTOU, |_, tty| {
         if flush {
             tty.ldisc.flush_input();
         }
         tty.ldisc.set_termios(Termios::from_bytes(&bytes));
         // In raw mode a half-typed line can be read.
-        tty.take_readers()
+        Ok(tty.take_readers())
     })?;
     wake_all(readers);
     Ok(())

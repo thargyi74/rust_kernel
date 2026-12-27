@@ -41,6 +41,27 @@ const LONG_LINE: [u8; 5001] = {
     line
 };
 
+/// Ten lines for `ttytest` step 17: `line NN` with the numbers from `first` on.
+const fn ten_lines(first: u8) -> [u8; 80] {
+    let mut text = [0; 80];
+    let mut i = 0;
+    while i < 10 {
+        let n = first + i as u8;
+        let line = [b'l', b'i', b'n', b'e', b' ', b'0' + n / 10, b'0' + n % 10, b'\r'];
+        let mut j = 0;
+        while j < 8 {
+            text[8 * i + j] = line[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    text
+}
+const LINES_0: [u8; 80] = ten_lines(0);
+const LINES_10: [u8; 80] = ten_lines(10);
+const LINES_20: [u8; 80] = ten_lines(20);
+const LINES_30: [u8; 80] = ten_lines(30);
+
 /// The names in the kernel's lines about unknown system calls, in order; for
 /// a call that Linux does not have either, its number.
 pub fn unknown_calls(output: &str) -> Vec<String> {
@@ -109,9 +130,51 @@ const BUSYBOX_SCRIPT: &[Step] = &[
     Step { wait: "/etc # ", send: b"poweroff -f\r" },
 ];
 
-/// The scenario `busybox-ctrl-c`. A program that a signal must end has printed
-/// something before the key is typed: a key that comes earlier reaches the
-/// shell, which is still in raw mode.
+/// Ctrl-Z and the commands of the shell that go with it (M7 leftovers plan,
+/// Task 7). The shell's own words, such as `Stopped`, are those of musl's
+/// `strsignal`.
+const JOBS_SCRIPT: &[Step] = &[
+    // This shell is PID 1. Nobody could continue its jobs, so Ctrl-Z stops
+    // nothing, and the sleep takes as long as ever.
+    Step { wait: "~ # ", send: b"sh -c 'echo up\"\"1; exec sleep 2'\r" },
+    Step { wait: "up1", send: b"\x1a" },
+    wait("^Z"),
+    Step { wait: "~ # ", send: b"echo \"z=$?\"\r" },
+    wait("z=0"),
+    // The jobs of a second shell have a parent that can.
+    Step { wait: "~ # ", send: b"sh\r" },
+    Step { wait: "~ # ", send: b"sh -c 'trap \"echo wo\"\"ken\" CONT; echo up\"\"2; while :; do sleep 1; done'\r" },
+    Step { wait: "up2", send: b"\x1a" },
+    wait("Stopped"),
+    Step { wait: "~ # ", send: b"jobs\r" },
+    wait("Stopped"),
+    Step { wait: "~ # ", send: b"bg\r" },
+    // The program says it up to a second later, after the shell's prompt.
+    Step { wait: "woken", send: b"jobs\r" },
+    wait("Running"),
+    Step { wait: "~ # ", send: b"fg\r" },
+    // Only now it is surely in front.
+    Step { wait: "woken", send: b"\x1a" },
+    wait("Stopped"),
+    Step { wait: "~ # ", send: b"fg\r" },
+    Step { wait: "woken", send: b"\x03" },
+    Step { wait: "~ # ", send: b"echo \"f=$?\"\r" },
+    wait("f=130"),
+    // The shell tells of a change before its next prompt. The `sleep` gives
+    // `cat` the time to stop, and to die.
+    Step { wait: "~ # ", send: b"cat &\r" },
+    Step { wait: "~ # ", send: b"sleep 1\r" },
+    wait("Stopped (tty input)"),
+    Step { wait: "~ # ", send: b"kill -9 %1; sleep 1\r" },
+    wait("Killed"),
+    Step { wait: "~ # ", send: b"jobs; echo no\"\"jobs\r" },
+    wait("nojobs"),
+    Step { wait: "~ # ", send: b"exit\r" },
+];
+
+/// The end of the scenario `busybox-ctrl-c`. A program that a signal must end has
+/// printed something before the key is typed: a key that comes earlier reaches
+/// the shell, which is still in raw mode.
 const CTRL_C_SCRIPT: &[Step] = &[
     Step { wait: "~ # ", send: b"cat /etc/link-a -\r" },
     Step { wait: "linked", send: b"half\x03" },
@@ -138,8 +201,13 @@ const CTRL_C_BUSY: &[Step] = &[
     wait("st=130"),
 ];
 
-/// The scenario `busybox-ctrl-c-smp`: that, and then all of `busybox-ctrl-c`.
-const CTRL_C_SMP_PARTS: &[&[Step]] = &[CTRL_C_BUSY, CTRL_C_SCRIPT];
+/// The scenario `busybox-ctrl-c`.
+const CTRL_C_PARTS: &[&[Step]] = &[JOBS_SCRIPT, CTRL_C_SCRIPT];
+const CTRL_C_ALL_SCRIPT: [Step; total(CTRL_C_PARTS)] = join(CTRL_C_PARTS);
+
+/// The scenario `busybox-ctrl-c-smp`: [`CTRL_C_BUSY`], and then all of
+/// `busybox-ctrl-c`.
+const CTRL_C_SMP_PARTS: &[&[Step]] = &[CTRL_C_BUSY, JOBS_SCRIPT, CTRL_C_SCRIPT];
 const CTRL_C_SMP_SCRIPT: [Step; total(CTRL_C_SMP_PARTS)] = join(CTRL_C_SMP_PARTS);
 
 /// The leak self-test, which runs before the shell, runs programs that fault
@@ -229,7 +297,7 @@ const FOUR_CPUS: &[&str] = &["smp: Brought up 1 node, 4 CPUs", "rust_kernel: smp
 /// for each program, and the programs wait for the children that print.
 const BOOT_PROGRAMS: &[&str] = &[
     // Then it unpacks the built-in archive.
-    "rust_kernel: rootfs: 28 entries unpacked from the built-in initramfs",
+    "rust_kernel: rootfs: 29 entries unpacked from the built-in initramfs",
     "rust_kernel: path walk self-test OK",
     // PID 1 is `kernel_init`; its children take PIDs 2-5.
     "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
@@ -540,7 +608,24 @@ const TTY_SCRIPT: &[Step] = &[
     Step { wait: "ttytest: ready 6", send: b"half" },
     Step { wait: "ttytest: ready 9", send: b"k" },
     Step { wait: "ttytest: ready 11", send: b"\x03" },
+    Step { wait: "ttytest: ready 12", send: b"job 12\r" },
+    Step { wait: "ttytest: ready 13", send: b"shell 13\r" },
+    Step { wait: "ttytest: ready 13b", send: b"job 13\r" },
+    Step { wait: "ttytest: ready 16", send: b"\x1a" },
+    Step { wait: "ttytest: ready 17", send: &LINES_0 },
+    Step { wait: "ttytest: ready 17b", send: &LINES_10 },
+    Step { wait: "ttytest: ready 17c", send: &LINES_20 },
+    Step { wait: "ttytest: ready 17d", send: &LINES_30 },
 ];
+
+/// What somebody types in the scenario `tty-race`: the line that `ttytest` asks
+/// for in each round.
+macro_rules! race_script {
+    ($($round:literal)*) => {
+        &[$(Step { wait: concat!("ttytest: ready L", $round), send: concat!("L", $round, "\r").as_bytes() }),*]
+    };
+}
+const RACE_SCRIPT: &[Step] = race_script!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20);
 
 /// What `ttytest` prints. The order is the same on several CPUs: the terminal
 /// writes the echo before it lets anybody read the line.
@@ -560,6 +645,17 @@ const TTYTEST: &[&str] = &[
     "ttytest: nanosleep OK",
     "ttytest: ready 11\n^C",
     "ttytest: job control OK",
+    // Programs behind (M7 leftovers plan, Task 7).
+    "ttytest: ready 12\njob 12\nttytest: a read from behind stops the program OK",
+    "ttytest: ready 13\nshell 13\nttytest: ready 13b\njob 13\n\
+     ttytest: no line for a program that fell behind in its sleep OK",
+    "ttytest: changes from behind OK",
+    "ttytest: a line from behind",
+    "ttytest: stopped by TOSTOP\nttytest: a line from behind\nttytest: writes from behind OK",
+    "ttytest: /dev/tty OK",
+    "ttytest: ready 16\n^Z",
+    "ttytest: Ctrl-Z stops the program in front OK",
+    "ttytest: 40 lines for three readers, each one whole and once OK",
 ];
 const TTY_PARTS: &[&[&str]] = &[&["Kernel command line: rdinit=/ttytest"], ONE_CPU, TTYTEST, POWER_DOWN];
 const TTY: [&str; total(TTY_PARTS)] = join(TTY_PARTS);
@@ -1326,6 +1422,31 @@ pub const SCENARIOS: &[Scenario] = &[
         timeout: Duration::from_secs(120),
     },
     Scenario {
+        // A read of the terminal waits between its check and the taking of the
+        // line, and the reader falls behind in that time.
+        name: "tty-race",
+        features: &["test-tty-race"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "rdinit=/ttytest -- race",
+        script: RACE_SCRIPT,
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/ttytest -- race",
+                "smp: Brought up 1 node, 4 CPUs",
+                "ttytest: 20 races, no line for the wrong group OK",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["Kernel panic", "ttytest: FAIL"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(120),
+    },
+    Scenario {
         // Eight lanes of test programs at the same time (M7 plan, Task 13).
         // They end in any order.
         name: "load",
@@ -1418,7 +1539,7 @@ pub const SCENARIOS: &[Scenario] = &[
         machine: "virt",
         cpus: 1,
         cmdline: "rdinit=/bin/setsid -- -c /bin/sh",
-        script: CTRL_C_SCRIPT,
+        script: &CTRL_C_ALL_SCRIPT,
         expect: Expect {
             must_contain: &[
                 "Kernel command line: rdinit=/bin/setsid -- -c /bin/sh",
@@ -1491,6 +1612,14 @@ mod tests {
         assert!(unknown_calls("").is_empty());
     }
 
+    /// The rule that `ttytest` step 17 knows.
+    #[test]
+    fn numbered_lines() {
+        assert!(LINES_0.starts_with(b"line 00\rline 01\r") && LINES_30.ends_with(b"line 39\r"));
+        let last = RACE_SCRIPT[19];
+        assert_eq!((RACE_SCRIPT.len(), last.wait, last.send), (20, "ttytest: ready L20", &b"L20\r"[..]));
+    }
+
     /// A list for four CPUs differs from the one for one CPU only where it says
     /// so.
     #[test]
@@ -1523,7 +1652,16 @@ mod tests {
         ];
         let second = ["linked", "half^C", "st=130", "go", "^\\", "st=131", "p=0"];
         let busy = ["spin-ready", "^C", "st=130"];
-        let scripts = [(BUSYBOX_SCRIPT, &first[..]), (CTRL_C_SCRIPT, &second[..]), (CTRL_C_BUSY, &busy[..])];
+        let jobs = [
+            "up1", "^Z", "z=0", "up2", "Stopped", "woken", "Running", "f=130", "Stopped (tty input)", "Killed",
+            "nojobs",
+        ];
+        let scripts = [
+            (BUSYBOX_SCRIPT, &first[..]),
+            (JOBS_SCRIPT, &jobs[..]),
+            (CTRL_C_SCRIPT, &second[..]),
+            (CTRL_C_BUSY, &busy[..]),
+        ];
         for (script, answers) in scripts {
             let typed: Vec<&str> = script.iter().map(|s| std::str::from_utf8(s.send).unwrap()).collect();
             for answer in answers {
