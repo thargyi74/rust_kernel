@@ -94,6 +94,16 @@ pub fn timespec_to_jiffies(sec: i64, nsec: i64) -> Result<u64, i64> {
     Ok(sec.saturating_mul(HZ).saturating_add(ticks).min(MAX_SLEEP))
 }
 
+/// The point in time that is `sec` seconds and `nsec` nanoseconds after the
+/// start of its clock, in nanoseconds. One that does not fit (after more than
+/// 584 years) is the largest number: never. `-EINVAL` as in
+/// [`timespec_to_jiffies`].
+pub fn timespec_to_ns(sec: i64, nsec: i64) -> Result<u64, i64> {
+    timespec_to_jiffies(sec, nsec)?;
+    // Both are checked now, so neither is negative.
+    Ok((sec as u64).saturating_mul(NSEC_PER_SEC as u64).saturating_add(nsec as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +169,19 @@ mod tests {
         assert_eq!(timespec_to_jiffies(i64::MAX, 999_999_999), Ok(1 << 62));
         for (sec, nsec) in [(-1, 0), (0, -1), (0, 1_000_000_000), (i64::MIN, i64::MIN)] {
             assert_eq!(timespec_to_jiffies(sec, nsec), Err(-EINVAL), "{sec} {nsec}");
+        }
+    }
+
+    #[test]
+    fn a_time_that_does_not_fit_is_never() {
+        assert_eq!(timespec_to_ns(0, 0), Ok(0));
+        assert_eq!(timespec_to_ns(2, 5), Ok(2_000_000_005));
+        // The largest number is in second 18,446,744,073.
+        assert_eq!(timespec_to_ns(18_446_744_073, 709_551_615), Ok(u64::MAX));
+        assert_eq!(timespec_to_ns(18_446_744_073, 709_551_616), Ok(u64::MAX));
+        assert_eq!(timespec_to_ns(i64::MAX, 999_999_999), Ok(u64::MAX));
+        for (sec, nsec) in [(-1, 0), (0, -1), (0, 1_000_000_000)] {
+            assert_eq!(timespec_to_ns(sec, nsec), Err(-EINVAL), "{sec} {nsec}");
         }
     }
 }

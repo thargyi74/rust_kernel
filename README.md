@@ -115,8 +115,10 @@ Known limits of the several CPUs:
 | 96 | `set_tid_address` | |
 | 101 | `nanosleep` | |
 | 113, 114 | `clock_gettime`, `clock_getres` | Clocks 0 to 7; the others give `-EINVAL` |
+| 115 | `clock_nanosleep` | Clocks 0, 1 and 7; also until a point in time |
 | 122, 123 | `sched_setaffinity`, `sched_getaffinity` | A process can choose CPUs only for itself |
 | 124 | `sched_yield` | |
+| 128 | `restart_syscall` | Only the kernel uses it: a sleep goes on after a stop |
 | 129, 130 | `kill`, `tkill` | |
 | 133–135, 139 | `rt_sigsuspend`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn` | |
 | 142 | `reboot` | |
@@ -130,7 +132,7 @@ Known limits of the several CPUs:
 | 214, 215, 222 | `brk`, `munmap`, `mmap` | Private memory only; no file mappings |
 | 220 | `clone` | As `fork` and `vfork` only; no threads |
 | 221 | `execve` | Programs from the boot archive |
-| 260 | `wait4` | |
+| 260 | `wait4` | `WNOHANG`, `WUNTRACED` and `WCONTINUED` |
 
 Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `poweroff` asks for one of them, `socket`, and works without. `free`, `uptime`, `ps` and `top` do not work yet: they need `sysinfo` or `/proc`.
 
@@ -395,7 +397,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `vforktest`: `vfork`, with an exec, a failed exec and a child that dies.
 - `vforksmp`: `vfork` on two CPUs, for the scenario `gate`. The leak self-test runs it with `quiet`. `init` does not run it.
 - `smptest`: what two programs on two CPUs must not break: pipes and files that they share, moves between CPUs, and signals. With one CPU it does nothing. `smptest measure` prints how long some things take.
-- `timetest`: the time of day, the clock numbers and the CPU time. No time may go back, on whatever CPU a program reads it.
+- `timetest`: the time of day, the clock numbers and the CPU time. No time may go back, on whatever CPU a program reads it. Then sleeps, also with a stop in the middle.
 - `loadtest`: runs the other test programs, many at the same time, for the scenario `load`. `init` does not run it.
 - `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions, and stopping and continuing a process.
 - `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp` and `tty-load`, because somebody must type.

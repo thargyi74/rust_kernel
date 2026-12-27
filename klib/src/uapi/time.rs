@@ -17,3 +17,7 @@ pub const CLOCK_REALTIME_COARSE: i32 = 5;
 pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
 /// The time since the boot, with the time in suspend (`time.h:56`).
 pub const CLOCK_BOOTTIME: i32 = 7;
+
+/// For `clock_nanosleep`: the time is a point in time, not a length
+/// (`time.h:84`).
+pub const TIMER_ABSTIME: i32 = 1;

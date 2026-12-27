@@ -16,7 +16,8 @@ use crate::time::tick_common::jiffies;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use foundation::sync::SpinLock;
-use klib::time::timer::{NSEC_PER_SEC, Sleepers, timespec_to_jiffies};
+use klib::time::clock::split_ns;
+use klib::time::timer::{Sleepers, timespec_to_jiffies, timespec_to_ns};
 
 /// Who sleeps until when. A leaf lock. No interrupt handler takes it.
 static SLEEPERS: SpinLock<Sleepers<Weak<Task>>> = SpinLock::new(Sleepers::new());
@@ -92,10 +93,17 @@ impl Deadline {
     /// time. A time of 0 has passed at once.
     pub fn after(sec: i64, nsec: i64) -> Result<Deadline, i64> {
         let ticks = timespec_to_jiffies(sec, nsec)?;
-        // Both are checked now, so neither is negative.
-        let ns = (sec as u64).saturating_mul(NSEC_PER_SEC as u64).saturating_add(nsec as u64);
+        let ns = timespec_to_ns(sec, nsec)?;
         let ticks = if ns == 0 { 0 } else { ticks };
         Ok(Deadline { expires: jiffies() + ticks, end_ns: sched_clock().saturating_add(ns) })
+    }
+
+    /// `ns` nanoseconds after the boot. A time that is over has passed at once.
+    pub fn at(ns: u64) -> Deadline {
+        let (sec, nsec) = split_ns(ns.saturating_sub(sched_clock()));
+        // It cannot fail: `split_ns` gives a good time.
+        let ticks = if (sec, nsec) == (0, 0) { 0 } else { timespec_to_jiffies(sec, nsec).unwrap_or(0) };
+        Deadline { expires: jiffies() + ticks, end_ns: ns }
     }
 
     /// The tick for [`sleep_until`].
@@ -109,8 +117,6 @@ impl Deadline {
 
     /// The time that is left, as seconds and nanoseconds.
     pub fn left(&self) -> (i64, i64) {
-        let ns = self.end_ns.saturating_sub(sched_clock());
-        let second = NSEC_PER_SEC as u64;
-        ((ns / second) as i64, (ns % second) as i64)
+        split_ns(self.end_ns.saturating_sub(sched_clock()))
     }
 }

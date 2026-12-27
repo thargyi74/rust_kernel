@@ -1,0 +1,10 @@
+--- a/kernel/src/kernel/signal.rs
++++ b/kernel/src/kernel/signal.rs
+@@ -302,7 +302,6 @@
+         }
+         Restart::Stored => {
+             regs.regs[0] = orig_x0;
+-            regs.regs[8] = NR_RESTART_SYSCALL;
+             regs.pc = regs.pc.wrapping_sub(SVC_SIZE);
+         }
+         Restart::Interrupted => regs.regs[0] = -EINTR as u64,

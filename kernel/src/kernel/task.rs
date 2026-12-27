@@ -6,6 +6,7 @@
 use crate::fs::file_table::File;
 use crate::fs::inode::Inode;
 use crate::mm::mmap::SharedMm;
+use crate::time::timer::Deadline;
 use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::sync::atomic::{
@@ -69,6 +70,17 @@ impl TaskState {
     }
 }
 
+/// What `restart_syscall` goes on with: a call that a signal interrupted, and
+/// that must not simply start again (Linux `struct restart_block`, with a
+/// function pointer, `include/linux/restart_block.h:26`).
+#[derive(Debug, Clone, Copy)]
+pub enum RestartBlock {
+    Nothing,
+    /// A sleep until `until`. What is left goes to user address `rmtp`, if that
+    /// is not 0, when the next signal comes.
+    Nanosleep { until: Deadline, rmtp: u64 },
+}
+
 pub struct Task {
     pub pid: Pid,
     pub thread: Arc<Thread>,
@@ -112,6 +124,9 @@ pub struct Task {
     /// (Linux `sighand`, `pending`, `blocked` and `signal`). A leaf lock:
     /// wake the task after the guard is gone, because that takes `RQ`.
     pub signal: SpinLock<SignalState>,
+    /// The rest of an interrupted call (Linux `restart_block`). Only the task
+    /// itself uses it. A leaf lock.
+    pub restart: SpinLock<RestartBlock>,
 }
 
 /// `name` cut to 15 bytes and NUL-padded, as `strscpy` cuts it.
@@ -145,6 +160,8 @@ impl Task {
             vfork_parent: SpinLock::new(None),
             woken: AtomicU64::new(0),
             signal: SpinLock::new(SignalState::new(pid == INIT_PID)),
+            // For a child too: its parent's sleep is not its own.
+            restart: SpinLock::new(RestartBlock::Nothing),
         }
     }
 

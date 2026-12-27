@@ -26,7 +26,8 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// `ppoll` and `nanosleep` at `:42`, `:95`, `:130`; `setpgid`, `getpgid`,
 /// `getsid` and `setsid` at `:191-194`; `sched_setaffinity`,
 /// `sched_getaffinity` and `getcpu` at `:157-158`, `:206`; `clock_gettime`,
-/// `clock_getres` and `gettimeofday` at `:146`, `:148`, `:208`; `lseek` and
+/// `clock_getres`, `gettimeofday`, `clock_nanosleep` and `restart_syscall` at
+/// `:146`, `:148`, `:208`, `:150`, `:164`; `lseek` and
 /// `readv` at `:81`, `:84`; `mkdirat` and `umask` at `:47`, `:204`;
 /// `membarrier`, which the kernel does not know, at `:333`).
 const NR_GETCWD: u64 = 17;
@@ -56,9 +57,11 @@ pub const NR_SET_TID_ADDRESS: u64 = 96;
 const NR_NANOSLEEP: u64 = 101;
 const NR_CLOCK_GETTIME: u64 = 113;
 const NR_CLOCK_GETRES: u64 = 114;
+const NR_CLOCK_NANOSLEEP: u64 = 115;
 pub const NR_SCHED_SETAFFINITY: u64 = 122;
 pub const NR_SCHED_GETAFFINITY: u64 = 123;
 const NR_SCHED_YIELD: u64 = 124;
+const NR_RESTART_SYSCALL: u64 = 128;
 pub const NR_KILL: u64 = 129;
 const NR_TKILL: u64 = 130;
 const NR_RT_SIGSUSPEND: u64 = 133;
@@ -92,7 +95,7 @@ pub const NR_GATE: u64 = 0x6761_7465;
 /// (`kernel/src/mm/reserve_test.rs`).
 pub const NR_RESERVE: u64 = 0x7265_7376;
 
-/// Error numbers (`errno-base.h:6-36`, `errno.h:8`).
+/// Error numbers (`errno-base.h:6-36`, `errno.h:8`, `:80`).
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;
@@ -122,6 +125,7 @@ pub const ERANGE: i64 = 34;
 pub const ENAMETOOLONG: i64 = 36;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
+pub const EOPNOTSUPP: i64 = 95;
 
 /// `openat`'s flags, with arm64's values
 /// (`arch/arm64/include/uapi/asm/fcntl.h:23-26`,
@@ -404,11 +408,12 @@ pub fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let ret: u64;
     // SAFETY: `svc #0` enters the kernel, which reads only x8 and x0–x2 for
     // the calls we make, writes only x0, and restores every other register
-    // before it returns (or never returns, for `exit`). It may read the
-    // memory that the arguments point at, so the asm is not `nomem`. It
-    // leaves `sp` alone.
+    // before it returns (or never returns, for `exit`). Only x8 may have
+    // changed: a sleep that a stop has interrupted ends as another call. It may
+    // read the memory that the arguments point at, so the asm is not `nomem`.
+    // It leaves `sp` alone.
     unsafe {
-        asm!("svc #0", in("x8") nr, inout("x0") a0 => ret, in("x1") a1, in("x2") a2, options(nostack));
+        asm!("svc #0", inout("x8") nr => _, inout("x0") a0 => ret, in("x1") a1, in("x2") a2, options(nostack));
     }
     ret as i64
 }
@@ -422,7 +427,7 @@ pub fn syscall6(nr: u64, a: [u64; 6]) -> i64 {
     unsafe {
         asm!(
             "svc #0",
-            in("x8") nr,
+            inout("x8") nr => _,
             inout("x0") a[0] => ret,
             in("x1") a[1],
             in("x2") a[2],
@@ -994,6 +999,24 @@ pub fn ppoll_raw(fds: u64, n: u64, limit: u64, mask: u64) -> i64 {
 pub fn nanosleep(sec: i64, nsec: i64, rem: &mut [i64; 2]) -> i64 {
     let time = [sec, nsec];
     syscall3(NR_NANOSLEEP, time.as_ptr() as u64, rem.as_mut_ptr() as u64, 0)
+}
+
+/// `clock_nanosleep(clock, flags, [sec, nsec], rem)`: 0, or a negative errno. A
+/// `rem` of `None` is NULL.
+pub fn clock_nanosleep(clock: i32, flags: i32, time: [i64; 2], rem: Option<&mut [i64; 2]>) -> i64 {
+    let rem = rem.map_or(0, |rem| rem.as_mut_ptr() as u64);
+    clock_nanosleep_raw(clock, flags, time.as_ptr() as u64, rem)
+}
+
+/// [`clock_nanosleep`] with any addresses, so a program can hand the kernel bad
+/// ones. They must not be those of Rust objects.
+pub fn clock_nanosleep_raw(clock: i32, flags: i32, time: u64, rem: u64) -> i64 {
+    syscall6(NR_CLOCK_NANOSLEEP, [clock as u64, flags as u64, time, rem, 0, 0])
+}
+
+/// `restart_syscall()`, which only the kernel should make.
+pub fn restart_syscall() -> i64 {
+    syscall6(NR_RESTART_SYSCALL, [0; 6])
 }
 
 /// `clock_gettime(clock, &time)`: seconds and nanoseconds, or a negative errno.

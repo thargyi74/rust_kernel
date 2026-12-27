@@ -23,7 +23,7 @@ use crate::kernel::sched::core::sys_sched_yield;
 use crate::kernel::sched::gate;
 use crate::kernel::sched::syscalls::{sys_getcpu, sys_sched_getaffinity, sys_sched_setaffinity};
 use crate::kernel::signal::{
-    sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigsuspend, sys_tkill,
+    sys_kill, sys_restart_syscall, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigsuspend, sys_tkill,
 };
 use crate::kernel::sys::{
     sys_getpgid, sys_getsid, sys_getuid, sys_set_tid_address, sys_setpgid, sys_setsid, sys_sync, sys_umask,
@@ -32,7 +32,7 @@ use crate::kernel::sys::{
 use crate::mm::mmap::{sys_brk, sys_mmap, sys_munmap};
 use crate::pr_info;
 use crate::time::hrtimer::sys_nanosleep;
-use crate::time::posix_timers::{sys_clock_getres, sys_clock_gettime, sys_gettimeofday};
+use crate::time::posix_timers::{sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_gettimeofday};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::syscall::{Syscall, decode};
 use klib::uapi::errno::ENOSYS;
@@ -118,6 +118,8 @@ fn do_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Nanosleep { rqtp, rmtp } => sys_nanosleep(rqtp, rmtp),
         Syscall::ClockGettime { clock, tp } => sys_clock_gettime(clock, tp),
         Syscall::ClockGetres { clock, tp } => sys_clock_getres(clock, tp),
+        Syscall::ClockNanosleep { clock, flags, rqtp, rmtp } => sys_clock_nanosleep(clock, flags, rqtp, rmtp),
+        Syscall::RestartSyscall => sys_restart_syscall(),
         Syscall::Gettimeofday { tv, tz } => sys_gettimeofday(tv, tz),
         Syscall::Setpgid { pid, pgid } => sys_setpgid(pid, pgid),
         Syscall::Getpgid { pid } => sys_getpgid(pid),

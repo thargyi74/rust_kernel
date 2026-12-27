@@ -41,6 +41,12 @@ pub fn ktime_get() -> u64 {
     sched_clock()
 }
 
+/// The time since the boot at which the time of day is `ns`; 0 if that was
+/// before the boot.
+pub fn real_to_monotonic(ns: u64) -> u64 {
+    ns.saturating_sub(REALTIME_OFFSET.load(Relaxed))
+}
+
 /// The time of day: nanoseconds since 1970 (`ktime_get_real`).
 pub fn ktime_get_real() -> u64 {
     ktime_get().saturating_add(REALTIME_OFFSET.load(Relaxed))

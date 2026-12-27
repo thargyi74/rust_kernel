@@ -57,12 +57,16 @@ pub const NR_NANOSLEEP: u64 = 101;
 pub const NR_CLOCK_GETTIME: u64 = 113;
 /// `clock_getres(clock, tp)` (`syscall.tbl:148`).
 pub const NR_CLOCK_GETRES: u64 = 114;
+/// `clock_nanosleep(clock, flags, rqtp, rmtp)` (`syscall.tbl:150`).
+pub const NR_CLOCK_NANOSLEEP: u64 = 115;
 /// `sched_setaffinity(pid, len, mask)` (`syscall.tbl:157`).
 pub const NR_SCHED_SETAFFINITY: u64 = 122;
 /// `sched_getaffinity(pid, len, mask)` (`syscall.tbl:158`).
 pub const NR_SCHED_GETAFFINITY: u64 = 123;
 /// `sched_yield()` (`syscall.tbl:159`).
 pub const NR_SCHED_YIELD: u64 = 124;
+/// `restart_syscall()` (`syscall.tbl:164`).
+pub const NR_RESTART_SYSCALL: u64 = 128;
 /// `kill(pid, sig)` (`syscall.tbl:165`).
 pub const NR_KILL: u64 = 129;
 /// `tkill(pid, sig)` (`syscall.tbl:166`).

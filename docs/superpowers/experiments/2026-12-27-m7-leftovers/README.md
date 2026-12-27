@@ -14,3 +14,4 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 1 | `06-dead-directory-in-use` | Nobody looks whether a directory was removed: new files can be made in it | `cargo xtask scenario boot` fails: `fstest: FAIL step 30`, in the leak self-test, which then panics |
 | 2 | `07-continue-leaves-the-stop` | `SIGCONT` does not remove a stop signal that still waits | `cargo xtask scenario boot-smp` fails: `sigtest: FAIL step 26`, in the leak self-test, which then panics. `boot` fails in the same way: with one CPU the child sees both signals only after the parent has sent them |
 | 2 | `08-orphans-stay-stopped` | An exit does not look at the groups that it orphans | `cargo xtask scenario boot` fails: `sigtest: FAIL step 27`, in the leak self-test, which then panics |
+| 2 | `09-sleep-starts-again` | A sleep that a stop has interrupted starts again with its whole time | `cargo xtask scenario boot` fails: `timetest: FAIL step 6` |

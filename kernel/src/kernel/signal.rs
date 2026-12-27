@@ -10,9 +10,10 @@ use crate::kernel::exit::do_exit;
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_process, wake_up_stopped};
 use crate::kernel::sched::wait::sleep_interruptible;
-use crate::kernel::task::{Pid, Task, TaskState};
+use crate::kernel::task::{Pid, RestartBlock, Task, TaskState};
 use crate::mm::memory::fault_was_oom;
 use crate::mm::mmap::current_mm;
+use crate::time::hrtimer::nanosleep_until;
 use crate::{pr_err, pr_info};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -31,6 +32,7 @@ use klib::uapi::signal::{
     SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR, SI_KERNEL, SI_TKILL, SI_USER, SIG_IGN, SIGBUS, SIGCHLD, SIGCONT, SIGILL,
     SIGKILL, SIGPIPE, SIGSEGV, SIGTRAP, TRAP_BRKPT,
 };
+use klib::uapi::unistd::NR_RESTART_SYSCALL;
 
 /// The size of a signal set, which every `rt_` call must give.
 pub const SIGSET_SIZE: u64 = 8;
@@ -286,9 +288,10 @@ pub fn do_signal() {
 
 /// If the running task leaves an interrupted system call, changes its
 /// registers `regs`: to run the same call again (`x0` as it was, and `pc`
-/// back on the `svc`), or to return `-EINTR`. `handler_flags` are those of
-/// the handler that starts now, if one does. Returns whether it changed
-/// anything.
+/// back on the `svc`), to run `restart_syscall` in its place (with its number
+/// in `x8`, `setup_restart_syscall`), or to return `-EINTR`. `handler_flags`
+/// are those of the handler that starts now, if one does. Returns whether it
+/// changed anything.
 fn finish_syscall(regs: &mut UserRegs, handler_flags: Option<u64>) -> bool {
     let Some(orig_x0) = interrupted_syscall() else { return false };
     match restart(regs.regs[0] as i64, handler_flags) {
@@ -297,8 +300,12 @@ fn finish_syscall(regs: &mut UserRegs, handler_flags: Option<u64>) -> bool {
             regs.regs[0] = orig_x0;
             regs.pc = regs.pc.wrapping_sub(SVC_SIZE);
         }
-        // No call stores what is left yet.
-        Restart::Stored | Restart::Interrupted => regs.regs[0] = -EINTR as u64,
+        Restart::Stored => {
+            regs.regs[0] = orig_x0;
+            regs.regs[8] = NR_RESTART_SYSCALL;
+            regs.pc = regs.pc.wrapping_sub(SVC_SIZE);
+        }
+        Restart::Interrupted => regs.regs[0] = -EINTR as u64,
     }
     true
 }
@@ -356,6 +363,21 @@ fn write_frame(frame: u64, record: u64, info: &SigInfo, context: &SigContext) ->
     copy_to_user(UserPtr(frame), &bytes).is_ok() && copy_to_user(UserPtr(record), &link).is_ok()
 }
 
+/// `restart_syscall()` (`kernel/signal.c:3245-3254`): goes on with the call that
+/// a signal has interrupted. Only the kernel calls it, through
+/// [`finish_syscall`]; a program that does gets `-EINTR`, because nothing is
+/// stored.
+pub fn sys_restart_syscall() -> i64 {
+    let block = core::mem::replace(&mut *current().restart.lock(), RestartBlock::Nothing);
+    match block {
+        RestartBlock::Nothing => -EINTR,
+        RestartBlock::Nanosleep { until, rmtp } => match nanosleep_until(until, rmtp) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+    }
+}
+
 /// `rt_sigsuspend(set, size)` (`kernel/signal.c:4902-4933`): blocks only
 /// `set` and sleeps until a signal comes. The old mask is back when the call
 /// returns: a handler's frame keeps it, or `do_signal` restores it. The call
@@ -395,6 +417,8 @@ pub fn sys_rt_sigreturn() -> i64 {
     };
     set_fp_state(&context.fp);
     current().signal.lock().set_blocked(context.mask);
+    // The handler has ended the call that stored it (`signal.c:1139`).
+    *current().restart.lock() = RestartBlock::Nothing;
     set_user_regs(&UserRegs { regs: context.regs, sp: context.sp, pc: context.pc, pstate: context.pstate });
     context.regs[0] as i64
 }

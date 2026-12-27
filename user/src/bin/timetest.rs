@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The clocks from user space (M7 leftovers plan, Task 1): the time of day,
-//! the clock numbers and their errors, the CPU time, and that no time ever goes
-//! back, on the way from CPU to CPU and in a message from one CPU to another.
+//! The clocks from user space (M7 leftovers plan, Tasks 1 and 6): the time of
+//! day, the clock numbers and their errors, the CPU time, and that no time ever
+//! goes back, on the way from CPU to CPU and in a message from one CPU to
+//! another; then sleeps until a point in time, and sleeps with a stop in the
+//! middle.
 //! Each step prints `timetest: <what> OK`, or `timetest: FAIL step N` and
 //! returns N. With `argv[1] == "quiet"` it prints only failures; with `load` it
-//! says on fd 2 what works, for `loadtest`. With one CPU the last two steps
-//! stay there. No step expects a share of the CPU, so they also hold beside busy
+//! says on fd 2 what works, for `loadtest`. With one CPU steps 3 and 4 stay
+//! there. No step expects a share of the CPU, so they also hold beside busy
 //! programs. Linux counterpart: none (`tools/testing/selftests/timers` has
 //! similar checks).
 #![no_std]
@@ -16,12 +18,17 @@
 #[path = "../sys.rs"]
 mod sys;
 
-use sys::{EFAULT, EINVAL, Line, close, getcpu, patience, read, read_cntvct, write};
+use sys::{
+    EFAULT, EINTR, EINVAL, EOPNOTSUPP, Line, SIGCONT, SIGKILL, SIGSTOP, WNOHANG, WUNTRACED, clock_nanosleep, close,
+    getcpu, kill, patience, read, read_cntvct, stopped_by, write,
+};
 
 /// The clocks (`time.h:49-56`).
 const REALTIME: i32 = 0;
 const MONOTONIC: i32 = 1;
 const PROCESS_CPU: i32 = 2;
+/// For `clock_nanosleep`: until a point in time (`time.h:84`).
+const TIMER_ABSTIME: i32 = 1;
 
 /// 2026-01-02T03:04:05, the date at which the scenarios start (`RTC_BASE` in
 /// `xtask/src/main.rs`). With `cargo xtask run` it is later.
@@ -38,6 +45,11 @@ const READS: u64 = 40_000;
 const READS_PER_CPU: u64 = 100;
 /// Step 4: how often the time goes there and back.
 const ROUNDS: u64 = 2_000;
+/// Steps 6 and 7: how long a child sleeps, and when its parent stops it, in
+/// milliseconds. Under load all of it takes three times as long, because the
+/// parent may be late.
+const SLEEP_MS: u64 = 1_000;
+const BEFORE_STOP_MS: u64 = 200;
 
 fn ok(what: &[u8]) {
     sys::report_ok(b"timetest", what);
@@ -71,6 +83,17 @@ fn run() -> Result<(), u8> {
     ok(b"time does not go back on another CPU");
     check(two_processes(usable), 4)?;
     ok(b"time does not go back in a message");
+    check(sleep_errors() && sleeps_until(REALTIME).is_some() && sleeps_until(MONOTONIC).is_some(), 5)?;
+    check([(REALTIME, TIMER_ABSTIME), (MONOTONIC, TIMER_ABSTIME), (MONOTONIC, 0)].into_iter().all(never_ends), 5)?;
+    check(sys::restart_syscall() == -EINTR, 5)?;
+    ok(b"clock_nanosleep");
+    check(sleeps_across(&[300]) && sleeps_across(&[150, 150]), 6)?;
+    ok(b"a sleep ends on time after a stop");
+    // Longer than the sleep: it ends right after the `SIGCONT`.
+    let after = stop_a_child(&[1_500], |ready| sleep_a_while(ready).is_some_and(|(_, result, _)| result == 0));
+    check(after.is_some_and(|ms| ms < patience(200)), 7)?;
+    check(stop_a_child(&[300], |ready| ends_with_the_rest(ready, 300)).is_some(), 7)?;
+    ok(b"a long stop, and a handler for SIGCONT");
     Ok(())
 }
 
@@ -226,4 +249,139 @@ fn two_processes(usable: u64) -> bool {
     let mut status = -1;
     let reaped = partner > 0 && sys::wait4(partner as i32, &mut status, 0) == partner && status == 0;
     good && ended && reaped && sys::sched_setaffinity(usable) == 0
+}
+
+/// Step 5: which clocks one can sleep on, and in which order the errors come.
+fn sleep_errors() -> bool {
+    let table = (-1..=12).all(|clock| {
+        let nothing = clock_nanosleep(clock, 0, [0, 0], None);
+        let bad_address = sys::clock_nanosleep_raw(clock, 0, UNMAPPED, 0);
+        match clock {
+            0 | 1 | 7 => nothing == 0 && bad_address == -EFAULT,
+            2..=6 => nothing == -EOPNOTSUPP && bad_address == -EOPNOTSUPP,
+            _ => nothing == -EINVAL && bad_address == -EINVAL,
+        }
+    });
+    let bad_times = [[0, NS_PER_SEC as i64], [0, -1], [-1, 0]];
+    let refused = |flags| bad_times.iter().all(|&time| clock_nanosleep(MONOTONIC, flags, time, None) == -EINVAL);
+    table && refused(0) && refused(TIMER_ABSTIME)
+}
+
+/// `ns` as seconds and nanoseconds.
+fn timespec(ns: u64) -> [i64; 2] {
+    [(ns / NS_PER_SEC) as i64, (ns % NS_PER_SEC) as i64]
+}
+
+/// Step 5: a sleep until 30 ms from now ends then, never early and not much too
+/// late. One until a time that is over ends at once.
+fn sleeps_until(clock: i32) -> Option<()> {
+    let start = now(clock)?;
+    let end = start + 30 * NS_PER_MS;
+    let slept = clock_nanosleep(clock, TIMER_ABSTIME, timespec(end), None);
+    let late = now(clock)?.checked_sub(end)?;
+    let over = clock_nanosleep(clock, TIMER_ABSTIME, timespec(start), None);
+    let long_ago = clock_nanosleep(clock, TIMER_ABSTIME, [0, 0], None);
+    let after = now(clock)?.checked_sub(end + late)?;
+    let limit = patience(100) * NS_PER_MS;
+    (slept == 0 && late < limit && over == 0 && long_ago == 0 && after < limit).then_some(())
+}
+
+/// Step 5: a sleep of the largest number of seconds, or until then, does not
+/// end, and `SIGKILL` ends the sleeper.
+fn never_ends((clock, flags): (i32, i32)) -> bool {
+    let child = sys::fork();
+    if child == 0 {
+        clock_nanosleep(clock, flags, [i64::MAX, NS_PER_SEC as i64 - 1], None);
+        sys::exit(1);
+    }
+    if child < 0 {
+        return false;
+    }
+    sleep_ms(50);
+    let mut status = -1;
+    let sleeps = sys::wait4(child as i32, &mut status, WNOHANG) == 0;
+    kill(child as i32, SIGKILL);
+    sleeps && sys::wait4(child as i32, &mut status, 0) == child && status == SIGKILL
+}
+
+fn sleep_ms(ms: u64) {
+    let [sec, nsec] = timespec(ms * NS_PER_MS);
+    sys::nanosleep(sec, nsec, &mut [0; 2]);
+}
+
+/// `ms` milliseconds of steps 6 and 7, or three times that under load.
+fn scaled(ms: u64) -> u64 {
+    if sys::under_load() { 3 * ms } else { ms }
+}
+
+/// Runs `child` in a child process, with the pipe end to which it writes a byte
+/// when it starts. Then stops and continues it, once for each entry of `stops`:
+/// so many milliseconds is it stopped. How many milliseconds after the last
+/// `SIGCONT` it ended; `None` if anything went wrong, or if `child` gave
+/// `false`.
+fn stop_a_child(stops: &[u64], child: impl FnOnce(u32) -> bool) -> Option<u64> {
+    let (from, to) = pipe()?;
+    let pid = sys::fork();
+    if pid == 0 {
+        sys::exit(i32::from(!child(to)));
+    }
+    close(to);
+    let mut good = pid > 0 && read(from, &mut [0; 1]) == 1;
+    close(from);
+    if pid < 0 {
+        return None;
+    }
+    let mut status = -1;
+    let mut continued = read_cntvct();
+    for &ms in stops {
+        sleep_ms(scaled(BEFORE_STOP_MS));
+        good = good && kill(pid as i32, SIGSTOP) == 0;
+        good = good && sys::wait4(pid as i32, &mut status, WUNTRACED) == pid && status == stopped_by(SIGSTOP);
+        if !good {
+            break;
+        }
+        sleep_ms(scaled(ms));
+        continued = read_cntvct();
+        kill(pid as i32, SIGCONT);
+    }
+    if !good {
+        // It may be stopped, or reaped already.
+        kill(pid as i32, SIGKILL);
+    }
+    let ended = sys::wait4(pid as i32, &mut status, 0) == pid && status == 0;
+    (good && ended).then(|| sys::ms_since(continued))
+}
+
+/// In a child: tells the parent, and sleeps for `SLEEP_MS`. How long that took,
+/// what the call gave, and the rest that it wrote; both times in nanoseconds.
+fn sleep_a_while(ready: u32) -> Option<(u64, i64, u64)> {
+    let [sec, nsec] = timespec(scaled(SLEEP_MS) * NS_PER_MS);
+    let mut rest = [0; 2];
+    let start = now(MONOTONIC)?;
+    write(ready, b"r");
+    let result = sys::nanosleep(sec, nsec, &mut rest);
+    let took = now(MONOTONIC)?.checked_sub(start)?;
+    Some((took, result, rest[0] as u64 * NS_PER_SEC + rest[1] as u64))
+}
+
+/// Step 6: a sleep takes as long as without the `stops`.
+fn sleeps_across(stops: &[u64]) -> bool {
+    let whole = scaled(SLEEP_MS) * NS_PER_MS;
+    let on_time = whole..whole + patience(200) * NS_PER_MS;
+    let sleeps = |ready| sleep_a_while(ready).is_some_and(|(took, result, _)| result == 0 && on_time.contains(&took));
+    stop_a_child(stops, sleeps).is_some()
+}
+
+extern "C" fn nothing(_: i32, _: u64, _: u64) {}
+
+/// Step 7, in a child with a handler for `SIGCONT`: the sleep ends with
+/// `-EINTR`. The rest is what was left when the stop came, as in Linux, so the
+/// time of the stop, `stopped` milliseconds, comes on top.
+fn ends_with_the_rest(ready: u32, stopped: u64) -> bool {
+    sys::sigaction(SIGCONT, sys::handler(nothing), 0, 0);
+    let whole = scaled(SLEEP_MS) * NS_PER_MS;
+    let least = whole + scaled(stopped) * NS_PER_MS;
+    let sum = least..least + patience(200) * NS_PER_MS;
+    sleep_a_while(ready)
+        .is_some_and(|(took, result, rest)| result == -EINTR && rest <= whole && sum.contains(&(took + rest)))
 }

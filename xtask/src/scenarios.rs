@@ -459,6 +459,10 @@ const TIMETEST: &[&str] = &[
     "timetest: clock numbers, errors and the CPU time OK",
     "timetest: time does not go back on another CPU OK",
     "timetest: time does not go back in a message OK",
+    // Sleeps (Task 6; Review Focus 4).
+    "timetest: clock_nanosleep OK",
+    "timetest: a sleep ends on time after a stop OK",
+    "timetest: a long stop, and a handler for SIGCONT OK",
     "init: timetest[",
     "] exited with code 0",
 ];

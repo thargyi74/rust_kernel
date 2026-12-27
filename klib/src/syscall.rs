@@ -6,13 +6,13 @@
 //! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
 
 use crate::uapi::unistd::{
-    NR_BRK, NR_CHDIR, NR_CLOCK_GETRES, NR_CLOCK_GETTIME, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP,
-    NR_FCNTL, NR_FSTAT, NR_GETCPU, NR_GETCWD, NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPGID, NR_GETPID,
-    NR_GETPPID, NR_GETSID, NR_GETTIMEOFDAY, NR_GETUID, NR_IOCTL, NR_KILL, NR_LSEEK, NR_MKDIRAT, NR_MMAP, NR_MUNMAP,
-    NR_NANOSLEEP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_READV, NR_REBOOT, NR_RT_SIGACTION,
-    NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_GETAFFINITY, NR_SCHED_SETAFFINITY, NR_SCHED_YIELD,
-    NR_SENDFILE, NR_SETPGID, NR_SETSID, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UMASK, NR_UNAME, NR_UNLINKAT,
-    NR_WAIT4, NR_WRITE, NR_WRITEV,
+    NR_BRK, NR_CHDIR, NR_CLOCK_GETRES, NR_CLOCK_GETTIME, NR_CLOCK_NANOSLEEP, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE,
+    NR_EXIT, NR_EXIT_GROUP, NR_FCNTL, NR_FSTAT, NR_GETCPU, NR_GETCWD, NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID,
+    NR_GETPGID, NR_GETPID, NR_GETPPID, NR_GETSID, NR_GETTIMEOFDAY, NR_GETUID, NR_IOCTL, NR_KILL, NR_LSEEK, NR_MKDIRAT,
+    NR_MMAP, NR_MUNMAP, NR_NANOSLEEP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_READV, NR_REBOOT,
+    NR_RESTART_SYSCALL, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_GETAFFINITY,
+    NR_SCHED_SETAFFINITY, NR_SCHED_YIELD, NR_SENDFILE, NR_SETPGID, NR_SETSID, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL,
+    NR_UMASK, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE, NR_WRITEV,
 };
 
 /// A system call, with each argument in its C type.
@@ -135,6 +135,12 @@ pub enum Syscall {
     /// `clock_getres(const clockid_t which_clock, struct __kernel_timespec
     /// __user *tp)` (`kernel/time/posix-timers.c:1262`).
     ClockGetres { clock: i32, tp: u64 },
+    /// `clock_nanosleep(const clockid_t which_clock, int flags, const struct
+    /// __kernel_timespec __user *rqtp, struct __kernel_timespec __user *rmtp)`
+    /// (`kernel/time/posix-timers.c:1383`).
+    ClockNanosleep { clock: i32, flags: i32, rqtp: u64, rmtp: u64 },
+    /// `restart_syscall(void)` (`kernel/signal.c:3245`).
+    RestartSyscall,
     /// `gettimeofday(struct __kernel_old_timeval __user *tv, struct timezone
     /// __user *tz)` (`kernel/time/time.c:148`).
     Gettimeofday { tv: u64, tz: u64 },
@@ -234,6 +240,10 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_NANOSLEEP => Syscall::Nanosleep { rqtp: args[0], rmtp: args[1] },
         NR_CLOCK_GETTIME => Syscall::ClockGettime { clock: args[0] as i32, tp: args[1] },
         NR_CLOCK_GETRES => Syscall::ClockGetres { clock: args[0] as i32, tp: args[1] },
+        NR_CLOCK_NANOSLEEP => {
+            Syscall::ClockNanosleep { clock: args[0] as i32, flags: args[1] as i32, rqtp: args[2], rmtp: args[3] }
+        }
+        NR_RESTART_SYSCALL => Syscall::RestartSyscall,
         NR_GETTIMEOFDAY => Syscall::Gettimeofday { tv: args[0], tz: args[1] },
         NR_SYNC => Syscall::Sync,
         NR_SET_TID_ADDRESS => Syscall::SetTidAddress { tidptr: args[0] },
@@ -496,6 +506,11 @@ mod tests {
             decode(169, [0x7f_0000_1000, HIGH, 9, 9, 9, 9]),
             Syscall::Gettimeofday { tv: 0x7f_0000_1000, tz: HIGH }
         );
+        assert_eq!(
+            decode(115, [HIGH, HIGH | 1, 0x7f_0000_1000, HIGH, 9, 9]),
+            Syscall::ClockNanosleep { clock: 0, flags: 1, rqtp: 0x7f_0000_1000, rmtp: HIGH }
+        );
+        assert_eq!(decode(128, [9; 6]), Syscall::RestartSyscall);
     }
 
     #[test]

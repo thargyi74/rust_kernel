@@ -15,6 +15,7 @@ use crate::kernel::fork::mm_release;
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::current;
 use crate::kernel::sched::gate;
+use crate::kernel::task::RestartBlock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -100,6 +101,7 @@ fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -
     do_close_on_exec(&me);
     // The handlers' code is gone (`flush_signal_handlers`, `exec.c:1303`).
     me.signal.lock().exec();
+    *me.restart.lock() = RestartBlock::Nothing;
     me.set_comm(kbasename(path));
     drop(me);
     start_thread(entry, sp);
