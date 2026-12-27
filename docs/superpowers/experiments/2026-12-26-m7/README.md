@@ -62,3 +62,10 @@ With patch 02 the report writes over whatever lies below the overflow stacks in 
 - Patch 11: `enqueue of PID 15, which is already queued`.
 - With 06 and 10, CPU 0 could not be stopped. That comes from the test: it holds CPU 0 in the middle of the switch, with interrupts masked.
 - Patch 11 gives a compiler warning (`Elsewhere` is never constructed), because it removes the only place that uses it.
+
+**Result for Part 4 (2026-12-27, commit `c132ca7`, on the test PC, each patch once): the four that must be noticed were noticed.** Before that, on the same commit, all 26 scenarios passed, and `gate` passed 50 times in a row.
+- Patch 10: `vforksmp: FAIL step 1` in round 1, after `every step was right, parent on CPU 0, child on CPU 1; but CPU 0 still had page P: read gave 1`.
+- Patch 11: case 1 passed its 100 rounds. Then `vforksmp: FAIL step 2` in round 1, after `every step was right, child on CPU 1, parent from CPU 0 to CPU 1; but CPU 1 still had page P: read gave 1`.
+- Patch 12: cases 1 and 2 passed. Then `BUG: page table freed while CPU 0 has it loaded`.
+- Patch 14: `PID 8 gives up its address space, but CPU 0 still has a user table loaded`, in the leak self-test, before the first round.
+- **Patch 13, only to look at: `gate` passed.** CPU 0 went on with a page table that was free already, and nothing could be seen, probably because nobody had used those pages again yet. So a pass without the check in `Drop` says nothing about safety. That is the reason for the check.
