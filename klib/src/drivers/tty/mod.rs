@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Terminals. Linux counterpart: `drivers/tty/`.
 
+pub mod jobctrl;
 pub mod n_tty;

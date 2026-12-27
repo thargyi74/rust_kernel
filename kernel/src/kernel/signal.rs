@@ -21,7 +21,7 @@ use foundation::user::UserFault;
 use klib::arch::aarch64::signal::{FRAME_SIZE, SigContext, build_frame, frame_address, parse_frame};
 use klib::process::{INIT_PID, signal_status};
 use klib::signal::{
-    ERESTARTNOHAND, Forced, Restart, SigAction, SigFields, SigInfo, SigSet, SignalState, Taken, restart,
+    ERESTARTNOHAND, Forced, Restart, SigAction, SigFields, SigInfo, SigSet, SignalState, Taken, Wake, restart,
 };
 use klib::uapi::errno::{EFAULT, EINTR, EINVAL, ESRCH};
 use klib::uapi::signal::{
@@ -71,12 +71,12 @@ fn send_group_signal(t: &Arc<Task>, info: SigInfo) {
     send_with(t, info, SignalState::send_to_group);
 }
 
-fn send_with(t: &Arc<Task>, info: SigInfo, send: fn(&mut SignalState, SigInfo) -> bool) {
+fn send_with(t: &Arc<Task>, info: SigInfo, send: fn(&mut SignalState, SigInfo) -> Wake) {
     if t.mm.lock().is_none() {
         return;
     }
     let wake = send(&mut t.signal.lock(), info);
-    if wake {
+    if wake != Wake::No {
         wake_up_process(t);
     }
 }
@@ -180,6 +180,10 @@ pub fn do_signal() {
             drop(me);
             do_exit(signal_status(info.signo));
         }
+        // Nothing stops yet: the signal is taken, and the program goes on.
+        Taken::Stop => {
+            me.signal.lock().take_stop(true);
+        }
         Taken::Handle(info, act) => {
             let started = handle_signal(&me, &info, &act);
             drop(me);
@@ -213,7 +217,8 @@ fn finish_syscall(regs: &mut UserRegs, handler_flags: Option<u64>) -> bool {
             regs.regs[0] = orig_x0;
             regs.pc = regs.pc.wrapping_sub(SVC_SIZE);
         }
-        Restart::Interrupted => regs.regs[0] = -EINTR as u64,
+        // No call stores what is left yet.
+        Restart::Stored | Restart::Interrupted => regs.regs[0] = -EINTR as u64,
     }
     true
 }

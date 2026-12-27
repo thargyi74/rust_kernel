@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::mm::layout::THREAD_SIZE;
 use foundation::mm::user_pt::activate_kernel_table;
 use foundation::uaccess::{UserPtr, put_user_i32};
-use klib::process::{INIT_PID, WaitError, WaitFor, exit_status};
+use klib::process::{Also, INIT_PID, WaitError, WaitFor, Waited, exit_status};
 use klib::signal::ERESTARTSYS;
 use klib::uapi::errno::{ECHILD, EFAULT, EINVAL, ESRCH};
 use klib::uapi::wait::{WNOHANG, WUNTRACED};
@@ -152,13 +152,16 @@ fn do_wait(which: WaitFor, nohang: bool) -> Result<Option<(Pid, u32)>, i64> {
     loop {
         // Before the check, so that an exit after it still wakes us.
         set_current_state(TaskState::Interruptible);
-        let reaped = TASKLIST.lock().reap(me, which);
-        match reaped {
-            Ok(Some(r)) => {
+        let waited = TASKLIST.lock().wait(me, which, Also::default());
+        match waited {
+            Ok(Some(waited)) => {
                 set_current_state(TaskState::Running);
                 // `r` holds the child's `Task`; it goes here, after the
                 // `TASKLIST` guard (dropped above).
-                return Ok(Some((r.pid, r.status)));
+                return Ok(Some(match waited {
+                    Waited::Ended(r) => (r.pid, r.status),
+                    Waited::Changed(pid, status) => (pid, status),
+                }));
             }
             Err(WaitError::NoChild) => {
                 set_current_state(TaskState::Running);

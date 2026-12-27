@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The process tree: who is whose parent, who has exited, and reaping.
-//! Linux counterpart: `kernel/exit.c` — `exit_notify` and
-//! `forget_original_parent` (`:647-789`), `wait_task_zombie` and
-//! `do_wait` (`:1184-1291`, `:1684-1744`) — and the exit-status encoding
-//! (`:1096`); and the process groups and sessions of `kernel/sys.c`
-//! (`:1114-1301`).
+//! The process tree: who is whose parent, who has exited, and what a parent
+//! learns when it waits. Linux counterpart: `kernel/exit.c` — `exit_notify`
+//! and `forget_original_parent` (`:647-789`), orphaned process groups
+//! (`:351-430`), `wait_task_zombie`, `wait_task_stopped`,
+//! `wait_task_continued` and `do_wait` (`:1184-1453`, `:1684-1744`) — and the
+//! exit-status encoding (`:1096`); and the process groups and sessions of
+//! `kernel/sys.c` (`:1114-1301`).
 //!
 //! Each node holds an item (the kernel's task) and its parent's PID; links
 //! are PIDs, so there are no reference cycles (M4 plan, Decision 6). The
@@ -59,6 +60,51 @@ pub struct Reaped<T> {
     pub item: T,
 }
 
+/// A change that a parent may ask for, besides the end of a child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Report {
+    /// This signal stopped the child.
+    Stopped(u8),
+    /// It was stopped, and goes on.
+    Continued,
+}
+
+impl Report {
+    /// The wait status (`include/uapi/linux/wait.h`, and `wait_task_stopped`
+    /// and `wait_task_continued`, `exit.c:1395`, `:1444`).
+    pub fn status(self) -> u32 {
+        match self {
+            Report::Stopped(sig) => (u32::from(sig) << 8) | 0x7f,
+            Report::Continued => 0xffff,
+        }
+    }
+}
+
+/// Which reports a wait asks for (`WUNTRACED` and `WCONTINUED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Also {
+    pub stopped: bool,
+    pub continued: bool,
+}
+
+impl Also {
+    fn wants(self, report: Report) -> bool {
+        match report {
+            Report::Stopped(_) => self.stopped,
+            Report::Continued => self.continued,
+        }
+    }
+}
+
+/// What a wait found.
+#[derive(Debug)]
+pub enum Waited<T> {
+    /// A child has ended, and has left the tree.
+    Ended(Reaped<T>),
+    /// A child stopped or went on: its PID and the wait status.
+    Changed(Pid, u32),
+}
+
 /// What an exit changed: whose child it was (to wake), which children
 /// `init` adopted, and whether one of them had already exited (so `init`
 /// must be woken too, to reap it).
@@ -67,6 +113,10 @@ pub struct ExitNotice {
     pub parent: Pid,
     pub adopted: Vec<Pid>,
     pub init_has_zombie: bool,
+    /// The groups that this exit has orphaned. If a member is stopped, nobody
+    /// can continue it any more. A group may be in here that has no living
+    /// member left.
+    pub orphaned: Vec<Pid>,
 }
 
 struct Node<T> {
@@ -81,6 +131,8 @@ struct Node<T> {
     execed: bool,
     /// The wait status once it has exited: a zombie.
     zombie: Option<u32>,
+    /// What its parent has not heard yet. A zombie has none.
+    report: Option<Report>,
     item: T,
 }
 
@@ -111,7 +163,7 @@ impl<T> ProcessTree<T> {
             Some(p) if p.zombie.is_none() => (p.pgid, p.sid),
             _ => return Err(TreeError::NoParent),
         };
-        self.nodes.insert(pid, Node { parent, pgid, sid, execed: false, zombie: None, item });
+        self.nodes.insert(pid, Node { parent, pgid, sid, execed: false, zombie: None, report: None, item });
         Ok(())
     }
 
@@ -156,6 +208,15 @@ impl<T> ProcessTree<T> {
     /// group are in one session.
     pub fn group_in_session(&self, pgid: Pid, sid: Pid) -> bool {
         self.nodes.values().any(|n| n.pgid == pgid && n.sid == sid)
+    }
+
+    /// Whether nobody could continue a stopped member of group `pgid`: no
+    /// living member has a parent in another group of the same session, or that
+    /// parent is `init` (`will_become_orphaned_pgrp`, `exit.c:359-379`).
+    pub fn is_orphaned(&self, pgid: Pid) -> bool {
+        !self.nodes.values().filter(|n| n.pgid == pgid && n.zombie.is_none() && n.parent != INIT_PID).any(|n| {
+            self.nodes.get(&n.parent).is_some_and(|parent| parent.pgid != pgid && parent.sid == n.sid)
+        })
     }
 
     /// `pid` runs a new program, so its parent may not move it to another
@@ -218,6 +279,15 @@ impl<T> ProcessTree<T> {
         Ok(())
     }
 
+    /// `pid` stopped or goes on: what its parent has not heard yet, in place
+    /// of an older report. `None`: there is nothing to say any more, because
+    /// `pid` will die. A zombie keeps only its end.
+    pub fn set_report(&mut self, pid: Pid, report: Option<Report>) {
+        if let Some(n) = self.nodes.get_mut(&pid).filter(|n| n.zombie.is_none()) {
+            n.report = report;
+        }
+    }
+
     /// `pid` exits with wait status `status` (`exit_notify`): its children
     /// go to `init` (`forget_original_parent`), and it stays in the tree as
     /// a zombie until its parent reaps it.
@@ -230,6 +300,14 @@ impl<T> ProcessTree<T> {
             return Err(TreeError::AlreadyZombie);
         }
         let parent = node.parent;
+        // Only its own group and those of its children can lose the parent that
+        // kept them from being orphaned (`kill_orphaned_pgrp`,
+        // `exit.c:407-430`).
+        let children = self.nodes.values().filter(|n| n.parent == pid).map(|n| n.pgid);
+        let mut orphaned: Vec<Pid> = children.chain([node.pgid]).collect();
+        orphaned.sort_unstable();
+        orphaned.dedup();
+        orphaned.retain(|&pgid| !self.is_orphaned(pgid));
         let mut adopted = Vec::new();
         let mut init_has_zombie = false;
         for (&child, n) in self.nodes.iter_mut().filter(|(_, n)| n.parent == pid) {
@@ -238,9 +316,10 @@ impl<T> ProcessTree<T> {
             init_has_zombie |= n.zombie.is_some();
         }
         if let Some(n) = self.nodes.get_mut(&pid) {
-            n.zombie = Some(status);
+            (n.zombie, n.report) = (Some(status), None);
         }
-        Ok(ExitNotice { parent, adopted, init_has_zombie })
+        orphaned.retain(|&pgid| self.is_orphaned(pgid));
+        Ok(ExitNotice { parent, adopted, init_has_zombie, orphaned })
     }
 
     /// The wait status of `pid`, if it is a zombie.
@@ -257,30 +336,38 @@ impl<T> ProcessTree<T> {
         self.nodes.remove(&pid).map(|n| n.item)
     }
 
-    /// Reaps one exited child of `parent` that `which` matches, the lowest
-    /// PID first (`do_wait` → `wait_task_zombie`), and removes it.
-    /// `Ok(None)`: some child matches, but none has exited yet.
-    pub fn reap(&mut self, parent: Pid, which: WaitFor) -> Result<Option<Reaped<T>>, WaitError> {
-        let matches = |pid: Pid, n: &Node<T>| match which {
-            WaitFor::Any => true,
-            WaitFor::Pid(p) => p == pid,
-            WaitFor::Group(pgid) => n.pgid == pgid,
-        };
+    /// Looks once at each child of `parent` that `which` matches, the lowest
+    /// PID first (`do_wait` → `wait_consider_task`, `exit.c:1455-1565`). The
+    /// first one that has something to say counts: a child that has exited is
+    /// removed, and a report that `also` asks for is given once. `Ok(None)`:
+    /// some child matches, but none has anything to say yet.
+    pub fn wait(&mut self, parent: Pid, which: WaitFor, also: Also) -> Result<Option<Waited<T>>, WaitError> {
         let mut any = false;
-        let mut zombie = None;
-        for (&pid, n) in self.nodes.iter().filter(|&(&pid, n)| n.parent == parent && matches(pid, n)) {
+        let mut ended = None;
+        for (&pid, n) in self.nodes.iter_mut().filter(|(_, n)| n.parent == parent) {
+            let matches = match which {
+                WaitFor::Any => true,
+                WaitFor::Pid(p) => p == pid,
+                WaitFor::Group(pgid) => n.pgid == pgid,
+            };
+            if !matches {
+                continue;
+            }
             any = true;
             if let Some(status) = n.zombie {
-                zombie = Some((pid, status));
+                ended = Some((pid, status));
                 break;
+            }
+            if let Some(report) = n.report.take_if(|report| also.wants(*report)) {
+                return Ok(Some(Waited::Changed(pid, report.status())));
             }
         }
         if !any {
             return Err(WaitError::NoChild);
         }
-        let Some((pid, status)) = zombie else { return Ok(None) };
-        let node = self.nodes.remove(&pid).map(|n| n.item);
-        Ok(node.map(|item| Reaped { pid, status, item }))
+        let Some((pid, status)) = ended else { return Ok(None) };
+        let node = self.nodes.remove(&pid);
+        Ok(node.map(|n| Waited::Ended(Reaped { pid, status, item: n.item })))
     }
 }
 
@@ -310,6 +397,23 @@ mod tests {
         t
     }
 
+    /// `wait` for children that have ended, and for nothing else.
+    fn reap<T>(t: &mut ProcessTree<T>, parent: Pid, which: WaitFor) -> Result<Option<Reaped<T>>, WaitError> {
+        let waited = t.wait(parent, which, Also::default())?;
+        Ok(waited.map(|w| match w {
+            Waited::Ended(r) => r,
+            Waited::Changed(pid, status) => panic!("PID {pid} has not ended: {status:#x}"),
+        }))
+    }
+
+    /// The PID and the status that `wait` gives for any child of `parent`.
+    fn waited(t: &mut ProcessTree<&'static str>, parent: Pid, stopped: bool, continued: bool) -> Option<(Pid, u32)> {
+        t.wait(parent, WaitFor::Any, Also { stopped, continued }).unwrap().map(|w| match w {
+            Waited::Ended(r) => (r.pid, r.status),
+            Waited::Changed(pid, status) => (pid, status),
+        })
+    }
+
     #[test]
     fn insert_checks_the_pid_and_the_parent() {
         let mut t = tree();
@@ -326,7 +430,7 @@ mod tests {
         let mut t = tree();
         t.exit(2, 0).unwrap();
         assert_eq!(t.iter().copied().collect::<Vec<_>>(), ["init", "a", "b", "c", "d"]);
-        t.reap(1, WaitFor::Pid(2)).unwrap();
+        reap(&mut t, 1, WaitFor::Pid(2)).unwrap();
         assert_eq!(t.iter().copied().collect::<Vec<_>>(), ["init", "b", "c", "d"]);
     }
 
@@ -335,9 +439,9 @@ mod tests {
         let mut t = tree();
         t.exit(3, exit_status(5)).unwrap();
         t.exit(2, exit_status(3)).unwrap();
-        let r = t.reap(1, WaitFor::Any).unwrap().unwrap();
+        let r = reap(&mut t, 1, WaitFor::Any).unwrap().unwrap();
         assert_eq!((r.pid, r.status), (2, 0x300));
-        let r = t.reap(1, WaitFor::Any).unwrap().unwrap();
+        let r = reap(&mut t, 1, WaitFor::Any).unwrap().unwrap();
         assert_eq!((r.pid, r.status), (3, 0x500));
     }
 
@@ -352,21 +456,21 @@ mod tests {
         // Gone: nobody can reap it a second time.
         assert_eq!(t.get(2), None);
         assert_eq!(t.reap_self(2), None);
-        assert_eq!(t.reap(1, WaitFor::Pid(2)).err(), Some(WaitError::NoChild));
+        assert_eq!(reap(&mut t, 1, WaitFor::Pid(2)).err(), Some(WaitError::NoChild));
     }
 
     #[test]
     fn reap_of_a_running_child_is_none() {
         let mut t = tree();
-        assert!(t.reap(1, WaitFor::Any).unwrap().is_none());
-        assert!(t.reap(1, WaitFor::Pid(2)).unwrap().is_none());
+        assert!(reap(&mut t, 1, WaitFor::Any).unwrap().is_none());
+        assert!(reap(&mut t, 1, WaitFor::Pid(2)).unwrap().is_none());
     }
 
     #[test]
     fn no_children_is_nochild() {
         let mut t = tree();
-        assert_eq!(t.reap(2, WaitFor::Any).err(), Some(WaitError::NoChild));
-        assert_eq!(t.reap(7, WaitFor::Any).err(), Some(WaitError::NoChild));
+        assert_eq!(reap(&mut t, 2, WaitFor::Any).err(), Some(WaitError::NoChild));
+        assert_eq!(reap(&mut t, 7, WaitFor::Any).err(), Some(WaitError::NoChild));
     }
 
     #[test]
@@ -374,9 +478,9 @@ mod tests {
         let mut t = tree();
         t.exit(5, 0).unwrap();
         // 5 is a zombie, but 4's child, not 1's.
-        assert_eq!(t.reap(1, WaitFor::Pid(5)).err(), Some(WaitError::NoChild));
-        assert_eq!(t.reap(1, WaitFor::Pid(99)).err(), Some(WaitError::NoChild));
-        assert_eq!(t.reap(4, WaitFor::Pid(5)).unwrap().map(|r| r.pid), Some(5));
+        assert_eq!(reap(&mut t, 1, WaitFor::Pid(5)).err(), Some(WaitError::NoChild));
+        assert_eq!(reap(&mut t, 1, WaitFor::Pid(99)).err(), Some(WaitError::NoChild));
+        assert_eq!(reap(&mut t, 4, WaitFor::Pid(5)).unwrap().map(|r| r.pid), Some(5));
     }
 
     #[test]
@@ -390,7 +494,7 @@ mod tests {
         t.exit(5, exit_status(7)).unwrap();
         let n = t.exit(4, exit_status(9)).unwrap();
         assert_eq!((n.parent, n.adopted, n.init_has_zombie), (1, vec![5], true));
-        let r = t.reap(1, WaitFor::Pid(5)).unwrap().unwrap();
+        let r = reap(&mut t, 1, WaitFor::Pid(5)).unwrap().unwrap();
         assert_eq!((r.pid, r.status, r.item), (5, 0x700, "d"));
     }
 
@@ -406,7 +510,7 @@ mod tests {
     fn reap_removes_the_node_and_returns_the_item() {
         let mut t = tree();
         t.exit(3, exit_status(5)).unwrap();
-        let r = t.reap(1, WaitFor::Pid(3)).unwrap().unwrap();
+        let r = reap(&mut t, 1, WaitFor::Pid(3)).unwrap().unwrap();
         assert_eq!((r.pid, r.status, r.item), (3, 0x500, "b"));
         assert_eq!(t.get(3), None);
         assert_eq!(t.parent(3), None);
@@ -416,8 +520,8 @@ mod tests {
     fn double_reap_is_nochild() {
         let mut t = tree();
         t.exit(3, 0).unwrap();
-        assert!(t.reap(1, WaitFor::Pid(3)).unwrap().is_some());
-        assert_eq!(t.reap(1, WaitFor::Pid(3)).err(), Some(WaitError::NoChild));
+        assert!(reap(&mut t, 1, WaitFor::Pid(3)).unwrap().is_some());
+        assert_eq!(reap(&mut t, 1, WaitFor::Pid(3)).err(), Some(WaitError::NoChild));
     }
 
     #[test]
@@ -461,7 +565,7 @@ mod tests {
         // A zombie still counts, until it is reaped.
         t.exit(5, 0).unwrap();
         assert_eq!(t.setsid(4), Err(-EPERM));
-        t.reap(4, WaitFor::Any).unwrap();
+        reap(&mut t, 4, WaitFor::Any).unwrap();
         assert_eq!(t.setsid(4), Ok(4));
         assert_eq!(t.setsid(42), Err(-ESRCH));
     }
@@ -524,13 +628,123 @@ mod tests {
         t.setpgid(1, 3, 0).unwrap();
         t.setpgid(1, 4, 3).unwrap();
         t.exit(2, 0).unwrap();
-        assert!(t.reap(1, WaitFor::Group(3)).unwrap().is_none(), "2 has ended, but is in another group");
+        assert!(reap(&mut t, 1, WaitFor::Group(3)).unwrap().is_none(), "2 has ended, but is in another group");
         t.exit(4, exit_status(4)).unwrap();
-        assert_eq!(t.reap(1, WaitFor::Group(3)).unwrap().map(|r| (r.pid, r.status)), Some((4, 0x400)));
+        assert_eq!(reap(&mut t, 1, WaitFor::Group(3)).unwrap().map(|r| (r.pid, r.status)), Some((4, 0x400)));
         t.exit(3, 0).unwrap();
-        assert_eq!(t.reap(1, WaitFor::Group(3)).unwrap().map(|r| r.pid), Some(3));
-        assert_eq!(t.reap(1, WaitFor::Group(3)).err(), Some(WaitError::NoChild));
-        assert_eq!(t.reap(1, WaitFor::Group(0)).unwrap().map(|r| r.pid), Some(2));
+        assert_eq!(reap(&mut t, 1, WaitFor::Group(3)).unwrap().map(|r| r.pid), Some(3));
+        assert_eq!(reap(&mut t, 1, WaitFor::Group(3)).err(), Some(WaitError::NoChild));
+        assert_eq!(reap(&mut t, 1, WaitFor::Group(0)).unwrap().map(|r| r.pid), Some(2));
+    }
+
+    #[test]
+    fn wait_reports_once() {
+        let mut t = tree();
+        t.set_report(3, Some(Report::Stopped(20)));
+        assert_eq!(waited(&mut t, 1, false, false), None);
+        assert_eq!(waited(&mut t, 1, false, true), None);
+        assert_eq!(waited(&mut t, 1, true, false), Some((3, 0x147f)));
+        assert_eq!(waited(&mut t, 1, true, true), None, "only once");
+
+        t.set_report(3, Some(Report::Continued));
+        assert_eq!(waited(&mut t, 1, true, false), None);
+        assert_eq!(waited(&mut t, 1, false, true), Some((3, 0xffff)));
+        assert_eq!(waited(&mut t, 1, true, true), None);
+
+        // The newest one counts, and `None` takes it back.
+        t.set_report(3, Some(Report::Stopped(19)));
+        t.set_report(3, Some(Report::Continued));
+        assert_eq!(waited(&mut t, 1, true, false), None);
+        t.set_report(3, None);
+        assert_eq!(waited(&mut t, 1, true, true), None);
+
+        // Only the parent hears of it, and only for a child that matches.
+        t.set_report(5, Some(Report::Stopped(19)));
+        assert_eq!(waited(&mut t, 1, true, true), None);
+        let also = Also { stopped: true, continued: true };
+        assert!(t.wait(4, WaitFor::Pid(3), also).is_err());
+        assert_eq!(waited(&mut t, 4, true, true), Some((5, 0x137f)));
+        t.set_report(42, Some(Report::Continued));
+    }
+
+    #[test]
+    fn an_ended_child_has_no_report() {
+        let mut t = tree();
+        t.set_report(2, Some(Report::Stopped(19)));
+        t.exit(2, signal_status(9)).unwrap();
+        t.set_report(2, Some(Report::Continued));
+        assert_eq!(waited(&mut t, 1, true, true), Some((2, 9)));
+        assert_eq!(waited(&mut t, 1, true, true), None);
+        // The lowest PID comes first, whatever it has to say.
+        t.exit(4, 0).unwrap();
+        t.set_report(3, Some(Report::Stopped(19)));
+        assert_eq!(waited(&mut t, 1, true, true), Some((3, 0x137f)));
+        assert_eq!(waited(&mut t, 1, true, true), Some((4, 0)));
+    }
+
+    /// 1 (init) leads a session, and so does the shell 10, its child. The shell
+    /// has the job 20, with 21 in it, and 22 below 21.
+    fn jobs() -> ProcessTree<&'static str> {
+        let mut t = ProcessTree::new();
+        t.insert(1, 0, "init").unwrap();
+        t.setsid(1).unwrap();
+        t.insert(10, 1, "sh").unwrap();
+        t.setsid(10).unwrap();
+        t.insert(20, 10, "job").unwrap();
+        t.setpgid(10, 20, 0).unwrap();
+        t.insert(21, 10, "job").unwrap();
+        t.setpgid(10, 21, 20).unwrap();
+        t.insert(22, 21, "job").unwrap();
+        t
+    }
+
+    #[test]
+    fn orphaned_groups() {
+        let mut t = jobs();
+        assert!(t.is_orphaned(1), "init's own group");
+        assert!(t.is_orphaned(10), "a child of init");
+        assert!(!t.is_orphaned(20), "the shell can continue it");
+        assert!(t.is_orphaned(42), "nobody");
+        // One living member whose parent is the shell is enough.
+        t.exit(20, 0).unwrap();
+        assert!(!t.is_orphaned(20));
+        t.exit(21, 0).unwrap();
+        assert!(t.is_orphaned(20), "init has adopted 22");
+
+        let mut t = jobs();
+        t.exit(10, 0).unwrap();
+        assert!(t.is_orphaned(20), "the shell is a zombie");
+
+        // A parent in another session does not count, nor does one in the
+        // group itself.
+        let mut t = jobs();
+        t.insert(23, 22, "d").unwrap();
+        t.setsid(23).unwrap();
+        assert!(t.is_orphaned(23));
+        t.insert(24, 23, "e").unwrap();
+        assert!(t.is_orphaned(23));
+        assert_eq!(t.setpgid(24, 0, 0), Ok(()));
+        assert!(!t.is_orphaned(24));
+    }
+
+    #[test]
+    fn exit_names_the_groups_it_orphans() {
+        let none: [Pid; 0] = [];
+        let mut t = jobs();
+        assert_eq!(t.exit(20, 0).unwrap().orphaned, none, "21 still has the shell");
+        assert_eq!(t.exit(10, 0).unwrap().orphaned, [20], "but not the shell's own, orphaned before");
+        assert_eq!(t.exit(21, 0).unwrap().orphaned, none, "orphaned before");
+
+        // The last member with a parent outside.
+        let mut t = jobs();
+        t.exit(20, 0).unwrap();
+        assert_eq!(t.exit(21, 0).unwrap().orphaned, [20]);
+
+        // Two jobs at once.
+        let mut t = jobs();
+        t.insert(30, 10, "job").unwrap();
+        t.setpgid(10, 30, 0).unwrap();
+        assert_eq!(t.exit(10, 0).unwrap().orphaned, [20, 30]);
     }
 
     #[test]

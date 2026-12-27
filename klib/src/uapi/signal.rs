@@ -61,7 +61,7 @@ pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
 pub const SA_RESETHAND: u64 = 0x8000_0000;
 
-// `si_code` (`siginfo.h:174-280`).
+// `si_code` (`siginfo.h:174-284`).
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_TKILL: i32 = -6;
@@ -72,6 +72,8 @@ pub const BUS_ADRALN: i32 = 1;
 pub const TRAP_BRKPT: i32 = 1;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
 
 /// The name of a signal, for messages. Real-time signals have none.
 pub fn signal_name(sig: u8) -> &'static str {

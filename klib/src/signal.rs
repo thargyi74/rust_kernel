@@ -23,6 +23,9 @@ pub const ERESTARTSYS: i64 = 512;
 pub const ERESTARTNOINTR: i64 = 513;
 /// Run the call again only if no handler runs.
 pub const ERESTARTNOHAND: i64 = 514;
+/// If no handler runs, go on with `restart_syscall` (`errno.h:18`): the call
+/// has stored what is left to do.
+pub const ERESTART_RESTARTBLOCK: i64 = 516;
 
 /// A set of signals: signal `n` is bit `n - 1` (Linux `sigset_t`). A number
 /// outside `1..=64` is in no set.
@@ -35,6 +38,10 @@ impl SigSet {
     /// The two that no program can block, catch or ignore
     /// (`SIG_KERNEL_ONLY_MASK`, `include/linux/signal.h:419`).
     pub const KERNEL_ONLY: SigSet = SigSet::of(SIGKILL).union(SigSet::of(SIGSTOP));
+    /// The ones that stop a process (`SIG_KERNEL_STOP_MASK`,
+    /// `include/linux/signal.h:422`).
+    const STOP: SigSet =
+        SigSet::of(SIGSTOP).union(SigSet::of(SIGTSTP)).union(SigSet::of(SIGTTIN)).union(SigSet::of(SIGTTOU));
     /// The ones a fault sends. They are taken first (`SYNCHRONOUS_MASK`,
     /// `kernel/signal.c:181-183`).
     const SYNCHRONOUS: SigSet = SigSet::of(SIGSEGV)
@@ -113,12 +120,11 @@ impl SigAction {
         b
     }
 
-    /// Whether this action does nothing with `sig`. A default "stop" does
-    /// nothing either (M6 plan, Decision 8).
+    /// Whether this action does nothing with `sig`.
     fn ignores(&self, sig: u8) -> bool {
         match self.handler {
             SIG_IGN => true,
-            SIG_DFL => default_action(sig) != DefaultAction::Terminate,
+            SIG_DFL => default_action(sig) == DefaultAction::Ignore,
             _ => false,
         }
     }
@@ -132,7 +138,7 @@ pub enum SigFields {
     Kill { pid: u32, uid: u32 },
     /// A fault at `addr`.
     Fault { addr: u64 },
-    /// `SIGCHLD`: a child ended.
+    /// `SIGCHLD`: a child ended, stopped or went on.
     Chld { pid: u32, uid: u32, status: i32 },
 }
 
@@ -170,11 +176,27 @@ pub enum Forced {
     Fatal,
 }
 
+/// Whom the sender of a signal must wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    No,
+    /// The process, if it sleeps. A stopped one stays stopped.
+    Sleeper,
+    /// The process, whether it sleeps or is stopped: it must die.
+    Killed,
+    /// The process, whether it sleeps or is stopped: it was stopped, and goes
+    /// on. Its parent may want to know.
+    Continued,
+}
+
 /// What `SignalState::take` found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Taken {
     None,
     Kill(SigInfo),
+    /// A signal that stops the process. It still waits:
+    /// [`take_stop`](SignalState::take_stop) decides.
+    Stop,
     Handle(SigInfo, SigAction),
 }
 
@@ -193,6 +215,9 @@ pub struct SignalState {
     /// The blocked signals that the whole process group got since the last
     /// `fork` began (Linux `struct multiprocess_signals`).
     group: SigSet,
+    /// The signal that stopped the process, until it goes on
+    /// (`SIGNAL_STOP_STOPPED`).
+    stopped: Option<u8>,
     /// PID 1: a signal with the default action does nothing
     /// (`SIGNAL_UNKILLABLE`).
     unkillable: bool,
@@ -208,6 +233,7 @@ impl SignalState {
             blocked: SigSet::EMPTY,
             saved: None,
             group: SigSet::EMPTY,
+            stopped: None,
             unkillable,
         }
     }
@@ -258,27 +284,44 @@ impl SignalState {
     }
 
     /// Send a signal (`prepare_signal` and `__send_signal_locked`,
-    /// `kernel/signal.c:877-942`, `:1061-1180`). Returns whether the target
-    /// must be woken. A blocked signal is always kept, because its action
-    /// may change before it is unblocked. The caller has checked the number;
-    /// one that is no signal does nothing.
-    pub fn send(&mut self, info: SigInfo) -> bool {
+    /// `kernel/signal.c:877-942`, `:1061-1180`). Returns whom to wake. A
+    /// blocked signal is always kept, because its action may change before it
+    /// is unblocked. The caller has checked the number; one that is no signal
+    /// does nothing.
+    ///
+    /// A stop and a continue never wait together: each removes the other.
+    /// `SIGCONT` continues a stopped process even if it is blocked or ignored.
+    /// For a stop signal, `SIGCONT` and `SIGKILL` the caller holds the process
+    /// tree's lock (M7 leftovers plan, Decision 6).
+    pub fn send(&mut self, info: SigInfo) -> Wake {
         let sig = info.signo;
         if SigSet::of(sig).is_empty() {
-            return false;
+            return Wake::No;
         }
+        self.pending = self.pending.minus(cancelled_by(sig));
+        let continued = sig == SIGCONT && self.stopped.take().is_some();
         let blocked = self.blocked.has(sig);
-        if !blocked && self.dropped(sig) {
-            return false;
+        let kept = blocked || !self.dropped(sig);
+        if kept {
+            self.queue(info);
         }
-        self.queue(info);
-        !blocked
+        if continued {
+            Wake::Continued
+        } else if blocked || !kept {
+            Wake::No
+        } else if sig == SIGKILL {
+            self.stopped = None;
+            Wake::Killed
+        } else {
+            Wake::Sleeper
+        }
     }
 
     /// As [`send`](Self::send), for a signal to a whole process group or to all
     /// processes: a child that is being made right now must get it too
     /// (`__send_signal_locked`, `kernel/signal.c:1162-1175`).
-    pub fn send_to_group(&mut self, info: SigInfo) -> bool {
+    pub fn send_to_group(&mut self, info: SigInfo) -> Wake {
+        self.group = self.group.minus(cancelled_by(info.signo));
         if self.blocked.has(info.signo) {
             self.group.add(info.signo);
         }
@@ -331,7 +374,8 @@ impl SignalState {
     fn fatal(&self) -> Option<u8> {
         let mut open = self.pending.minus(self.blocked);
         while let Some(sig) = open.first() {
-            if self.actions[sig as usize - 1].handler == SIG_DFL && !self.dropped(sig) {
+            let default = self.actions[sig as usize - 1].handler == SIG_DFL && !self.dropped(sig);
+            if default && default_action(sig) == DefaultAction::Terminate {
                 return Some(sig);
             }
             open.del(sig);
@@ -350,9 +394,10 @@ impl SignalState {
     /// (`:1006-1031`).
     pub fn take(&mut self) -> Taken {
         loop {
-            let open = self.pending.minus(self.blocked);
-            let synchronous = SigSet(open.0 & SigSet::SYNCHRONOUS.0);
-            let Some(sig) = self.fatal().or(synchronous.first()).or(open.first()) else { return Taken::None };
+            let Some(sig) = self.next_signal() else { return Taken::None };
+            if self.stops(sig) {
+                return Taken::Stop;
+            }
             self.pending.del(sig);
             if self.dropped(sig) {
                 continue;
@@ -368,6 +413,41 @@ impl SignalState {
             }
             return Taken::Handle(info, old);
         }
+    }
+
+    /// The signal that `take` looks at next.
+    fn next_signal(&self) -> Option<u8> {
+        let open = self.pending.minus(self.blocked);
+        let synchronous = SigSet(open.0 & SigSet::SYNCHRONOUS.0);
+        self.fatal().or(synchronous.first()).or(open.first())
+    }
+
+    /// Whether `sig` would stop the process if it were taken now.
+    fn stops(&self, sig: u8) -> bool {
+        SigSet::STOP.has(sig) && self.actions[sig as usize - 1].handler == SIG_DFL && !self.dropped(sig)
+    }
+
+    /// After [`Taken::Stop`]: takes the stop signal, and returns it if the
+    /// process stops now. The caller has taken the process tree's lock in
+    /// between, so this looks again: a `SIGCONT` may have removed the signal,
+    /// or a deadly one has come. With the lock held, no `SIGCONT` comes until
+    /// the caller has stopped the process.
+    ///
+    /// Nobody could continue a process of an `orphaned` group, so there only
+    /// `SIGSTOP` stops (`kernel/signal.c:3041-3073`).
+    pub fn take_stop(&mut self, orphaned: bool) -> Option<u8> {
+        let sig = self.next_signal().filter(|&sig| self.stops(sig))?;
+        self.pending.del(sig);
+        if orphaned && sig != SIGSTOP {
+            return None;
+        }
+        self.stopped = Some(sig);
+        self.stopped
+    }
+
+    /// The signal that stopped the process, if it is stopped.
+    pub fn stopped(&self) -> Option<u8> {
+        self.stopped
     }
 
     /// The handler `act` of `sig` starts: block the signal itself and
@@ -442,6 +522,18 @@ impl SignalState {
     }
 }
 
+/// The waiting signals that `sig` removes when it is sent: a stop and a
+/// continue cancel each other (`prepare_signal`, `kernel/signal.c:890-908`).
+fn cancelled_by(sig: u8) -> SigSet {
+    if sig == SIGCONT {
+        SigSet::STOP
+    } else if SigSet::STOP.has(sig) {
+        SigSet::of(SIGCONT)
+    } else {
+        SigSet::EMPTY
+    }
+}
+
 /// What an interrupted system call does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Restart {
@@ -449,6 +541,8 @@ pub enum Restart {
     No,
     /// Run the same call again.
     Again,
+    /// Run `restart_syscall` in its place: the call has stored what is left.
+    Stored,
     /// Return `-EINTR`.
     Interrupted,
 }
@@ -461,6 +555,8 @@ pub fn restart(ret: i64, handler_flags: Option<u64>) -> Restart {
         Some(ERESTARTSYS) => handler_flags.is_none_or(|flags| flags & SA_RESTART != 0),
         Some(ERESTARTNOINTR) => true,
         Some(ERESTARTNOHAND) => handler_flags.is_none(),
+        Some(ERESTART_RESTARTBLOCK) if handler_flags.is_none() => return Restart::Stored,
+        Some(ERESTART_RESTARTBLOCK) => false,
         _ => return Restart::No,
     };
     if again { Restart::Again } else { Restart::Interrupted }
@@ -515,7 +611,7 @@ mod tests {
             assert_eq!(SigSet::of(sig), SigSet::EMPTY);
             assert!(!SigSet::ALL.has(sig));
             let mut s = SignalState::new(false);
-            assert!(!s.send(from(sig, 5)));
+            assert_eq!(s.send(from(sig, 5)), Wake::No);
             assert!(!s.pending());
         }
     }
@@ -547,16 +643,15 @@ mod tests {
     #[test]
     fn ignored_is_dropped_blocked_is_kept() {
         let mut s = SignalState::new(false);
-        // Ignored by default: SIGCHLD. "Stop" does nothing either (Decision 8).
-        for sig in [SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
-            assert!(!s.send(from(sig, 5)), "signal {sig}");
+        for sig in [SIGCHLD, SIGCONT, SIGURG, SIGWINCH] {
+            assert_eq!(s.send(from(sig, 5)), Wake::No, "signal {sig}");
             assert!(!s.pending());
             assert_eq!(s.take(), Taken::None);
         }
         // Blocked and ignored: kept, because the action may change.
         s.set_blocked(set(&[SIGUSR1]));
         s.action(SIGUSR1, Some(IGN)).unwrap();
-        assert!(!s.send(from(SIGUSR1, 5)));
+        assert_eq!(s.send(from(SIGUSR1, 5)), Wake::No);
         assert!(!s.pending());
         s.action(SIGUSR1, Some(h(0))).unwrap();
         s.set_blocked(SigSet::EMPTY);
@@ -566,8 +661,8 @@ mod tests {
         // Still ignored when it is unblocked: the deadly one comes first, and
         // then `take` skips and forgets it.
         s.set_blocked(set(&[SIGCHLD, SIGPWR]));
-        assert!(!s.send(from(SIGCHLD, 5)));
-        assert!(!s.send(from(SIGPWR, 5)));
+        assert_eq!(s.send(from(SIGCHLD, 5)), Wake::No);
+        assert_eq!(s.send(from(SIGPWR, 5)), Wake::No);
         s.set_blocked(SigSet::EMPTY);
         assert_eq!(s.take(), Taken::Kill(from(SIGPWR, 5)));
         assert_eq!(s.take(), Taken::None);
@@ -578,7 +673,7 @@ mod tests {
     fn a_second_send_keeps_the_first_info() {
         let mut s = SignalState::new(false);
         s.action(SIGUSR1, Some(h(0))).unwrap();
-        assert!(s.send(from(SIGUSR1, 5)));
+        assert_eq!(s.send(from(SIGUSR1, 5)), Wake::Sleeper);
         s.send(from(SIGUSR1, 6));
         assert_eq!(s.take(), Taken::Handle(from(SIGUSR1, 5), h(0)));
         assert_eq!(s.take(), Taken::None);
@@ -589,7 +684,7 @@ mod tests {
         let mut s = SignalState::new(false);
         for sig in [15, 10, 11, 64, 31, 5] {
             s.action(sig, Some(h(0))).unwrap();
-            assert!(s.send(from(sig, 5)));
+            assert_eq!(s.send(from(sig, 5)), Wake::Sleeper);
         }
         let mut order = Vec::new();
         while let Taken::Handle(info, _) = s.take() {
@@ -607,7 +702,7 @@ mod tests {
         s.action(SIGINT, Some(blocks_all)).unwrap();
         s.action(SIGSEGV, Some(blocks_all)).unwrap();
         for sig in [SIGINT, SIGSEGV, SIGTERM] {
-            assert!(s.send(from(sig, 5)));
+            assert_eq!(s.send(from(sig, 5)), Wake::Sleeper);
         }
         assert!(s.fatal_pending());
         assert_eq!(s.take(), Taken::Kill(from(SIGTERM, 5)));
@@ -616,24 +711,24 @@ mod tests {
     #[test]
     fn init_is_protected_until_forced() {
         let mut s = SignalState::new(true);
-        assert!(!s.send(from(SIGKILL, 5)));
-        assert!(!s.send(from(SIGTERM, 5)));
+        assert_eq!(s.send(from(SIGKILL, 5)), Wake::No);
+        assert_eq!(s.send(from(SIGTERM, 5)), Wake::No);
         assert!(!s.pending());
         // A handler makes the signal arrive.
         s.action(SIGUSR1, Some(h(0))).unwrap();
-        assert!(s.send(from(SIGUSR1, 5)));
+        assert_eq!(s.send(from(SIGUSR1, 5)), Wake::Sleeper);
         assert_eq!(s.take(), Taken::Handle(from(SIGUSR1, 5), h(0)));
         // One that was blocked while it was sent is dropped when it is taken
         // (`signal.c:3037-3039`), and is never "fatal" before that.
         s.set_blocked(set(&[SIGTERM]));
-        assert!(!s.send(from(SIGTERM, 5)));
+        assert_eq!(s.send(from(SIGTERM, 5)), Wake::No);
         s.set_blocked(SigSet::EMPTY);
         assert!(!s.fatal_pending());
         assert_eq!(s.take(), Taken::None);
         assert!(!s.pending());
 
         assert_eq!(s.force(fault(SIGSEGV)), Forced::Fatal);
-        assert!(s.send(from(SIGKILL, 5)), "a forced signal ends the protection");
+        assert_eq!(s.send(from(SIGKILL, 5)), Wake::Killed, "a forced signal ends the protection");
     }
 
     #[test]
@@ -642,7 +737,7 @@ mod tests {
         s.action(SIGSEGV, Some(h(0))).unwrap();
         assert_eq!(s.force(fault(SIGSEGV)), Forced::Queued);
         assert_eq!(s.take(), Taken::Handle(fault(SIGSEGV), h(0)));
-        assert!(!s.send(from(SIGKILL, 5)), "a caught fault keeps init's protection");
+        assert_eq!(s.send(from(SIGKILL, 5)), Wake::No, "a caught fault keeps init's protection");
 
         s.set_blocked(set(&[SIGSEGV, SIGUSR1]));
         assert_eq!(s.force(fault(SIGSEGV)), Forced::Fatal);
@@ -672,7 +767,7 @@ mod tests {
         s.set_blocked(SigSet::EMPTY);
         assert!(s.fatal_pending());
         let mut s = SignalState::new(false);
-        assert!(s.send(from(SIGKILL, 5)));
+        assert_eq!(s.send(from(SIGKILL, 5)), Wake::Killed);
         assert!(s.fatal_pending());
         assert_eq!(s.take(), Taken::Kill(from(SIGKILL, 5)));
     }
@@ -795,14 +890,14 @@ mod tests {
         assert_eq!(c.blocked(), set(&[SIGTERM]), "no saved mask");
         c.set_blocked(SigSet::EMPTY);
         assert!(!c.pending(), "nothing pending");
-        assert!(c.send(from(SIGKILL, 5)), "not unkillable");
+        assert_eq!(c.send(from(SIGKILL, 5)), Wake::Killed, "not unkillable");
 
         s.restore_mask();
         s.exec();
         assert_eq!(s.action(SIGUSR1, None), Ok(SigAction::DEFAULT));
         assert_eq!(s.action(SIGUSR2, None), Ok(IGN), "ignored stays, without its flags and mask");
         assert_eq!(s.blocked(), set(&[SIGTERM, SIGHUP]));
-        assert!(!s.send(from(SIGKILL, 5)), "init stays protected");
+        assert_eq!(s.send(from(SIGKILL, 5)), Wake::No, "init stays protected");
         s.action(SIGTERM, Some(h(0))).unwrap();
         s.set_blocked(SigSet::EMPTY);
         assert_eq!(s.take(), Taken::Handle(from(SIGTERM, 5), h(0)), "still pending");
@@ -815,15 +910,15 @@ mod tests {
         let mut s = SignalState::new(false);
         s.set_blocked(set(&[SIGINT, SIGQUIT, SIGTERM, SIGUSR1]));
         // Before the fork.
-        assert!(!s.send_to_group(from(SIGUSR1, 5)));
-        assert!(!s.send_to_group(from(SIGQUIT, 5)));
+        assert_eq!(s.send_to_group(from(SIGUSR1, 5)), Wake::No);
+        assert_eq!(s.send_to_group(from(SIGQUIT, 5)), Wake::No);
         s.fork_starts();
         let mut c = s.fork_copy();
         // During the fork; SIGQUIT waits already.
-        assert!(!s.send_to_group(from(SIGINT, 5)));
-        assert!(!s.send_to_group(from(SIGQUIT, 5)));
+        assert_eq!(s.send_to_group(from(SIGINT, 5)), Wake::No);
+        assert_eq!(s.send_to_group(from(SIGQUIT, 5)), Wake::No);
         // Only for the parent.
-        assert!(!s.send(from(SIGTERM, 5)));
+        assert_eq!(s.send(from(SIGTERM, 5)), Wake::No);
         assert_eq!(s.missed_by_child(), set(&[SIGINT, SIGQUIT]));
 
         c.receive_missed(s.missed_by_child());
@@ -840,8 +935,171 @@ mod tests {
         s.fork_starts();
         assert_eq!(s.missed_by_child(), SigSet::EMPTY, "each fork starts anew");
         // Not blocked: it ends this try, so the child need not get it.
-        assert!(s.send_to_group(from(SIGINT, 5)) && s.pending());
+        assert_eq!(s.send_to_group(from(SIGINT, 5)), Wake::Sleeper);
+        assert!(s.pending());
         assert_eq!(s.missed_by_child(), SigSet::EMPTY);
+    }
+
+    /// A process that stopped because of `sig`.
+    fn stopped_by(sig: u8) -> SignalState {
+        let mut s = SignalState::new(false);
+        assert_eq!(s.send(from(sig, 5)), Wake::Sleeper);
+        assert_eq!(s.take(), Taken::Stop);
+        assert_eq!(s.take_stop(false), Some(sig));
+        assert_eq!((s.stopped(), s.pending()), (Some(sig), false));
+        s
+    }
+
+    #[test]
+    fn a_stop_and_a_continue_cancel_each_other() {
+        for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+            let mut s = SignalState::new(false);
+            s.send(from(stop, 5));
+            assert!(s.pending());
+            assert_eq!(s.send(from(SIGCONT, 5)), Wake::No, "nothing was stopped yet");
+            assert!(!s.pending());
+            assert_eq!(s.take(), Taken::None);
+
+            s.action(SIGCONT, Some(h(0))).unwrap();
+            assert_eq!(s.send(from(SIGCONT, 5)), Wake::Sleeper);
+            assert_eq!(s.send(from(stop, 6)), Wake::Sleeper);
+            assert_eq!(s.take(), Taken::Stop);
+            assert_eq!(s.take_stop(false), Some(stop));
+            assert_eq!(s.take(), Taken::None, "the SIGCONT is gone");
+        }
+        // Other signals are not touched.
+        let mut s = SignalState::new(false);
+        s.set_blocked(set(&[SIGTERM, SIGTSTP, SIGCONT]));
+        for sig in [SIGTERM, SIGTSTP, SIGCONT] {
+            s.send(from(sig, 5));
+        }
+        s.set_blocked(SigSet::EMPTY);
+        assert_eq!(s.take(), Taken::Kill(from(SIGTERM, 5)));
+        assert_eq!(s.take(), Taken::None);
+    }
+
+    /// The same for the signals that a child gets from its parent's `fork`.
+    #[test]
+    fn a_child_never_gets_a_stop_and_a_continue() {
+        let mut s = SignalState::new(false);
+        s.set_blocked(set(&[SIGTSTP, SIGTTIN, SIGCONT]));
+        s.send_to_group(from(SIGTSTP, 5));
+        s.send_to_group(from(SIGTTIN, 5));
+        assert_eq!(s.missed_by_child(), set(&[SIGTSTP, SIGTTIN]));
+        s.send_to_group(from(SIGCONT, 5));
+        assert_eq!(s.missed_by_child(), set(&[SIGCONT]));
+        s.send_to_group(from(SIGTSTP, 5));
+        assert_eq!(s.missed_by_child(), set(&[SIGTSTP]));
+    }
+
+    #[test]
+    fn continue_works_when_blocked_or_ignored() {
+        let mut s = stopped_by(SIGTSTP);
+        s.set_blocked(set(&[SIGCONT]));
+        assert_eq!(s.send(from(SIGCONT, 5)), Wake::Continued);
+        assert_eq!((s.stopped(), s.pending()), (None, false));
+        s.action(SIGCONT, Some(h(0))).unwrap();
+        s.set_blocked(SigSet::EMPTY);
+        assert_eq!(s.take(), Taken::Handle(from(SIGCONT, 5), h(0)), "it has waited");
+
+        for act in [SigAction::DEFAULT, IGN] {
+            let mut s = stopped_by(SIGSTOP);
+            s.action(SIGCONT, Some(act)).unwrap();
+            assert_eq!(s.send(from(SIGCONT, 5)), Wake::Continued);
+            assert_eq!((s.stopped(), s.pending()), (None, false));
+            assert_eq!(s.send(from(SIGCONT, 5)), Wake::No, "it runs already");
+        }
+
+        let mut s = stopped_by(SIGTTIN);
+        s.action(SIGCONT, Some(h(0))).unwrap();
+        assert_eq!(s.send(from(SIGCONT, 5)), Wake::Continued);
+        assert_eq!(s.take(), Taken::Handle(from(SIGCONT, 5), h(0)));
+    }
+
+    #[test]
+    fn kill_reaches_a_stopped_process() {
+        let mut s = stopped_by(SIGSTOP);
+        assert_eq!(s.send(from(SIGTERM, 5)), Wake::Sleeper);
+        assert_eq!(s.send(from(SIGTSTP, 5)), Wake::Sleeper);
+        assert_eq!(s.stopped(), Some(SIGSTOP), "they wait");
+        assert_eq!(s.send(from(SIGKILL, 5)), Wake::Killed);
+        assert_eq!(s.stopped(), None);
+        assert_eq!(s.take(), Taken::Kill(from(SIGKILL, 5)));
+        assert_eq!(SignalState::new(false).send(from(SIGKILL, 5)), Wake::Killed, "it may sleep");
+    }
+
+    #[test]
+    fn take_stop_looks_again() {
+        let mut s = SignalState::new(false);
+        s.send(from(SIGTSTP, 5));
+        assert_eq!(s.take(), Taken::Stop);
+        assert!(s.pending(), "it still waits");
+        s.send(from(SIGCONT, 5));
+        assert_eq!((s.take_stop(false), s.stopped()), (None, None));
+
+        // A deadly signal comes first, before and after `take`.
+        s.send(from(SIGTSTP, 5));
+        assert_eq!(s.take(), Taken::Stop);
+        s.send(from(SIGTERM, 5));
+        assert_eq!((s.take_stop(false), s.stopped()), (None, None));
+        assert_eq!(s.take(), Taken::Kill(from(SIGTERM, 5)));
+
+        // So does a handler with a lower number; the stop is not lost.
+        let mut s = SignalState::new(false);
+        s.action(SIGUSR1, Some(h(0))).unwrap();
+        s.send(from(SIGTSTP, 5));
+        s.send(from(SIGUSR1, 5));
+        assert_eq!(s.take_stop(false), None);
+        assert_eq!(s.take(), Taken::Handle(from(SIGUSR1, 5), h(0)));
+        assert_eq!(s.take_stop(false), Some(SIGTSTP));
+    }
+
+    #[test]
+    fn an_orphan_stops_only_for_sigstop() {
+        for stop in [SIGTSTP, SIGTTIN, SIGTTOU] {
+            let mut s = SignalState::new(false);
+            s.send(from(stop, 5));
+            assert_eq!((s.take_stop(true), s.stopped(), s.pending()), (None, None, false), "signal {stop}");
+        }
+        let mut s = SignalState::new(false);
+        s.send(from(SIGSTOP, 5));
+        assert_eq!((s.take_stop(true), s.stopped()), (Some(SIGSTOP), Some(SIGSTOP)));
+    }
+
+    #[test]
+    fn pid_1_never_stops() {
+        let mut s = SignalState::new(true);
+        for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+            assert_eq!(s.send(from(stop, 5)), Wake::No);
+            assert!(!s.pending());
+        }
+        // Not either if it waited while it was blocked.
+        s.set_blocked(set(&[SIGTSTP]));
+        s.send(from(SIGTSTP, 5));
+        s.set_blocked(SigSet::EMPTY);
+        assert_eq!((s.take_stop(false), s.take()), (None, Taken::None));
+        assert!(!s.pending());
+    }
+
+    #[test]
+    fn a_handler_for_sigtstp_runs() {
+        let mut s = SignalState::new(false);
+        s.action(SIGTSTP, Some(h(0))).unwrap();
+        assert_eq!(s.send(from(SIGTSTP, 5)), Wake::Sleeper);
+        assert_eq!(s.take_stop(false), None);
+        assert_eq!(s.take(), Taken::Handle(from(SIGTSTP, 5), h(0)));
+        s.action(SIGTSTP, Some(IGN)).unwrap();
+        assert_eq!(s.send(from(SIGTSTP, 5)), Wake::No);
+        assert_eq!(s.stopped(), None);
+    }
+
+    #[test]
+    fn restart_codes() {
+        assert_eq!(restart(-ERESTART_RESTARTBLOCK, None), Restart::Stored);
+        for flags in [0, SA_RESTART, SA_RESTART | SA_SIGINFO] {
+            assert_eq!(restart(-ERESTART_RESTARTBLOCK, Some(flags)), Restart::Interrupted);
+        }
+        assert_eq!(-ERESTART_RESTARTBLOCK, -516);
     }
 
     #[test]
@@ -851,8 +1109,6 @@ mod tests {
             (-ERESTARTSYS, Again, Interrupted, Again),
             (-ERESTARTNOINTR, Again, Again, Again),
             (-ERESTARTNOHAND, Again, Interrupted, Interrupted),
-            // `ERESTART_RESTARTBLOCK` is not used (Decision 9).
-            (-516, No, No, No),
             (-4, No, No, No),
             (0, No, No, No),
             (7, No, No, No),
