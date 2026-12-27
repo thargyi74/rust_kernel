@@ -92,6 +92,14 @@ const BUSYBOX_SCRIPT: &[Step] = &[
     // The day at which the machine starts (`RTC_BASE`).
     Step { wait: "~ # ", send: b"date +%Y/%m/%d\r" },
     wait("2026/01/02"),
+    Step { wait: "~ # ", send: b"mkdir -p /tmp/x/y && echo ma\"\"de\r" },
+    wait("made"),
+    Step { wait: "~ # ", send: b"rmdir /tmp/x/y /tmp/x && echo go\"\"ne\r" },
+    wait("gone"),
+    // The second shell is a child, and a new program.
+    Step { wait: "~ # ", send: b"umask; (umask 77; sh -c umask)\r" },
+    wait("0022"),
+    wait("0077"),
     Step { wait: "~ # ", send: b"cd /e''tc; pwd; /bin/busybox uname -m\r" },
     wait("/etc"),
     wait("aarch64"),
@@ -325,6 +333,11 @@ const BOOT_PROGRAMS: &[&str] = &[
     "fstest: readv OK",
     "fstest: sendfile OK",
     "fstest: sendfile in two directions at once OK",
+    // Directories (its Task 3).
+    "fstest: mkdir and rmdir OK",
+    "fstest: a removed directory leads nowhere OK",
+    "fstest: 64 directories, then -ENOSPC OK",
+    "fstest: umask OK",
     "init: fstest[",
     "] exited with code 0",
     // Pipes (Review Focus 2 and 3).
@@ -1492,7 +1505,10 @@ mod tests {
     /// the echo would match it.
     #[test]
     fn busybox_answers_are_not_in_the_typing() {
-        let first = ["hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "2026/01/02", "aarch64", "slept", "w=0"];
+        let first = [
+            "hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "2026/01/02", "made", "gone", "0022", "0077",
+            "aarch64", "slept", "w=0",
+        ];
         let second = ["linked", "half^C", "st=130", "go", "^\\", "st=131", "p=0"];
         let busy = ["spin-ready", "^C", "st=130"];
         let scripts = [(BUSYBOX_SCRIPT, &first[..]), (CTRL_C_SCRIPT, &second[..]), (CTRL_C_BUSY, &busy[..])];

@@ -81,6 +81,7 @@ Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 **What M6 left over (M7)**
 - Clocks: the time of day, from the machine's clock chip, the time since the boot, and the CPU time of a program. No time ever goes back when a program changes its CPU. Without a clock chip, the time of day starts in 1970.
 - Files: `lseek`, `readv`, and `sendfile`, which copies inside the kernel. A `sendfile` that waits for a full pipe never keeps another program from the file.
+- Directories: `mkdir` and `rmdir` in `/tmp`, at most 64 at once, and `umask`. A program can stay in a directory that is removed, but there it finds and makes nothing.
 
 Known limits of the several CPUs:
 - GICv2 has 8 CPU interfaces, so there are 8 CPUs at most.
@@ -97,8 +98,9 @@ Known limits of the several CPUs:
 | 24 | `dup3` | |
 | 25 | `fcntl` | |
 | 29 | `ioctl` | The terminal's settings, session and front group |
-| 35 | `unlinkat` | Files in `/tmp`; no `AT_REMOVEDIR` yet |
-| 56 | `openat` | `O_CREAT` only in `/tmp`; unknown flags give `-EINVAL` |
+| 34 | `mkdirat` | Only in `/tmp` and below |
+| 35 | `unlinkat` | Files and empty directories in `/tmp` and below |
+| 56 | `openat` | `O_CREAT` only in `/tmp` and below; unknown flags give `-EINVAL` |
 | 57 | `close` | |
 | 59 | `pipe2` | `O_CLOEXEC` and `O_NONBLOCK` |
 | 61 | `getdents64` | |
@@ -120,6 +122,7 @@ Known limits of the several CPUs:
 | 142 | `reboot` | |
 | 154–157 | `setpgid`, `getpgid`, `getsid`, `setsid` | |
 | 160 | `uname` | |
+| 166 | `umask` | |
 | 168 | `getcpu` | |
 | 169 | `gettimeofday` | The time zone is always UTC |
 | 172, 173 | `getpid`, `getppid` | |
@@ -146,7 +149,7 @@ Any other number gives `-ENOSYS`, and the kernel prints its name once. Busybox a
 ## Known limits
 
 - **QEMU only.** Real hardware needs more work first. For example, new executable pages need an instruction-cache sync, which QEMU does not show.
-- **Files live only in memory,** and programs can write only in `/tmp`. There are no signals yet, and no console input.
+- **Files live only in memory,** and programs can write only in `/tmp` and below.
 - **No users or permissions yet.** Any process may call `reboot`.
 - **`fork` copies every page in use** (no copy-on-write), and each switch of address space flushes the TLB (no ASIDs).
 - This is a learning project. Don't use it for real work.
@@ -383,7 +386,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `fault`: reads kernel memory (`fault kernel`), or overflows its 64 KiB stack (`fault stack`); each is killed by SIGSEGV.
 - `undef`: runs an undefined instruction and is killed by SIGILL.
 - `forktest`: `fork`, `wait4`, `getpid`, `getppid`, `execve` and their errors, an orphan adopted by `init`, and a child that preempts its spinning parent.
-- `fstest`: `openat`, `read`, `readv`, `lseek`, `sendfile`, `close`, `dup3`, `unlinkat` and their errors, the 64-fd limit, what `fork` and `execve` do with fds, and scratch files in `/tmp` with their limits.
+- `fstest`: `openat`, `read`, `readv`, `lseek`, `sendfile`, `close`, `dup3`, `mkdirat`, `unlinkat`, `umask` and their errors, the 64-fd limit, what `fork` and `execve` do with fds, and scratch files and directories in `/tmp` with their limits.
 - `pipetest`: `pipe2`, blocking and nonblocking pipes, end of file, `-EPIPE`, atomic writes, `readv` and `sendfile` with a pipe, and M5's exit test: it runs `cat /etc/message` with its output on a pipe and checks every byte.
 - `cat`: copies files to its standard output. `init` does not run it; `fstest` and `pipetest` exec it, also to see which fds `execve` closed.
 - `fptest`: each process keeps its own FP/SIMD registers.

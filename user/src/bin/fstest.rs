@@ -4,8 +4,9 @@
 //! files in `/tmp` with `unlinkat` (M5 plan, Tasks 8-10); `newfstatat`,
 //! `getdents64`, `chdir` and `getcwd` (M6 plan, Task 13); `fcntl`, `O_APPEND`,
 //! `writev` and the small calls (Task 14); hard links and `/dev/null`
-//! (Task 18); `lseek`, `readv` and `sendfile` (M7 leftovers plan, Task 2).
-//! Each step prints `fstest: <what> OK`, or `fstest: FAIL step N`
+//! (Task 18); `lseek`, `readv` and `sendfile` (M7 leftovers plan, Task 2);
+//! `mkdirat`, `unlinkat` with `AT_REMOVEDIR`, and `umask` (its Task 3). Each
+//! step prints `fstest: <what> OK`, or `fstest: FAIL step N`
 //! and returns N. With `argv[1] == "quiet"` it prints only failures; with
 //! `load` it says on fd 2 what works, for `loadtest`. It must
 //! start with only fds 0-2 open, and nobody else may use `/tmp` meanwhile.
@@ -20,8 +21,9 @@
 mod sys;
 
 use sys::{
-    AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EBADF, EEXIST, EFAULT,
-    EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOSPC, ENOSYS, ENOTDIR, ENXIO, ERANGE, ESPIPE,
+    AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EBADF, EBUSY, EEXIST,
+    EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY, ENXIO,
+    ERANGE, ESPIPE,
     F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, Line, MESSAGE_LEN, O_APPEND, O_CLOEXEC,
     O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOCTTY, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR,
     SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET, Stat, fcntl, lseek, message_byte, piece, piece_mut, readv, sendfile,
@@ -96,7 +98,11 @@ fn run() -> Result<(), u8> {
     links_and_null()?;
     seeking()?;
     several_pieces()?;
-    sending()
+    sending()?;
+    directories()?;
+    removed_directory()?;
+    directory_limit()?;
+    file_mask()
 }
 
 /// Steps 1-4. They leave fd 3 inside the message and fd 4 at its end.
@@ -279,7 +285,8 @@ fn fd_numbers() -> Result<(), u8> {
 const TMP_A: &[u8] = b"/tmp/a\0";
 const SCRATCH: &[u8] = b"scratch\n";
 
-/// `openat(path, flags, mode 0o777)`, where `path` ends in a NUL.
+/// `openat(path, flags, mode 0o777)`, where `path` ends in a NUL. The new file
+/// has mode 0644: it never gets an execute bit, and the mask is 022.
 fn create(path: &[u8], flags: u32) -> i64 {
     sys::openat(AT_FDCWD, path, flags | O_CREAT, 0o777)
 }
@@ -322,7 +329,7 @@ fn scratch_files() -> Result<(), u8> {
     check(create(b"/tmp/.\0", O_RDWR) == -EISDIR && create(b"/tmp/.\0", O_EXCL) == -EEXIST, 15)?;
     check(create(b"/tmp/new/\0", O_RDWR) == -EISDIR && create(b"/tmp\0", O_RDONLY) == -EISDIR, 15)?;
     check(unlink(b"/tmp/.\0") == -EISDIR && unlink(b"/tmp/\0") == -EISDIR, 15)?;
-    check(sys::unlinkat(AT_FDCWD, TMP_A, AT_REMOVEDIR) == -EINVAL, 15)?;
+    check(sys::unlinkat(AT_FDCWD, TMP_A, AT_REMOVEDIR) == -ENOTDIR, 15)?;
     check(unlink(b"/tmp/nope\0") == -ENOENT && unlink(b"/tmp/nope/\0") == -ENOENT, 15)?;
     check(unlink(b"/tmp/a/\0") == -ENOTDIR && unlink(TMP_A) == 0, 15)?;
     ok(b"the boot files cannot be changed");
@@ -421,7 +428,7 @@ fn file_information() -> Result<(), u8> {
     // A new file has a number of its own, and no name after `unlinkat`.
     check(create(TMP_A, O_EXCL | O_WRONLY) == 3 && sys::write(3, SCRATCH) == 8, 19)?;
     let new = sys::fstat(3).map_err(|_| 19)?;
-    check(new.size == 8 && new.nlink == 1 && new.mode == 0o100_666, 19)?;
+    check(new.size == 8 && new.nlink == 1 && new.mode == 0o100_644, 19)?;
     check([message.ino, console.ino, tmp.ino].iter().all(|&ino| ino != new.ino && ino != 0), 19)?;
     check(message.ino != console.ino && stat(TMP_A) == Ok(new), 19)?;
     check(unlink(TMP_A) == 0 && sys::fstat(3).is_ok_and(|gone| gone.nlink == 0 && gone.ino == new.ino), 19)?;
@@ -887,4 +894,151 @@ fn ends_well(pid: i64, start: u64) -> bool {
         }
     }
     false
+}
+
+const DIR_D: &[u8] = b"/tmp/d\0";
+const DIR_E: &[u8] = b"/tmp/d/e\0";
+
+/// `mkdirat(path, mode 0o777)`, where `path` ends in a NUL.
+fn mkdir(path: &[u8]) -> i64 {
+    sys::mkdirat(AT_FDCWD, path, 0o777)
+}
+
+fn rmdir(path: &[u8]) -> i64 {
+    sys::unlinkat(AT_FDCWD, path, AT_REMOVEDIR)
+}
+
+/// Whether `path` is a directory with the rights `mode` and `nlink` links.
+fn is_dir(path: &[u8], mode: u32, nlink: u32) -> bool {
+    stat(path).is_ok_and(|dir| dir.mode == (0o040_000 | mode) && dir.nlink == nlink)
+}
+
+/// Step 30. It ends in `/`, with only fds 0-2 open and nothing in `/tmp`.
+fn directories() -> Result<(), u8> {
+    check(mkdir(DIR_D) == 0 && is_dir(DIR_D, 0o755, 2) && is_dir(b"/tmp\0", 0o1777, 3), 30)?;
+    // Of the bits above the rights, only the sticky one counts.
+    check(sys::mkdirat(AT_FDCWD, b"/tmp/d/e/\0", 0o7700) == 0, 30)?;
+    check(is_dir(DIR_E, 0o1700, 2) && is_dir(DIR_D, 0o755, 3) && is_dir(b"/tmp\0", 0o1777, 3), 30)?;
+    for path in [DIR_D, MESSAGE, b"/\0", b"/tmp/.\0", b"/tmp/d/..\0"] {
+        check(mkdir(path) == -EEXIST, 30)?;
+    }
+    check(mkdir(b"/new\0") == -EACCES && mkdir(b"/etc/new\0") == -EACCES, 30)?;
+    check(mkdir(b"/tmp/nope/x\0") == -ENOENT && mkdir(b"/init/x\0") == -ENOTDIR && mkdir(b"\0") == -ENOENT, 30)?;
+
+    check(rmdir(DIR_D) == -ENOTEMPTY && rmdir(b"/tmp/d/..\0") == -ENOTEMPTY, 30)?;
+    check(rmdir(b"/tmp/d/.\0") == -EINVAL && rmdir(b"/\0") == -EBUSY && rmdir(b"/tmp/nope\0") == -ENOENT, 30)?;
+    check(rmdir(b"/tmp\0") == -EACCES && rmdir(b"/etc\0") == -EACCES, 30)?;
+    check(unlink(DIR_D) == -EISDIR && unlink(b"/tmp/d/\0") == -EISDIR, 30)?;
+    check(sys::unlinkat(AT_FDCWD, DIR_E, AT_REMOVEDIR | 1) == -EINVAL, 30)?;
+
+    // A file in it.
+    check(create(b"/tmp/d/f\0", O_EXCL | O_RDWR) == 3 && sys::close(3) == 0, 30)?;
+    check(opens(b"/tmp/d/e/../f\0", O_RDONLY) && rmdir(b"/tmp/d/f\0") == -ENOTDIR, 30)?;
+    check(unlink(b"/tmp/d/f\0") == 0, 30)?;
+
+    let tmp = stat(b"/tmp\0").map_err(|_| 30)?.ino;
+    let mut one = [0u8; 24];
+    check(open(DIR_D, O_DIRECTORY) == 3 && next_entry(3, &mut one).is_some_and(|e| e.name == b"."), 30)?;
+    check(next_entry(3, &mut one).is_some_and(|e| e.name == b".." && e.ino == tmp), 30)?;
+    check(next_entry(3, &mut one).is_some_and(|e| e.name == b"e" && e.kind == 4), 30)?;
+    check(sys::getdents64(3, &mut one) == 0 && sys::close(3) == 0, 30)?;
+
+    // Inside a directory that is removed, while its parent is still there. A
+    // new one with the same name is another one.
+    check(sys::chdir(DIR_E) == 0 && cwd_is(DIR_E) && rmdir(DIR_E) == 0 && mkdir(DIR_E) == 0, 30)?;
+    check(sys::getcwd(&mut [0; 16]) == -ENOENT && mkdir(b"x\0") == -ENOENT, 30)?;
+    check(sys::chdir(b"..\0") == 0 && cwd_is(DIR_D) && sys::chdir(b"/\0") == 0, 30)?;
+    check(rmdir(b"/tmp/d/e/\0") == 0 && rmdir(DIR_D) == 0 && is_dir(b"/tmp\0", 0o1777, 2), 30)?;
+    ok(b"mkdir and rmdir");
+    Ok(())
+}
+
+/// Step 30 as well: a child is in `/tmp/d/e` while this program removes both
+/// directories. It ends with only fds 0-2 open and nothing in `/tmp`.
+fn removed_directory() -> Result<(), u8> {
+    let (mut ready, mut gone) = ([0; 2], [0; 2]);
+    check(mkdir(DIR_D) == 0 && mkdir(DIR_E) == 0, 30)?;
+    check(sys::pipe2(&mut ready, 0) == 0 && ready == [3, 4], 30)?;
+    check(sys::pipe2(&mut gone, 0) == 0 && gone == [5, 6], 30)?;
+    let child = sys::fork();
+    if child == 0 {
+        sys::exit(stay_inside());
+    }
+    // So a child that ends too early ends the read.
+    check(child > 0 && sys::close(4) == 0, 30)?;
+    let inside = sys::read(3, &mut [0; 1]) == 1;
+    let removed = rmdir(DIR_E) == 0 && rmdir(DIR_D) == 0;
+    let told = sys::write(6, b"g") == 1;
+    let mut status = -1;
+    let ended = sys::wait4(child as i32, &mut status, 0) == child && status == 0;
+    check(inside && removed && told && ended, 30)?;
+    check([3, 5, 6].into_iter().all(|fd| sys::close(fd) == 0), 30)?;
+    ok(b"a removed directory leads nowhere");
+    Ok(())
+}
+
+/// The child of [`removed_directory`]. Its exit code says what is wrong.
+fn stay_inside() -> i32 {
+    let mut buf = [0u8; 100];
+    let inside = sys::chdir(DIR_E) == 0 && cwd_is(DIR_E) && open(b".\0", O_DIRECTORY) == 7;
+    if !inside || sys::write(4, b"r") != 1 || sys::read(5, &mut buf[..1]) != 1 {
+        return 1;
+    }
+    if sys::getcwd(&mut buf) != -ENOENT {
+        return 2;
+    }
+    if create(b"x\0", O_RDWR) != -ENOENT || mkdir(b"y\0") != -ENOENT {
+        return 3;
+    }
+    if sys::getdents64(7, &mut buf) != -ENOENT {
+        return 4;
+    }
+    // Its parent is gone too, and the root is not its parent.
+    if stat(b"..\0") != Err(-ENOENT) || sys::chdir(b"..\0") != -ENOENT || open(b"../init\0", O_RDONLY) != -ENOENT {
+        return 5;
+    }
+    if !stat(b".\0").is_ok_and(|dir| dir.nlink == 0) || !sys::fstat(7).is_ok_and(|dir| dir.nlink == 0) {
+        return 6;
+    }
+    if sys::chdir(b"/\0") == 0 && cwd_is(b"/\0") { 0 } else { 7 }
+}
+
+/// The path of directory `n`, below 100: `/tmp/n00` to `/tmp/n99`.
+fn dir_path(n: u8) -> [u8; 9] {
+    let mut path = *b"/tmp/n00\0";
+    path[6] += n / 10;
+    path[7] += n % 10;
+    path
+}
+
+/// Step 31. It ends with only fds 0-2 open and nothing in `/tmp`.
+fn directory_limit() -> Result<(), u8> {
+    for n in 0..64 {
+        check(mkdir(&dir_path(n)) == 0, 31)?;
+    }
+    check(mkdir(&dir_path(64)) == -ENOSPC && mkdir(&dir_path(63)) == -EEXIST, 31)?;
+    // A removed directory counts until its last fd is closed.
+    check(open(&dir_path(0), O_DIRECTORY) == 3 && rmdir(&dir_path(0)) == 0, 31)?;
+    check(mkdir(&dir_path(64)) == -ENOSPC && sys::close(3) == 0 && mkdir(&dir_path(64)) == 0, 31)?;
+    for n in 1..65 {
+        check(rmdir(&dir_path(n)) == 0, 31)?;
+    }
+    check(mkdir(&dir_path(0)) == 0 && rmdir(&dir_path(0)) == 0, 31)?;
+    ok(b"64 directories, then -ENOSPC");
+    Ok(())
+}
+
+/// Step 32. It ends with the mask as it was, only fds 0-2 open and nothing in
+/// `/tmp`.
+fn file_mask() -> Result<(), u8> {
+    check(sys::umask(0o077) == 0o022, 32)?;
+    check(create(TMP_A, O_EXCL | O_WRONLY) == 3 && sys::close(3) == 0 && mkdir(DIR_D) == 0, 32)?;
+    check(stat(TMP_A).is_ok_and(|file| file.mode == 0o100_600) && is_dir(DIR_D, 0o700, 2), 32)?;
+    // A child starts with the mask, and changes only its own.
+    check(exit_code_of(|| i32::from(sys::umask(0) != 0o077 || sys::umask(0) != 0)) == Some(0), 32)?;
+    // Only the rights count.
+    check(sys::umask(0o7022) == 0o077 && sys::umask(0o022) == 0o022, 32)?;
+    check(unlink(TMP_A) == 0 && rmdir(DIR_D) == 0, 32)?;
+    ok(b"umask");
+    Ok(())
 }

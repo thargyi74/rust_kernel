@@ -93,6 +93,9 @@ pub struct Task {
     /// The working directory; `None` is the root (Linux `fs->pwd`). A leaf
     /// lock; the old directory is dropped after the guard.
     pub cwd: SpinLock<Option<Arc<Inode>>>,
+    /// The rights that a new file or directory does not get (Linux
+    /// `fs->umask`). A plain load and store: only the task itself changes it.
+    umask: AtomicU32,
     /// For a `vfork` child that still uses its parent's memory: the parent,
     /// which sleeps until `mm_release` takes this (Linux `vfork_done`). A
     /// leaf lock.
@@ -132,10 +135,23 @@ impl Task {
             mm: SpinLock::new(None),
             files: SpinLock::new(FdTable::new()),
             cwd: SpinLock::new(None),
+            // `init_fs` (`fs/fs_struct.c:225`).
+            umask: AtomicU32::new(0o022),
             vfork_parent: SpinLock::new(None),
             woken: AtomicU64::new(0),
             signal: SpinLock::new(SignalState::new(pid == INIT_PID)),
         }
+    }
+
+    /// The rights that a new file or directory does not get.
+    pub fn umask(&self) -> u32 {
+        self.umask.load(Relaxed)
+    }
+
+    /// Sets [`umask`](Self::umask): the running task's own, or that of a child
+    /// that has not run yet.
+    pub fn set_umask(&self, mask: u32) {
+        self.umask.store(mask, Relaxed);
     }
 
     pub fn state(&self) -> TaskState {

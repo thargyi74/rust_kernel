@@ -65,8 +65,9 @@ pub trait Tree {
     fn is_dir(&self, n: &Self::Node) -> bool;
     /// The entry `name` of `dir`, which is a directory.
     fn lookup(&self, dir: &Self::Node, name: &[u8]) -> Option<Self::Node>;
-    /// The directory that holds `dir`; `None` at the root.
-    fn parent(&self, dir: &Self::Node) -> Option<Self::Node>;
+    /// The directory that holds `dir`; `None` at the root. An error if `dir`
+    /// was removed and its parent is gone too: that is not the root.
+    fn parent(&self, dir: &Self::Node) -> Result<Option<Self::Node>, i64>;
 }
 
 /// The node that `path` names, from `root` if it is absolute and from
@@ -97,7 +98,7 @@ fn walk_components<'a, T: Tree>(
             Component::Name(name) => t.lookup(&node, name).ok_or(-ENOENT)?,
             Component::Dot => node,
             // The root is its own parent (`follow_dotdot`).
-            Component::DotDot => t.parent(&node).unwrap_or(node),
+            Component::DotDot => t.parent(&node)?.unwrap_or(node),
         };
     }
     Ok(node)
@@ -108,9 +109,13 @@ fn walk_components<'a, T: Tree>(
 pub enum Last<'a> {
     /// A name (Linux `LAST_NORM`). It may be missing in the parent.
     Name { name: &'a [u8], trailing_slash: bool },
-    /// `/`, `.` or `..` (Linux `LAST_ROOT`, `LAST_DOT`, `LAST_DOTDOT`):
-    /// nothing that can be created or removed.
-    NotNormal,
+    /// The path has no component: it is `/` (Linux `LAST_ROOT`). Like the two
+    /// below, it cannot be created or removed; each call has its own errors.
+    Root,
+    /// `.` (Linux `LAST_DOT`).
+    Dot,
+    /// `..` (Linux `LAST_DOTDOT`).
+    DotDot,
 }
 
 /// Walks all of `path` but its last component. Gives the directory that
@@ -127,7 +132,9 @@ pub fn walk_parent<'p, T: Tree>(
     let mut components = parsed.components();
     let last = match components.next_back() {
         Some(Component::Name(name)) => Last::Name { name, trailing_slash: parsed.trailing_slash },
-        _ => Last::NotNormal,
+        Some(Component::Dot) => Last::Dot,
+        Some(Component::DotDot) => Last::DotDot,
+        None => Last::Root,
     };
     let parent = walk_components(t, from, components)?;
     if !t.is_dir(&parent) {
@@ -141,7 +148,8 @@ mod tests {
     use super::Component::*;
     use super::*;
 
-    /// `/` holds `init` (a file), `etc/message` (a file) and `tmp/`.
+    /// `/` holds `init` (a file), `etc/message` (a file) and `tmp/`. `LOST` is a
+    /// removed directory whose parent is gone.
     struct Toy;
 
     const ROOT: usize = 0;
@@ -149,9 +157,16 @@ mod tests {
     const ETC: usize = 2;
     const MESSAGE: usize = 3;
     const TMP: usize = 4;
+    const LOST: usize = 5;
     /// Each node's name, parent and whether it is a directory.
-    const NODES: [(&[u8], usize, bool); 5] =
-        [(b"", ROOT, true), (b"init", ROOT, false), (b"etc", ROOT, true), (b"message", ETC, false), (b"tmp", ROOT, true)];
+    const NODES: [(&[u8], usize, bool); 6] = [
+        (b"", ROOT, true),
+        (b"init", ROOT, false),
+        (b"etc", ROOT, true),
+        (b"message", ETC, false),
+        (b"tmp", ROOT, true),
+        (b"", LOST, true),
+    ];
 
     impl Tree for Toy {
         type Node = usize;
@@ -165,9 +180,12 @@ mod tests {
             (1..NODES.len()).find(|&n| NODES[n].1 == dir && NODES[n].0 == name)
         }
 
-        fn parent(&self, &dir: &usize) -> Option<usize> {
+        fn parent(&self, &dir: &usize) -> Result<Option<usize>, i64> {
             assert!(NODES[dir].2, "parent of a file");
-            (dir != ROOT).then_some(NODES[dir].1)
+            if dir == LOST {
+                return Err(-ENOENT);
+            }
+            Ok((dir != ROOT).then_some(NODES[dir].1))
         }
     }
 
@@ -239,9 +257,6 @@ mod tests {
         assert_eq!(at(b"/tmp/a"), Ok((TMP, name("a", false))));
         assert_eq!(at(b"/tmp/a/"), Ok((TMP, name("a", true))));
         assert_eq!(at(b"/tmp/../x"), Ok((ROOT, name("x", false))));
-        assert_eq!(at(b"/tmp/."), Ok((TMP, Last::NotNormal)));
-        assert_eq!(at(b"/tmp/.."), Ok((TMP, Last::NotNormal)));
-        assert_eq!(at(b"/"), Ok((ROOT, Last::NotNormal)));
         assert_eq!(at(b"/missing/x"), Err(-ENOENT));
         assert_eq!(at(b"/init/x"), Err(-ENOTDIR));
         assert_eq!(at(b"/init/."), Err(-ENOTDIR));
@@ -250,6 +265,35 @@ mod tests {
         assert_eq!(walk_parent(&Toy, &ROOT, &INIT, b"a"), Err(-ENOTDIR));
         // An absolute path does not care where it starts.
         assert_eq!(walk_parent(&Toy, &ROOT, &TMP, b"/a"), Ok((ROOT, name("a", false))));
-        assert_eq!(walk_parent(&Toy, &ROOT, &TMP, b"/"), Ok((ROOT, Last::NotNormal)));
+        assert_eq!(walk_parent(&Toy, &ROOT, &TMP, b"/"), Ok((ROOT, Last::Root)));
+    }
+
+    #[test]
+    fn walk_parent_tells_the_last_name() {
+        for (path, parent, last) in [
+            ("/tmp/.", TMP, Last::Dot),
+            ("/tmp/./", TMP, Last::Dot),
+            ("/tmp/..", TMP, Last::DotDot),
+            ("..", ROOT, Last::DotDot),
+            ("/", ROOT, Last::Root),
+            ("//", ROOT, Last::Root),
+            ("/tmp/a/", TMP, name("a", true)),
+            ("/tmp/...", TMP, name("...", false)),
+        ] {
+            assert_eq!(walk_parent(&Toy, &ROOT, &ROOT, path.as_bytes()), Ok((parent, last)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_lost_directory_is_not_the_root() {
+        let from = |path: &str| walk(&Toy, &ROOT, &LOST, path.as_bytes());
+        for path in ["..", "../init", "./..", "../..", "x"] {
+            assert_eq!(from(path), Err(-ENOENT), "{path}");
+        }
+        assert_eq!(from("."), Ok(LOST));
+        assert_eq!(from("/init"), Ok(INIT));
+        assert_eq!(walk_parent(&Toy, &ROOT, &LOST, b"../x"), Err(-ENOENT));
+        // `..` itself is not walked here.
+        assert_eq!(walk_parent(&Toy, &ROOT, &LOST, b".."), Ok((LOST, Last::DotDot)));
     }
 }

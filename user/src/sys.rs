@@ -27,12 +27,13 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// `getsid` and `setsid` at `:191-194`; `sched_setaffinity`,
 /// `sched_getaffinity` and `getcpu` at `:157-158`, `:206`; `clock_gettime`,
 /// `clock_getres` and `gettimeofday` at `:146`, `:148`, `:208`; `lseek` and
-/// `readv` at `:81`, `:84`; `membarrier`, which the kernel does not know, at
-/// `:333`).
+/// `readv` at `:81`, `:84`; `mkdirat` and `umask` at `:47`, `:204`;
+/// `membarrier`, which the kernel does not know, at `:333`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_FCNTL: u64 = 25;
 const NR_IOCTL: u64 = 29;
+const NR_MKDIRAT: u64 = 34;
 const NR_UNLINKAT: u64 = 35;
 const NR_CHDIR: u64 = 49;
 const NR_OPENAT: u64 = 56;
@@ -70,6 +71,7 @@ const NR_GETPGID: u64 = 155;
 const NR_GETSID: u64 = 156;
 const NR_SETSID: u64 = 157;
 const NR_UNAME: u64 = 160;
+const NR_UMASK: u64 = 166;
 pub const NR_GETCPU: u64 = 168;
 const NR_GETTIMEOFDAY: u64 = 169;
 pub const NR_GETPID: u64 = 172;
@@ -104,6 +106,7 @@ pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
+pub const EBUSY: i64 = 16;
 pub const EEXIST: i64 = 17;
 pub const ENODEV: i64 = 19;
 pub const ENOTDIR: i64 = 20;
@@ -118,6 +121,7 @@ pub const EPIPE: i64 = 32;
 pub const ERANGE: i64 = 34;
 pub const ENAMETOOLONG: i64 = 36;
 pub const ENOSYS: i64 = 38;
+pub const ENOTEMPTY: i64 = 39;
 
 /// `openat`'s flags, with arm64's values
 /// (`arch/arm64/include/uapi/asm/fcntl.h:23-26`,
@@ -790,6 +794,16 @@ pub fn openat(dfd: i32, path: &[u8], flags: u32, mode: u32) -> i64 {
 /// one.
 pub fn openat_raw(dfd: i32, addr: u64, flags: u32, mode: u32) -> i64 {
     syscall6(NR_OPENAT, [dfd as i64 as u64, addr, flags as u64, mode as u64, 0, 0])
+}
+
+/// `mkdirat(dfd, path, mode)`: 0, or a negative errno. `path` ends in a NUL.
+pub fn mkdirat(dfd: i32, path: &[u8], mode: u32) -> i64 {
+    syscall3(NR_MKDIRAT, dfd as i64 as u64, path.as_ptr() as u64, mode as u64)
+}
+
+/// `umask(mask)`: the mask before.
+pub fn umask(mask: u32) -> i64 {
+    syscall3(NR_UMASK, mask as u64, 0, 0)
 }
 
 /// `unlinkat(dfd, path, flags)`: 0, or a negative errno. `path` ends in a

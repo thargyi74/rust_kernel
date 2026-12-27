@@ -1,0 +1,39 @@
+--- a/kernel/src/fs/ramfs.rs
++++ b/kernel/src/fs/ramfs.rs
+@@ -86,15 +86,12 @@
+     /// directory in it; 0 once it is removed.
+     pub fn nlink(&self) -> u32 {
+         let children = self.children.lock();
+-        if children.dead {
+-            return 0;
+-        }
+         2 + children.map.values().filter(|d| d.inode.is_dir()).count() as u32
+     }
+ 
+     /// Whether the directory was removed (`IS_DEADDIR`).
+     pub fn is_dead(&self) -> bool {
+-        self.children.lock().dead
++        false
+     }
+ 
+     /// Puts the `getdents64` record of the first entry whose number is at
+@@ -334,9 +331,6 @@
+             inode => Ok((inode.clone(), false)),
+         };
+     }
+-    if children.dead {
+-        return Err(-ENOENT);
+-    }
+     if !d.writable {
+         return Err(-EACCES);
+     }
+@@ -356,9 +350,6 @@
+     if children.map.contains_key(name) {
+         return Err(-EEXIST);
+     }
+-    if children.dead {
+-        return Err(-ENOENT);
+-    }
+     if !d.writable {
+         return Err(-EACCES);
+     }

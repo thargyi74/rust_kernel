@@ -28,6 +28,16 @@ pub fn sys_uname(name: u64) -> i64 {
     if copy_to_user(UserPtr(name), &b).is_ok() { 0 } else { -EFAULT }
 }
 
+/// `umask(mask)` (`sys.c:1960-1964`): a new file or directory of the caller
+/// gets none of the rights in `mask`. Returns the mask before. Children start
+/// with a copy, and it stays over an `execve`.
+pub fn sys_umask(mask: i32) -> i64 {
+    let me = current();
+    let old = me.umask();
+    me.set_umask(mask as u32 & 0o777);
+    i64::from(old)
+}
+
 /// `sync()` (`fs/sync.c:109-113`): there is no disk to write to.
 pub fn sys_sync() -> i64 {
     0

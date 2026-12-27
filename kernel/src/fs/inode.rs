@@ -56,11 +56,10 @@ impl Inode {
     }
 
     /// The link count: the number of names of a file, 0 once it is unlinked.
-    /// A directory has its own name, its `.`, and the `..` of each directory
-    /// in it.
+    /// A directory counts in its own way ([`Directory::nlink`]).
     pub fn nlink(&self) -> u32 {
         match &self.kind {
-            InodeKind::Dir(d) => 2 + d.subdirectories(),
+            InodeKind::Dir(d) => d.nlink(),
             _ => *self.links.lock(),
         }
     }

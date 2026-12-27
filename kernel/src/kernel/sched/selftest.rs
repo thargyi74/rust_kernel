@@ -9,7 +9,7 @@ use super::kernel_thread;
 use crate::drivers::tty::tty_io::nr_tty_waiters;
 use crate::fs::file_table::nr_files;
 use crate::fs::pipe::nr_pipes;
-use crate::fs::ramfs::scratch_usage;
+use crate::fs::ramfs::{ScratchUse, scratch_usage};
 use crate::kernel::exit::{do_exit, kernel_wait};
 use crate::kernel::pid::TASKLIST;
 use crate::kernel::task::Pid;
@@ -190,8 +190,7 @@ pub(crate) struct Live {
     objects: [usize; SIZE_CLASSES.len()],
     files: usize,
     pipes: usize,
-    scratch_inodes: usize,
-    scratch_bytes: usize,
+    scratch: ScratchUse,
     /// The process tree, zombies too.
     tasks: usize,
     address_spaces: usize,
@@ -208,15 +207,13 @@ impl Live {
     }
 
     fn now() -> Live {
-        let (scratch_inodes, scratch_bytes) = scratch_usage();
         let heap = heap::usage();
         Live {
             pages: nr_free_pages() + heap.slabs.iter().sum::<usize>() as u64 + nr_kernel_tables(),
             objects: heap.objects,
             files: nr_files(),
             pipes: nr_pipes(),
-            scratch_inodes,
-            scratch_bytes,
+            scratch: scratch_usage(),
             tasks: TASKLIST.lock().len(),
             address_spaces: nr_address_spaces(),
             sleepers: nr_sleepers(),
@@ -231,7 +228,7 @@ impl Live {
 /// records the live counts, runs them `LEAK_RUNS` more times, and checks that
 /// nothing changed: fork, exec, exit and wait give back every kernel stack,
 /// page table, user page, `Task` and smaller object, and the file calls every
-/// open file, pipe and scratch file. So do `vfork`, `munmap`,
+/// open file, pipe, scratch file and directory. So do `vfork`, `munmap`,
 /// and a signal that ends a process while it sleeps inside a call.
 pub fn leak_selftest() {
     leak_run();

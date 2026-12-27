@@ -7,13 +7,14 @@ use crate::fs::inode::{FileData, Inode, InodeKind};
 use crate::fs::ramfs::{Directory, Ramfs, set_root};
 use crate::pr_info;
 use crate::usr::initramfs_data::INITRAMFS;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use klib::fs::path::{Last, walk_parent};
 use klib::initramfs::{NodeKind, validate};
 use klib::uapi::stat::{S_IFCHR, S_IFDIR, S_IFREG};
 
-/// The one directory where user programs may create and remove files.
+/// The one directory of the archive where user programs may create and remove
+/// files.
 const SCRATCH_DIR: &[u8] = b"tmp";
 
 /// Checks the archive, builds the tree and makes it the root file system
@@ -28,7 +29,7 @@ pub fn populate_rootfs() {
         Arc::new(Inode::new(S_IFDIR | perm, InodeKind::Dir(Directory::new(parent, writable))))
     };
     let device = |perm: u32, major, minor| Arc::new(Inode::new(S_IFCHR | perm, InodeKind::CharDev { major, minor }));
-    let root = dir(Weak::new(), 0o755, false);
+    let root = dir(None, 0o755, false);
     // What each entry made, for the links to it.
     let mut made: Vec<Arc<Inode>> = Vec::with_capacity(nodes.len());
     for node in &nodes {
@@ -38,7 +39,7 @@ pub fn populate_rootfs() {
             _ => panic!("initramfs: no parent for an entry"),
         };
         let inode = match node.kind {
-            NodeKind::Dir => dir(Arc::downgrade(&parent), node.perm, node.path == SCRATCH_DIR),
+            NodeKind::Dir => dir(Some(Arc::downgrade(&parent)), node.perm, node.path == SCRATCH_DIR),
             NodeKind::File(data) => {
                 Arc::new(Inode::new(S_IFREG | node.perm, InodeKind::File(FileData::Archive(data))))
             }

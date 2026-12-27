@@ -9,7 +9,7 @@ use crate::fs::exec::sys_execve;
 use crate::fs::fcntl::sys_fcntl;
 use crate::fs::file::sys_dup3;
 use crate::fs::ioctl::sys_ioctl;
-use crate::fs::namei::sys_unlinkat;
+use crate::fs::namei::{sys_mkdirat, sys_unlinkat};
 use crate::fs::open::{sys_chdir, sys_close, sys_openat};
 use crate::fs::pipe::sys_pipe2;
 use crate::fs::read_write::{sys_lseek, sys_read, sys_readv, sys_sendfile, sys_write, sys_writev};
@@ -26,7 +26,8 @@ use crate::kernel::signal::{
     sys_kill, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigsuspend, sys_tkill,
 };
 use crate::kernel::sys::{
-    sys_getpgid, sys_getsid, sys_getuid, sys_set_tid_address, sys_setpgid, sys_setsid, sys_sync, sys_uname,
+    sys_getpgid, sys_getsid, sys_getuid, sys_set_tid_address, sys_setpgid, sys_setsid, sys_sync, sys_umask,
+    sys_uname,
 };
 use crate::mm::mmap::{sys_brk, sys_mmap, sys_munmap};
 use crate::pr_info;
@@ -80,6 +81,7 @@ fn do_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Read { fd, buf, count } => sys_read(fd, buf, count),
         Syscall::Openat { dfd, filename, flags, mode } => sys_openat(dfd, filename, flags, mode),
         Syscall::Dup3 { oldfd, newfd, flags } => sys_dup3(oldfd, newfd, flags),
+        Syscall::Mkdirat { dfd, pathname, mode } => sys_mkdirat(dfd, pathname, mode),
         Syscall::Unlinkat { dfd, pathname, flag } => sys_unlinkat(dfd, pathname, flag),
         Syscall::Close { fd } => sys_close(fd),
         Syscall::Newfstatat { dfd, filename, statbuf, flag } => sys_newfstatat(dfd, filename, statbuf, flag),
@@ -122,6 +124,7 @@ fn do_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Getsid { pid } => sys_getsid(pid),
         Syscall::Setsid => sys_setsid(),
         Syscall::Uname { name } => sys_uname(name),
+        Syscall::Umask { mask } => sys_umask(mask),
         Syscall::Sync => sys_sync(),
         Syscall::SetTidAddress { tidptr } => sys_set_tid_address(tidptr),
         Syscall::Getuid => sys_getuid(),

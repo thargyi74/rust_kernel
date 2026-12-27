@@ -11,6 +11,8 @@ pub const NR_DUP3: u64 = 24;
 pub const NR_FCNTL: u64 = 25;
 /// `ioctl(fd, cmd, arg)` (`syscall.tbl:42`).
 pub const NR_IOCTL: u64 = 29;
+/// `mkdirat(dfd, pathname, mode)` (`syscall.tbl:47`).
+pub const NR_MKDIRAT: u64 = 34;
 /// `unlinkat(dfd, pathname, flag)` (`syscall.tbl:48`).
 pub const NR_UNLINKAT: u64 = 35;
 /// `chdir(filename)` (`syscall.tbl:67`).
@@ -85,6 +87,8 @@ pub const NR_GETSID: u64 = 156;
 pub const NR_SETSID: u64 = 157;
 /// `uname(name)` (`syscall.tbl:197`).
 pub const NR_UNAME: u64 = 160;
+/// `umask(mask)` (`syscall.tbl:204`).
+pub const NR_UMASK: u64 = 166;
 /// `getcpu(cpu, node, unused)` (`syscall.tbl:206`).
 pub const NR_GETCPU: u64 = 168;
 /// `gettimeofday(tv, tz)` (`syscall.tbl:208`).

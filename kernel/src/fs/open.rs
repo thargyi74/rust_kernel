@@ -57,15 +57,16 @@ pub fn do_file_open(start: &Arc<Inode>, path: &[u8], flags: &OpenFlags) -> Resul
 
 /// [`do_file_open`] with `O_CREAT`, which `build_open_flags` refuses
 /// together with `O_DIRECTORY`. A path that ends in `/`, `.` or `..` cannot
-/// name a new file (`namei.c:4708-4710`, `:4805-4809`).
+/// name a new file (`namei.c:4708-4710`, `:4805-4809`). A new file gets the
+/// rights that the call asks for, without those in the caller's `umask`.
 fn open_create(start: &Arc<Inode>, path: &[u8], flags: &OpenFlags) -> Result<Arc<File>, i64> {
     let (dir, last) = lookup_parent(start, path)?;
     let name = match last {
         Last::Name { name, trailing_slash: false } => name,
-        Last::NotNormal if flags.excl => return Err(-EEXIST),
+        Last::Root | Last::Dot | Last::DotDot if flags.excl => return Err(-EEXIST),
         _ => return Err(-EISDIR),
     };
-    let (inode, new) = ramfs::create(&dir, name, flags.mode, flags.excl)?;
+    let (inode, new) = ramfs::create(&dir, name, flags.mode & !current().umask(), flags.excl)?;
     match vfs_open(&inode, flags) {
         Ok(file) => {
             if flags.trunc {

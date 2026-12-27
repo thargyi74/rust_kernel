@@ -10,7 +10,7 @@ use crate::fs::inode::{Inode, InodeKind};
 use crate::fs::ramfs::Directory;
 use alloc::sync::Arc;
 use foundation::uaccess::{UserPtr, copy_to_user};
-use klib::uapi::errno::{EFAULT, EINVAL, ENOTDIR};
+use klib::uapi::errno::{EFAULT, EINVAL, ENOENT, ENOTDIR};
 use klib::uapi::stat::{DIRENT_MAX, dirent_type, dirent64};
 
 /// The positions of `.` and `..`.
@@ -22,8 +22,9 @@ const DOTS: u64 = 2;
 fn record_at(inode: &Arc<Inode>, dir: &Directory, pos: u64, out: &mut [u8; DIRENT_MAX]) -> Option<(usize, u64)> {
     let (ino, name) = match pos {
         0 => (inode.ino, &b"."[..]),
-        // The root is its own parent.
-        1 => (dir.parent().map_or(inode.ino, |p| p.ino), &b".."[..]),
+        // The root is its own parent. The parent can be gone only if this
+        // directory was removed a moment ago; then any answer will do.
+        1 => (dir.parent().ok().flatten().map_or(inode.ino, |p| p.ino), &b".."[..]),
         _ => return dir.record_from(pos - DOTS, DOTS, out),
     };
     Some((dirent64(ino, pos as i64 + 1, dirent_type(inode.mode), name, out), pos + 1))
@@ -32,7 +33,8 @@ fn record_at(inode: &Arc<Inode>, dir: &Directory, pos: u64, out: &mut [u8; DIREN
 /// `getdents64(fd, dirent, count)` (`readdir.c:389-418`): as many whole
 /// records as fit in `count` bytes, from the directory's position on, and
 /// returns their length; 0 at the end. `-ENOTDIR` for anything but a
-/// directory, `-EINVAL` if not even one record fits.
+/// directory, `-ENOENT` for one that was removed (`readdir.c:111-112`),
+/// `-EINVAL` if not even one record fits.
 pub fn sys_getdents64(fd: u32, dirent: u64, count: u32) -> i64 {
     match do_getdents64(fd, dirent, count as usize) {
         Ok(n) => n as i64,
@@ -45,6 +47,9 @@ fn do_getdents64(fd: u32, dirent: u64, count: usize) -> Result<usize, i64> {
     let Some(inode) = file.inode() else { return Err(-ENOTDIR) };
     let InodeKind::Dir(dir) = &inode.kind else { return Err(-ENOTDIR) };
     let _pos = file.lock_pos();
+    if dir.is_dead() {
+        return Err(-ENOENT);
+    }
     let mut record = [0; DIRENT_MAX];
     let mut done = 0;
     // The directory is locked only while a record is made, not for the copy.

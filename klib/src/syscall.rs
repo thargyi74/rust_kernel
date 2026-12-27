@@ -8,10 +8,11 @@
 use crate::uapi::unistd::{
     NR_BRK, NR_CHDIR, NR_CLOCK_GETRES, NR_CLOCK_GETTIME, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE, NR_EXIT, NR_EXIT_GROUP,
     NR_FCNTL, NR_FSTAT, NR_GETCPU, NR_GETCWD, NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID, NR_GETPGID, NR_GETPID,
-    NR_GETPPID, NR_GETSID, NR_GETTIMEOFDAY, NR_GETUID, NR_IOCTL, NR_KILL, NR_LSEEK, NR_MMAP, NR_MUNMAP, NR_NANOSLEEP,
-    NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_READV, NR_REBOOT, NR_RT_SIGACTION, NR_RT_SIGPROCMASK,
-    NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_GETAFFINITY, NR_SCHED_SETAFFINITY, NR_SCHED_YIELD, NR_SENDFILE,
-    NR_SETPGID, NR_SETSID, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE, NR_WRITEV,
+    NR_GETPPID, NR_GETSID, NR_GETTIMEOFDAY, NR_GETUID, NR_IOCTL, NR_KILL, NR_LSEEK, NR_MKDIRAT, NR_MMAP, NR_MUNMAP,
+    NR_NANOSLEEP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_READV, NR_REBOOT, NR_RT_SIGACTION,
+    NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_GETAFFINITY, NR_SCHED_SETAFFINITY, NR_SCHED_YIELD,
+    NR_SENDFILE, NR_SETPGID, NR_SETSID, NR_SET_TID_ADDRESS, NR_SYNC, NR_TKILL, NR_UMASK, NR_UNAME, NR_UNLINKAT,
+    NR_WAIT4, NR_WRITE, NR_WRITEV,
 };
 
 /// A system call, with each argument in its C type.
@@ -33,6 +34,9 @@ pub enum Syscall {
     /// `dup3(unsigned int oldfd, unsigned int newfd, int flags)`
     /// (`fs/file.c:1457`).
     Dup3 { oldfd: u32, newfd: u32, flags: i32 },
+    /// `mkdirat(int dfd, const char __user *pathname, umode_t mode)`
+    /// (`fs/namei.c:5460`).
+    Mkdirat { dfd: i32, pathname: u64, mode: u16 },
     /// `unlinkat(int dfd, const char __user *pathname, int flag)`
     /// (`fs/namei.c:5739`).
     Unlinkat { dfd: i32, pathname: u64, flag: i32 },
@@ -148,6 +152,8 @@ pub enum Syscall {
     SetTidAddress { tidptr: u64 },
     /// `uname(struct new_utsname __user *name)` (`kernel/sys.c:1351`).
     Uname { name: u64 },
+    /// `umask(int mask)` (`kernel/sys.c:1960`).
+    Umask { mask: i32 },
     /// `getuid`, `geteuid`, `getgid` and `getegid` (`kernel/sys.c:1027-1048`):
     /// everybody is user 0 in group 0.
     Getuid,
@@ -176,6 +182,7 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         }
         NR_FSTAT => Syscall::Fstat { fd: args[0] as u32, statbuf: args[1] },
         NR_DUP3 => Syscall::Dup3 { oldfd: args[0] as u32, newfd: args[1] as u32, flags: args[2] as i32 },
+        NR_MKDIRAT => Syscall::Mkdirat { dfd: args[0] as i32, pathname: args[1], mode: args[2] as u16 },
         NR_UNLINKAT => Syscall::Unlinkat { dfd: args[0] as i32, pathname: args[1], flag: args[2] as i32 },
         NR_OPENAT => {
             Syscall::Openat { dfd: args[0] as i32, filename: args[1], flags: args[2] as i32, mode: args[3] as u16 }
@@ -235,6 +242,7 @@ pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
         NR_GETSID => Syscall::Getsid { pid: args[0] as i32 },
         NR_SETSID => Syscall::Setsid,
         NR_UNAME => Syscall::Uname { name: args[0] },
+        NR_UMASK => Syscall::Umask { mask: args[0] as i32 },
         NR_GETUID | NR_GETEUID | NR_GETGID | NR_GETEGID => Syscall::Getuid,
         NR_GETCPU => Syscall::Getcpu { cpu: args[0], node: args[1] },
         NR_GETPID => Syscall::Getpid,
@@ -278,6 +286,10 @@ mod tests {
         assert_eq!(
             decode(35, [HIGH | 0xffff_ff9c, 0x7f_0000_1000, HIGH | 0x200, 9, 9, 9]),
             Syscall::Unlinkat { dfd: -100, pathname: 0x7f_0000_1000, flag: 0x200 }
+        );
+        assert_eq!(
+            decode(34, [HIGH | 0xffff_ff9c, 0x7f_0000_1000, HIGH | 0x1_01ff, 9, 9, 9]),
+            Syscall::Mkdirat { dfd: -100, pathname: 0x7f_0000_1000, mode: 0o777 }
         );
     }
 
@@ -331,6 +343,7 @@ mod tests {
         assert_eq!(decode(81, [5; 6]), Syscall::Sync);
         assert_eq!(decode(96, [0x7f_0000_1000; 6]), Syscall::SetTidAddress { tidptr: 0x7f_0000_1000 });
         assert_eq!(decode(160, [0x7f_0000_1000; 6]), Syscall::Uname { name: 0x7f_0000_1000 });
+        assert_eq!(decode(166, [HIGH | 0o22; 6]), Syscall::Umask { mask: 0o22 });
         for nr in 174..=177 {
             assert_eq!(decode(nr, [5; 6]), Syscall::Getuid, "{nr}");
         }

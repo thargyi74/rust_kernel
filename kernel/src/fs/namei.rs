@@ -12,8 +12,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use foundation::uaccess::{UserPtr, strncpy_from_user};
 use klib::fs::path::{Last, Tree, walk, walk_parent};
-use klib::uapi::errno::{EBADF, EFAULT, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR};
-use klib::uapi::fcntl::AT_FDCWD;
+use klib::uapi::errno::{
+    EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY,
+};
+use klib::uapi::fcntl::{AT_FDCWD, AT_REMOVEDIR};
 use klib::uapi::limits::PATH_MAX;
 
 /// Copies the path at user address `filename` in, without its NUL
@@ -69,10 +71,28 @@ pub fn lookup_parent<'p>(start: &Arc<Inode>, path: &'p [u8]) -> Result<(Arc<Inod
     walk_parent(&Ramfs, &root(), start, path)
 }
 
+/// `mkdirat(dfd, pathname, mode)` (`filename_mkdirat`, `namei.c:5426-5464`):
+/// makes an empty directory. Of `mode` the rights and the sticky bit count
+/// (`:5396`), without those in the caller's `umask`. `-EEXIST` for `/` and for
+/// a path that ends in `.` or `..` (`:5080`).
+pub fn sys_mkdirat(dfd: i32, pathname: u64, mode: u16) -> i64 {
+    match do_mkdirat(dfd, pathname, mode) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn do_mkdirat(dfd: i32, pathname: u64, mode: u16) -> Result<(), i64> {
+    let path = getname(pathname)?;
+    let (dir, last) = lookup_parent(&start_dir(dfd, &path)?, &path)?;
+    let Last::Name { name, .. } = last else { return Err(-EEXIST) };
+    ramfs::mkdir(&dir, name, u32::from(mode) & 0o1777 & !current().umask())
+}
+
 /// `unlinkat(dfd, pathname, flag)` (`filename_unlinkat`,
 /// `namei.c:5676-5748`): removes the name of a file; the file itself lives
-/// on while it is open. `-EINVAL` for any flag: `AT_REMOVEDIR` comes with
-/// `mkdir` in M6 (M5 plan, Decision 6).
+/// on while it is open. With `AT_REMOVEDIR` it removes an empty directory
+/// instead. `-EINVAL` for any other flag.
 pub fn sys_unlinkat(dfd: i32, pathname: u64, flag: i32) -> i64 {
     match do_unlinkat(dfd, pathname, flag) {
         Ok(()) => 0,
@@ -81,13 +101,22 @@ pub fn sys_unlinkat(dfd: i32, pathname: u64, flag: i32) -> i64 {
 }
 
 fn do_unlinkat(dfd: i32, pathname: u64, flag: i32) -> Result<(), i64> {
-    if flag != 0 {
+    if flag & !AT_REMOVEDIR != 0 {
         return Err(-EINVAL);
     }
     let path = getname(pathname)?;
     let (dir, last) = lookup_parent(&start_dir(dfd, &path)?, &path)?;
+    if flag & AT_REMOVEDIR != 0 {
+        // `filename_rmdir` (`:5546-5558`).
+        return match last {
+            Last::Name { name, .. } => ramfs::rmdir(&dir, name),
+            Last::DotDot => Err(-ENOTEMPTY),
+            Last::Dot => Err(-EINVAL),
+            Last::Root => Err(-EBUSY),
+        };
+    }
     match last {
-        Last::NotNormal => Err(-EISDIR),
+        Last::Root | Last::Dot | Last::DotDot => Err(-EISDIR),
         // Only a directory's name may end in a slash (`:5703-5708`).
         Last::Name { name, trailing_slash: true } => match Ramfs.lookup(&dir, name) {
             None => Err(-ENOENT),

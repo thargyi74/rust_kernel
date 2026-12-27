@@ -10,11 +10,11 @@ use klib::uapi::errno::{EFAULT, ENOENT, ERANGE};
 
 /// The absolute path of `dir` (`prepend_path`, `d_path.c:104-190`): the name
 /// of each directory in its parent, from `dir` up to the root. `-ENOENT` if
-/// one of them has no name any more.
+/// `dir` was removed (`d_path.c:426`).
 fn d_path(dir: Arc<Inode>) -> Result<Vec<u8>, i64> {
     let mut names = Vec::new();
     let mut at = dir;
-    while let Some(parent) = parent(&at) {
+    while let Some(parent) = parent(&at)? {
         let InodeKind::Dir(d) = &parent.kind else { return Err(-ENOENT) };
         names.push(d.name_of(&at).ok_or(-ENOENT)?);
         at = parent;
@@ -30,11 +30,12 @@ fn d_path(dir: Arc<Inode>) -> Result<Vec<u8>, i64> {
     Ok(path)
 }
 
-/// The directory that holds `dir`; `None` at the root.
-fn parent(dir: &Inode) -> Option<Arc<Inode>> {
+/// The directory that holds `dir`; `None` at the root, and `-ENOENT` if it is
+/// gone.
+fn parent(dir: &Inode) -> Result<Option<Arc<Inode>>, i64> {
     match &dir.kind {
         InodeKind::Dir(d) => d.parent(),
-        _ => None,
+        _ => Err(-ENOENT),
     }
 }
 

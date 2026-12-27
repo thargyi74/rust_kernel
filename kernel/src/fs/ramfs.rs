@@ -4,8 +4,8 @@
 //! cache; here each directory has a map of its entries.
 //!
 //! Files come from the archive and never change, or programs create them in
-//! a writable directory (`/tmp`): scratch files, whose number and size are
-//! bounded.
+//! a writable directory (`/tmp`, and what they make below it): scratch files
+//! and directories, whose number and size are bounded.
 
 use crate::fs::file_table::{File, FileOps};
 use crate::fs::inode::{FileData, Inode, InodeKind};
@@ -17,8 +17,10 @@ use foundation::sync::SpinLock;
 use foundation::uaccess::{Dest, Source};
 use klib::fs::path::Tree;
 use klib::fs::seek::Seek;
-use klib::uapi::errno::{EACCES, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, ENOENT, ENOMEM, ENOSPC, ENOTDIR};
-use klib::uapi::stat::{DIRENT_MAX, S_IFREG, dirent_type, dirent64};
+use klib::uapi::errno::{
+    EACCES, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY,
+};
+use klib::uapi::stat::{DIRENT_MAX, S_IFDIR, S_IFREG, dirent_type, dirent64};
 
 /// One entry of a directory (Linux `struct dentry`): the file, and a number
 /// that no other entry of the directory ever has. `getdents64` lists the
@@ -33,6 +35,9 @@ struct Dentry {
 struct Children {
     map: BTreeMap<Vec<u8>, Dentry>,
     next_seq: u64,
+    /// The directory was removed (Linux `S_DEAD`). It is empty, and stays so:
+    /// a program may still be in it, or have it open.
+    dead: bool,
 }
 
 impl Children {
@@ -47,19 +52,23 @@ impl Children {
 /// A directory's entries. The links down are strong and the link up is
 /// weak, so the tree has no reference cycle.
 pub struct Directory {
-    /// Dangling in the root, which is its own parent.
-    parent: Weak<Inode>,
-    /// A leaf lock: no `Arc<Inode>` is dropped under it.
+    /// `None` in the root, which is its own parent.
+    parent: Option<Weak<Inode>>,
+    /// No `Arc<Inode>` is dropped under this lock. Under it, only two others are
+    /// taken: that of a directory in this one ([`rmdir`]), and `SCRATCH`.
     children: SpinLock<Children>,
     /// Whether user programs may create and remove files here.
     pub writable: bool,
+    /// For a directory that a program made: its place among the
+    /// `SCRATCH_MAX_DIRS`.
+    _place: Option<DirPlace>,
 }
 
 impl Directory {
-    /// An empty directory in `parent`.
-    pub(crate) fn new(parent: Weak<Inode>, writable: bool) -> Directory {
-        let children = Children { map: BTreeMap::new(), next_seq: 0 };
-        Directory { parent, children: SpinLock::new(children), writable }
+    /// An empty directory of the boot archive in `parent`; `None` for the root.
+    pub(crate) fn new(parent: Option<Weak<Inode>>, writable: bool) -> Directory {
+        let children = Children { map: BTreeMap::new(), next_seq: 0, dead: false };
+        Directory { parent, children: SpinLock::new(children), writable, _place: None }
     }
 
     /// The entry `name`.
@@ -73,9 +82,19 @@ impl Directory {
         children.map.iter().find(|(_, d)| Arc::ptr_eq(&d.inode, inode)).map(|(name, _)| name.clone())
     }
 
-    /// How many of the entries are directories.
-    pub fn subdirectories(&self) -> u32 {
-        self.children.lock().map.values().filter(|d| d.inode.is_dir()).count() as u32
+    /// The link count: the directory's own name, its `.`, and the `..` of each
+    /// directory in it; 0 once it is removed.
+    pub fn nlink(&self) -> u32 {
+        let children = self.children.lock();
+        if children.dead {
+            return 0;
+        }
+        2 + children.map.values().filter(|d| d.inode.is_dir()).count() as u32
+    }
+
+    /// Whether the directory was removed (`IS_DEADDIR`).
+    pub fn is_dead(&self) -> bool {
+        self.children.lock().dead
     }
 
     /// Puts the `getdents64` record of the first entry whose number is at
@@ -89,9 +108,14 @@ impl Directory {
         Some((dirent64(d.inode.ino, next as i64, dirent_type(d.inode.mode), name, out), next))
     }
 
-    /// The directory that holds this one; `None` at the root.
-    pub fn parent(&self) -> Option<Arc<Inode>> {
-        self.parent.upgrade()
+    /// The directory that holds this one, or held it before it was removed;
+    /// `None` at the root. `-ENOENT` if that one is gone too: only the root may
+    /// look like the root.
+    pub fn parent(&self) -> Result<Option<Arc<Inode>>, i64> {
+        match &self.parent {
+            None => Ok(None),
+            Some(parent) => parent.upgrade().map(Some).ok_or(-ENOENT),
+        }
     }
 
     /// Adds the entry `name` while the boot archive is unpacked.
@@ -145,11 +169,8 @@ impl Tree for Ramfs {
         }
     }
 
-    fn parent(&self, dir: &Arc<Inode>) -> Option<Arc<Inode>> {
-        match &dir.kind {
-            InodeKind::Dir(d) => d.parent(),
-            _ => None,
-        }
+    fn parent(&self, dir: &Arc<Inode>) -> Result<Option<Arc<Inode>>, i64> {
+        directory(dir)?.parent()
     }
 }
 
@@ -159,22 +180,48 @@ pub const SCRATCH_MAX_FILES: usize = 16;
 pub const SCRATCH_MAX_FILE: usize = 64 * 1024;
 /// The most bytes all scratch files hold together.
 pub const SCRATCH_MAX_BYTES: usize = 256 * 1024;
+/// The most directories below `/tmp` that exist at once.
+pub const SCRATCH_MAX_DIRS: usize = 64;
 
-/// What the live scratch files use.
-struct ScratchUsage {
-    inodes: usize,
-    bytes: usize,
+/// What programs have made in `/tmp`. A file or a directory that was removed
+/// counts as long as somebody has it open or is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScratchUse {
+    pub files: usize,
+    /// In all the files together.
+    pub bytes: usize,
+    pub dirs: usize,
 }
 
 /// The innermost fs lock: it may be taken under a directory's `children` or
 /// a scratch file's data.
-static SCRATCH: SpinLock<ScratchUsage> = SpinLock::new(ScratchUsage { inodes: 0, bytes: 0 });
+static SCRATCH: SpinLock<ScratchUse> = SpinLock::new(ScratchUse { files: 0, bytes: 0, dirs: 0 });
 
-/// How many scratch files exist, unlinked but open ones included, and how
-/// many bytes they hold.
-pub fn scratch_usage() -> (usize, usize) {
-    let usage = SCRATCH.lock();
-    (usage.inodes, usage.bytes)
+/// What programs have made in `/tmp` and what is not freed yet.
+pub fn scratch_usage() -> ScratchUse {
+    *SCRATCH.lock()
+}
+
+/// One of the `SCRATCH_MAX_DIRS` directories. The place is free again once the
+/// directory's inode is freed.
+struct DirPlace;
+
+impl DirPlace {
+    /// `-ENOSPC` if there is no place left.
+    fn take() -> Result<DirPlace, i64> {
+        let mut usage = SCRATCH.lock();
+        if usage.dirs >= SCRATCH_MAX_DIRS {
+            return Err(-ENOSPC);
+        }
+        usage.dirs += 1;
+        Ok(DirPlace)
+    }
+}
+
+impl Drop for DirPlace {
+    fn drop(&mut self) {
+        SCRATCH.lock().dirs -= 1;
+    }
 }
 
 /// A file that a program created.
@@ -200,10 +247,10 @@ impl ScratchData {
     /// An empty file; `-ENOSPC` if there are `SCRATCH_MAX_FILES` already.
     fn new() -> Result<ScratchData, i64> {
         let mut usage = SCRATCH.lock();
-        if usage.inodes >= SCRATCH_MAX_FILES {
+        if usage.files >= SCRATCH_MAX_FILES {
             return Err(-ENOSPC);
         }
-        usage.inodes += 1;
+        usage.files += 1;
         Ok(ScratchData { bytes: Vec::new() })
     }
 
@@ -256,7 +303,7 @@ impl ScratchData {
 impl Drop for ScratchData {
     fn drop(&mut self) {
         let mut usage = SCRATCH.lock();
-        usage.inodes -= 1;
+        usage.files -= 1;
         usage.bytes -= self.bytes.len();
     }
 }
@@ -273,8 +320,9 @@ fn directory(dir: &Inode) -> Result<&Directory, i64> {
 /// `O_CREAT` (`lookup_open` and `ramfs_create`); the `bool` says whether it
 /// is new. With `excl` (`O_EXCL`) an existing name gives `-EEXIST`, and
 /// without it a directory gives `-EISDIR` (`namei.c:4805-4809`). To make a
-/// file: `-EACCES` in a directory that is not writable, and `-ENOSPC` with
-/// `SCRATCH_MAX_FILES` already there. Of `perm` only the read and write bits
+/// file: `-ENOENT` in a directory that was removed (`namei.c:4462`), `-EACCES`
+/// in one that is not writable, and `-ENOSPC` with `SCRATCH_MAX_FILES` already
+/// there. Of `perm` only the read and write bits
 /// count, so a scratch file can never be executed.
 pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(Arc<Inode>, bool), i64> {
     let d = directory(dir)?;
@@ -286,6 +334,9 @@ pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(A
             inode => Ok((inode.clone(), false)),
         };
     }
+    if children.dead {
+        return Err(-ENOENT);
+    }
     if !d.writable {
         return Err(-EACCES);
     }
@@ -293,6 +344,56 @@ pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(A
     let inode = Arc::new(Inode::new(S_IFREG | (perm & 0o666), InodeKind::File(FileData::Scratch(file))));
     children.insert(name, inode.clone());
     Ok((inode, true))
+}
+
+/// Makes the empty directory `name` in `dir`, with the rights `perm`
+/// (`vfs_mkdir` and `ramfs_mkdir`). `-EEXIST` if the name is there, `-ENOENT` if
+/// `dir` was removed, `-EACCES` if it is not writable, and `-ENOSPC` with
+/// `SCRATCH_MAX_DIRS` already there.
+pub fn mkdir(dir: &Arc<Inode>, name: &[u8], perm: u32) -> Result<(), i64> {
+    let d = directory(dir)?;
+    let mut children = d.children.lock();
+    if children.map.contains_key(name) {
+        return Err(-EEXIST);
+    }
+    if children.dead {
+        return Err(-ENOENT);
+    }
+    if !d.writable {
+        return Err(-EACCES);
+    }
+    let made = Directory { _place: Some(DirPlace::take()?), ..Directory::new(Some(Arc::downgrade(dir)), true) };
+    children.insert(name, Arc::new(Inode::new(S_IFDIR | perm, InodeKind::Dir(made))));
+    Ok(())
+}
+
+/// Removes the empty directory `name` from `dir` (`vfs_rmdir` and
+/// `simple_rmdir`). A program may still be in it, but nothing can be made there
+/// any more. `-ENOENT` for a missing name, `-EACCES` in a directory that is not
+/// writable, `-ENOTDIR` for a file, and `-ENOTEMPTY` if it has entries.
+pub fn rmdir(dir: &Arc<Inode>, name: &[u8]) -> Result<(), i64> {
+    let d = directory(dir)?;
+    let removed = {
+        let mut children = d.children.lock();
+        let victim = &children.map.get(name).ok_or(-ENOENT)?.inode;
+        if !d.writable {
+            return Err(-EACCES);
+        }
+        {
+            // The parent's lock comes first, then the child's. So from the look
+            // at the entries on, nobody can add one.
+            let mut inside = directory(victim)?.children.lock();
+            if !inside.map.is_empty() {
+                return Err(-ENOTEMPTY);
+            }
+            inside.dead = true;
+        }
+        // Still under the parent's lock: nobody finds a dead directory by name.
+        children.map.remove(name)
+    };
+    // After the guard.
+    drop(removed);
+    Ok(())
 }
 
 /// Removes the file `name` from `dir` (`vfs_unlink` and `simple_unlink`).

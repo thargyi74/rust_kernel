@@ -1,0 +1,12 @@
+--- a/kernel/src/fs/ramfs.rs
++++ b/kernel/src/fs/ramfs.rs
+@@ -210,9 +210,6 @@
+     /// `-ENOSPC` if there is no place left.
+     fn take() -> Result<DirPlace, i64> {
+         let mut usage = SCRATCH.lock();
+-        if usage.dirs >= SCRATCH_MAX_DIRS {
+-            return Err(-ENOSPC);
+-        }
+         usage.dirs += 1;
+         Ok(DirPlace)
+     }
