@@ -1,0 +1,11 @@
+--- a/kernel/src/fs/file_table.rs
++++ b/kernel/src/fs/file_table.rs
+@@ -179,7 +179,7 @@
+     /// [`ScratchFile::write_turn`]: crate::fs::ramfs::ScratchFile::write_turn
+     pub fn lock_write(&self) -> Option<MutexGuard<'_>> {
+         match &self.inode.as_ref()?.kind {
+-            InodeKind::File(FileData::Scratch(file)) => Some(file.write_turn.lock()),
++            InodeKind::File(FileData::Scratch(file)) => Some(file.write_turn.lock()).filter(|_| false),
+             _ => None,
+         }
+     }

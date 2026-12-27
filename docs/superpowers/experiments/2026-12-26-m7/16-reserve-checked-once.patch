@@ -1,0 +1,11 @@
+--- a/foundation/src/mm/mod.rs
++++ b/foundation/src/mm/mod.rs
+@@ -341,7 +341,7 @@
+     let mut pages = PAGES.lock();
+     let buddy = pages.as_mut()?;
+     let floor = user_floor();
+-    let block = if buddy.free_pages() > floor { buddy.alloc(0) } else { None };
++    let block = buddy.alloc(0);
+     #[cfg(feature = "test-smp-reserve")]
+     let seen = floor_watch::record(buddy.free_pages(), floor, block.is_some());
+     drop(pages);

@@ -25,10 +25,21 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 4 | `12-late-unload` | A dead process leaves its page table loaded until its last switch (rule 1), in case 3 | `cargo xtask scenario gate` fails: `BUG: page table freed while CPU 0 has it loaded` |
 | 4 | `13-late-unload-unchecked` | Rules 1 and 3, in case 3: nobody checks that the freed table is out of use | Only to look at: write down what `cargo xtask scenario gate` does. If it passes, that proves nothing |
 | 4 | `14-unload-after-drop` | `do_exit` unloads the table, but only after it has given up its share (rule 1, too late), in every exit | `cargo xtask scenario gate` fails before the first round: `gives up its address space, but CPU 0 still has a user table loaded` |
+| 5 | `14-no-reader-mutex` | Each reader of a pipe has a turn of its own, so two readers on two CPUs can take the same bytes | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 2` |
+| 5 | `15-no-pos-lock` | Two tasks that share an open file do not wait for each other's position | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 3` |
+| 5 | `16-reserve-checked-once` | The floor of free pages is not looked at again when a page is taken; only `fork`, `mmap` and `brk` still check the reserve, before they start | `cargo xtask scenario reserve-smp` fails: `BUG: a user page was taken from the kernel's reserve` |
+| 5 | `17-no-wait-for-idle` | The leak self-test counts while other CPUs may still let go of their last task | `cargo xtask scenario boot-smp --times 10`: at least one run fails in the leak self-test. If none does, that is no proof; the next two rows decide |
+| 5 | `17-window-only` | Nothing: from the "before" count on, a task that ends on another CPU than 0 waits 5 ms before its last switch | `cargo xtask scenario boot-smp` passes. This is the control for the next row |
+| 5 | `17-window-no-wait-for-idle` | Both of the above | `cargo xtask scenario boot-smp` fails: `leak self-test: before 5 runs`, and the counts after them differ |
+| 5 | `18-pull-once` | An idle CPU asks only the fullest CPU for a task, and no other one | `cargo xtask scenario smp` fails in the pull self-test |
+| 5 | `19-no-file-mutex` | Two writers of one file do not wait for each other | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 4` |
+| 5 | `20-read-while-refilled` | One read of a pipe goes on for as long as a writer adds bytes | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 1` |
+| 5 | `21-claim-before-stop` | The power-off claims the console before it stops the other CPUs | `cargo xtask scenario smp-panic-off` fails: the report of CPU 1 is missing |
+| 5 | `22-fork-misses-a-signal` | `fork` does not look for a waiting signal under the lock of the process tree | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 8` |
 
 The three rules are in the head comment of `foundation/src/mm/user_pt.rs`. The patches 10 to 13 break their rules only in the rounds of their own case, so an earlier case cannot fail first. Rule 2 alone also protects case 2; that is why patch 11 takes out both.
 
-The numbers 06 to 08, 10 and 11 are used twice, because the M7 plan had fixed the names for Parts 3 and 4 before other parts needed more patches. Always use the full name.
+The numbers 06 to 08, 10, 11 and 14 are used twice, because the M7 plan had fixed some names before other parts needed more patches, and 17 has three forms. Always use the full name.
 
 From Part 2 on, run the scenario that the table names, not all of them: `cargo xtask test` stops at the first one that fails, and with patch 04 that may be `smp-panic`.
 

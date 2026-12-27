@@ -1,0 +1,38 @@
+--- a/kernel/src/kernel/exit.rs
++++ b/kernel/src/kernel/exit.rs
+@@ -96,6 +96,11 @@
+     // that has seen an older `Interruptible` has stored its `Running` by now,
+     // and none can overwrite `Dead` (Linux: `set_special_state`,
+     // `core.c:7297`).
++    if crate::kernel::sched::selftest::WINDOW.load(core::sync::atomic::Ordering::Relaxed)
++        && foundation::smp::this_cpu() != 0
++    {
++        crate::kernel::smp::Deadline::after_ms(5).wait_until(|| false);
++    }
+     set_current_state(TaskState::Dead);
+     // Nothing of this task is left on its stack. The tree holds its `Task`
+     // until the parent reaps it; if it has left the tree, the run queue holds
+--- a/kernel/src/kernel/sched/selftest.rs
++++ b/kernel/src/kernel/sched/selftest.rs
+@@ -27,6 +27,8 @@
+ use foundation::task::{Thread, set_user_tls, switch_to, user_tls};
+ use klib::mm::slab::SIZE_CLASSES;
+ use klib::process::{INIT_PID, WaitFor, exit_status};
++
++pub static WINDOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+ use klib::uapi::errno::ECHILD;
+ 
+ /// The boot thread, for thread A to switch back to.
+@@ -236,10 +238,12 @@
+ pub fn leak_selftest() {
+     leak_run();
+     let before = Live::settled();
++    WINDOW.store(true, Relaxed);
+     for _ in 0..LEAK_RUNS {
+         leak_run();
+     }
+     let after = Live::settled();
++    WINDOW.store(false, Relaxed);
+     if after != before {
+         panic!("leak self-test: before {LEAK_RUNS} runs {before:?}, after them {after:?}");
+     }

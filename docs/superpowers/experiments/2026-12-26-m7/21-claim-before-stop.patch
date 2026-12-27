@@ -1,0 +1,14 @@
+--- a/kernel/src/kernel/reboot.rs
++++ b/kernel/src/kernel/reboot.rs
+@@ -45,10 +45,10 @@
+     }
+     pr_emerg!("reboot: Power down");
+     local_irq_disable();
++    claim_panic();
+     stop_other_cpus();
+     // A CPU that has not stopped may be in a panic. Then it has the claim, and
+     // this CPU stops here, so that the report is not lost. The claim comes
+     // after the stop: a CPU that panics without it would say nothing.
+-    claim_panic();
+     foundation::power::power_off()
+ }

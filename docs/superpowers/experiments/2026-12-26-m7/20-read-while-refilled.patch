@@ -1,0 +1,11 @@
+--- a/kernel/src/fs/pipe.rs
++++ b/kernel/src/fs/pipe.rs
+@@ -138,7 +138,7 @@
+             let turn = self.0.read_turn.lock();
+             let inner = self.0.inner.lock();
+             if !inner.ring.is_empty() {
+-                break (turn, count.min(inner.ring.len()));
++                break (turn, count);
+             }
+             if inner.writers == 0 {
+                 return Ok(0);

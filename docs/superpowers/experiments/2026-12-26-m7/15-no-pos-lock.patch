@@ -1,0 +1,11 @@
+--- a/kernel/src/fs/file_table.rs
++++ b/kernel/src/fs/file_table.rs
+@@ -167,7 +167,7 @@
+     /// pipe may take for ever, and must not keep a writer out.
+     pub fn lock_pos(&self) -> Option<MutexGuard<'_>> {
+         match &self.inode.as_ref()?.kind {
+-            InodeKind::File(_) | InodeKind::Dir(_) => Some(self.pos_lock.lock()),
++            InodeKind::File(_) | InodeKind::Dir(_) => Some(self.pos_lock.lock()).filter(|_| false),
+             InodeKind::CharDev { .. } => None,
+         }
+     }

@@ -89,12 +89,13 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 
 fn main(args: &sys::Args) -> i32 {
     if args.arg(1) == Some(b"measure") {
-        let what: &[u8] = if measure().is_some() { b"smptest: measured OK\n" } else { b"smptest: FAIL: measure\n" };
+        let good = measure().is_some();
+        let what: &[u8] = if good { b"smptest: measured OK\n" } else { b"smptest: FAIL: measure\n" };
         write(1, what);
         if sys::getpid() == 1 {
             sys::reboot(sys::LINUX_REBOOT_MAGIC1, sys::LINUX_REBOOT_MAGIC2, sys::LINUX_REBOOT_CMD_POWER_OFF, 0);
         }
-        return 1;
+        return i32::from(!good);
     }
     sys::set_mode(args.arg(1));
     match run() {

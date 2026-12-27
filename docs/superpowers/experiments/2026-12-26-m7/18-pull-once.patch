@@ -1,0 +1,10 @@
+--- a/kernel/src/kernel/sched/core.rs
++++ b/kernel/src/kernel/sched/core.rs
+@@ -408,6 +408,7 @@
+             return;
+         }
+         others = others.without(from);
++        break;
+     }
+ }
+ 

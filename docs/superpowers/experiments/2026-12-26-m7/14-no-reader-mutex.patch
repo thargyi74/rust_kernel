@@ -1,0 +1,23 @@
+--- a/kernel/src/fs/pipe.rs
++++ b/kernel/src/fs/pipe.rs
+@@ -134,8 +134,9 @@
+         }
+         let me = current();
+         // Until the end of the call: the bytes that it sees stay there.
++        let nobody_elses = Mutex::new();
+         let (_turn, count) = loop {
+-            let turn = self.0.read_turn.lock();
++            let turn = nobody_elses.lock();
+             let inner = self.0.inner.lock();
+             if !inner.ring.is_empty() {
+                 break (turn, count.min(inner.ring.len()));
+@@ -163,7 +164,8 @@
+                 let mut inner = self.0.inner.lock();
+                 // Still the same bytes: writers only add some, and this
+                 // reader has the turn.
+-                inner.ring.consume(n);
++                let left = inner.ring.len();
++                inner.ring.consume(n.min(left));
+                 // Any space at all may be what a writer waits for.
+                 inner.wr_wait.take()
+             };
