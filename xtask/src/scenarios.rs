@@ -72,7 +72,9 @@ const BUSYBOX_UNKNOWN: &[&str] = &["sendfile", "clock_gettime", "gettimeofday", 
 const BUSYBOX_SCRIPT: &[Step] = &[
     Step { wait: "~ # ", send: b"echo he''llo\r" },
     wait("hello"),
-    Step { wait: "~ # ", send: b"ls /; echo \"ls=$?\"\r" },
+    // One name in a line, so sorted from top to bottom. In columns, the order
+    // changes with every new program.
+    Step { wait: "~ # ", send: b"ls -1 /; echo \"ls=$?\"\r" },
     wait("etc"),
     wait("pipetest"),
     wait("ls=0"),
