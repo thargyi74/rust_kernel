@@ -665,9 +665,13 @@ fn small_calls() -> Result<(), u8> {
     }
     check(sys::syscall3(sys::NR_SET_TID_ADDRESS, 0, 0, 0) == sys::getpid(), 25)?;
     check(sys::syscall3(sys::NR_SYNC, 0, 0, 0) == 0, 25)?;
-    // The kernel names the call in one line, not two.
-    for _ in 0..2 {
-        check(sys::syscall3(sys::NR_MEMBARRIER, 0, 0, 0) == -ENOSYS, 25)?;
+    // The kernel names the call in one line, not two. Not in the leak self-test,
+    // which also runs before busybox: the line would be there already, and hide
+    // that busybox itself makes the call.
+    if sys::loud() {
+        for _ in 0..2 {
+            check(sys::syscall3(sys::NR_MEMBARRIER, 0, 0, 0) == -ENOSYS, 25)?;
+        }
     }
     ok(b"writev, uname, ids");
     Ok(())
