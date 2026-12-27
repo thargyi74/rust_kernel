@@ -146,28 +146,46 @@ Most programs never enter the kernel for this. The vDSO, a small library that th
 
 ## Open questions
 
-Each has a recommendation. The plan comes after your answers.
+The user answered on 2026-12-27: option A for all five questions, with eight requirements for the plan (see the end of this note).
 
 1. **Where does the time of day come from?**
    - **A (recommended):** read the clock chip (PL031) once at boot. QEMU's device tree has it. Without a chip, start at 1970 and say so in the boot log.
    - B: always start at 1970. Less code, but every date is wrong.
    - C: A, and programs can also set the time (`date -s`). There are no users yet, so every program could change it.
+   - **Answer (user, 2026-12-27): A.** Who may set the time is decided in M11, with users and permissions.
 
 2. **How much of "stop" do we build?**
    - **A (recommended):** all of it for one thread per process: the state, `SIGCONT`, `wait4` with `WUNTRACED` and `WCONTINUED`, orphaned groups, `SIGTTIN` and `SIGTTOU`, `/dev/tty`, and a `nanosleep` that goes on.
    - B: only Ctrl-Z, `fg` and `bg`. Less work, but without the orphan rule a program can stay stopped forever.
+   - **Answer (user, 2026-12-27): A.**
 
 3. **A program in the background reads `/dev/console`. What happens?** It is our only terminal. Today the read gives `-EIO`.
    - **A (recommended):** it gets `SIGTTIN` and stops, as on every other terminal. This differs from Linux for this one device.
    - B: as Linux: it may read. Then `cat &` takes keys away from the shell.
    - C: as Linux, and a second name for the terminal, `/dev/ttyAMA0`, where the shell runs. This is how a real system does it, but it needs a program that starts the shell there.
+   - **Answer (user, 2026-12-27): A.** Look at C again when Oakar has a proper init system.
 
 4. **How much of `/proc`, and how does it get there?**
    - **A (recommended):** what `ps`, `top` and `free` need: `PID/stat`, `PID/cmdline`, `stat`, `meminfo` and `loadavg`. Read-only. The kernel puts it at `/proc` during the boot.
    - B: A, and `self`, `PID/exe` and `mounts`. The first two are symbolic links, which our file system does not have yet.
    - C: A, but a program must call `mount`. This is the Linux way, but it needs a mount table for one entry.
+   - **Answer (user, 2026-12-27): A.** All checks of who may see a process are in one place.
 
 5. **Which neighbours come along?**
    - **A (recommended):** the small ones that the programs above ask for: `rmdir`, `umask`, `sysinfo`, `clock_getres` and `clock_nanosleep`. Not `rename` (so `mv` still fails), `chmod` (so `cp -r` copies, but complains), symbolic links and file times. They fit better with the first real file system.
    - B: A, and `rename`. It must lock two directories, and must not move a directory into itself.
    - C: only the calls on the list, and `rmdir`. Then `free` and `uptime` print random numbers, and `cp -r` makes directories with the wrong rights.
+   - **Answer (user, 2026-12-27): A.** `rename` and `chmod` wait for M10, storage.
+
+## Requirements for the plan (user, 2026-12-27)
+
+1. **Clock:** a test shows that monotonic time never goes back, also when a program moves between four CPUs.
+2. **Terminal:** a read that wakes up checks again whether its group is in front. Today `ConsoleFile::read` checks only once, before it sleeps (`tty_io.rs:172`), and so does Linux (`n_tty.c:2200`; the comment at `:2094` says that the check after a sleep is not done yet). If the shell moves another group to the front in the meantime, the old reader still takes the next line. So we are stricter than Linux here.
+3. **`/proc`:** one function decides who may see a process. An open file belongs to its process, so a PID that is used again never shows another one. No kernel address appears in any file.
+4. **`/tmp`:** the number of directories has a limit, so `mkdir` in a loop cannot take all memory.
+5. **Sleep:** the end time stays the same across stop and continue. A stop makes a sleep neither shorter nor longer, unless it lasts past the end time.
+6. **`/dev/console`:** the difference from Linux (question 3) is written down, in the code and in "What really happened".
+7. **busybox:** its programs are tested on the Windows PC with one CPU and with four, before M7 is closed. Until then, what this note says about busybox is not verified.
+8. **Not now:** `rename` and `chmod` come in M10.
+
+The [Grand Plan](../OAKAR-OS-GRAND-PLAN.md) lists a minimal `/proc` under M14. M7 now builds its first part.
