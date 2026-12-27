@@ -189,6 +189,48 @@ pub mod late {
     }
 }
 
+/// The scenario `smp-panic-off`: CPU 1 panics while CPU 0 powers the machine
+/// off. The report must still come.
+#[cfg(feature = "test-smp-panic-off")]
+pub mod panic_off {
+    use super::{Deadline, this_cpu};
+    use crate::kernel::reboot::kernel_power_off;
+    use crate::kernel::sched::kernel_thread_on;
+    use core::sync::atomic::{
+        AtomicBool,
+        Ordering::{Acquire, Release},
+    };
+    use foundation::irq::local_irq_disable;
+    use klib::cpumask::CpuMask;
+
+    /// If one waits in vain the test goes on, and the scenario misses a line.
+    const MEET_LIMIT_MS: u64 = 5000;
+    /// How long after the start of the power-off the panic comes.
+    const LATER_MS: u64 = 50;
+
+    /// CPU 1 has masked its interrupts, so CPU 0 cannot stop it.
+    static MASKED: AtomicBool = AtomicBool::new(false);
+    /// CPU 0 is about to power off.
+    static POWER_OFF: AtomicBool = AtomicBool::new(false);
+
+    /// From PID 1, on CPU 0. It does not come back.
+    pub fn run() {
+        kernel_thread_on(CpuMask::of(1), give_up_late, 0, "smp-panic-off", 0)
+            .unwrap_or_else(|e| panic!("smp-panic-off: no thread for CPU 1: {e}"));
+        Deadline::after_ms(MEET_LIMIT_MS).wait_until(|| MASKED.load(Acquire));
+        POWER_OFF.store(true, Release);
+        kernel_power_off()
+    }
+
+    fn give_up_late(_: usize) {
+        local_irq_disable();
+        MASKED.store(true, Release);
+        Deadline::after_ms(MEET_LIMIT_MS).wait_until(|| POWER_OFF.load(Acquire));
+        Deadline::after_ms(LATER_MS).wait_until(|| false);
+        panic!("smp-panic-off: CPU {} gives up", this_cpu());
+    }
+}
+
 /// The scenarios `smp-panic`, `smp-panic-two` and `smp-panic-console`: a panic
 /// while the other CPUs print, panic too, or never end a message.
 #[cfg(any(feature = "test-smp-panic", feature = "test-smp-panic-two", feature = "test-smp-panic-console"))]

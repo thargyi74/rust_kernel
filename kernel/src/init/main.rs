@@ -5,11 +5,12 @@ use crate::drivers::firmware::psci::psci_dt_init;
 use crate::drivers::tty::tty_io::{start_ttyd, tty_init};
 use crate::kernel::entry::exit_to_user_mode_loop;
 use crate::kernel::irq::irq_selftest;
-use crate::kernel::sched::core::{current, finish_switch, sched_init};
+use crate::kernel::sched::core::{current, finish_switch, sched_init, set_cpus_allowed_current};
 use crate::kernel::sched::gate;
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
 use crate::kernel::sched::smp_selftest::smp_sched_selftest;
+use crate::kernel::sched::syscalls::USER_CPUS;
 use crate::fs::exec::kernel_execve;
 use crate::fs::open::filp_open;
 use crate::fs::selftest::path_walk_selftest;
@@ -20,7 +21,7 @@ use crate::kernel::smp::{smp_init, smp_selftest};
 use crate::kernel::syscall::invoke_syscall;
 use crate::lib::locking_selftest::locking_selftest;
 use crate::mm::memblock::memblock_init;
-use crate::mm::memory::{handle_mm_fault, set_user_reserve};
+use crate::mm::memory::{handle_mm_fault, init_user_reserve};
 use crate::mm::mm_init::{mm_core_init, print_memory_node_ranges};
 use crate::mm::selftest::{
     heap_selftest, kstack_selftest, page_alloc_selftest, uaccess_selftest, user_page_table_selftest,
@@ -163,9 +164,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
         wait_for_interrupt();
     }
     let params = boot_params(&fdt);
-    if let Some(pages) = params.user_reserve_pages {
-        set_user_reserve(pages);
-    }
+    init_user_reserve(params.user_reserve_pages);
     for word in &params.ignored {
         pr_info!("rust_kernel: ignored boot option: {}", String::from_utf8_lossy(word));
     }
@@ -200,8 +199,9 @@ fn boot_params(fdt: &BootFdt) -> BootParams {
 /// The end of the boot (`rest_init`, `init/main.c:681-732`): start
 /// `kernel_init` as PID 1, the first task ever made, then become the idle
 /// task. PID 1 inherits idle's CPU mask, so it stays on CPU 0 (Linux pins it
-/// there too, `:698-707`), and so does all that it starts. The boot stack's
-/// use is final here: idle needs little more.
+/// there too, `:698-707`), and so does all that it starts, until it becomes
+/// the first user program. The boot stack's use is final here: idle needs
+/// little more.
 pub fn rest_init() -> ! {
     let pid = kernel_thread(kernel_init, 0, "init", 0).unwrap_or_else(|e| panic!("rest_init: kernel_init: {e}"));
     if pid != INIT_PID {
@@ -239,6 +239,8 @@ fn kernel_init(_: usize) {
     crate::kernel::smp::late::check();
     #[cfg(any(feature = "test-smp-panic", feature = "test-smp-panic-two", feature = "test-smp-panic-console"))]
     crate::kernel::smp::panics::run();
+    #[cfg(feature = "test-smp-panic-off")]
+    crate::kernel::smp::panic_off::run();
     if cfg!(any(feature = "test-smp", feature = "test-smp-late")) {
         crate::kernel::reboot::kernel_power_off();
     }
@@ -263,6 +265,13 @@ fn kernel_init(_: usize) {
     // This scenario's `init` is asked to exit at once.
     if cfg!(feature = "test-init-exit") {
         argv.push(b"exit");
+    }
+    // Linux: `set_cpus_allowed_ptr(current, housekeeping_cpumask(HK_TYPE_DOMAIN))`
+    // at the end of `sched_init_smp`. Here it is the last step, because the
+    // self-tests need PID 1 on CPU 0. In the scenario `gate`, `vforksmp` picks
+    // its CPUs itself.
+    if !cfg!(feature = "test-smp-gate") {
+        set_cpus_allowed_current(USER_CPUS.and(online()));
     }
     if let Err(e) = kernel_execve(path, &argv, &ENVP_INIT) {
         if params.rdinit.is_some() {

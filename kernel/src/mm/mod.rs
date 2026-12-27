@@ -5,4 +5,6 @@ pub mod memblock;
 pub mod memory;
 pub mod mm_init;
 pub mod mmap;
+#[cfg(feature = "test-smp-reserve")]
+pub mod reserve_test;
 pub mod selftest;

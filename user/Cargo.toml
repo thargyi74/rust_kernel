@@ -77,6 +77,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "smptest"
+test = false
+bench = false
+
+[[bin]]
 name = "ttytest"
 test = false
 bench = false

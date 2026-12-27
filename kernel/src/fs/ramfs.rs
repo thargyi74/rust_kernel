@@ -9,6 +9,7 @@
 
 use crate::fs::file_table::{File, FileOps};
 use crate::fs::inode::{FileData, Inode, InodeKind};
+use crate::kernel::locking::mutex::Mutex;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -175,6 +176,18 @@ pub fn scratch_usage() -> (usize, usize) {
     (usage.inodes, usage.bytes)
 }
 
+/// A file that a program created.
+pub struct ScratchFile {
+    /// Held for the whole of a `write`, a `writev` or a truncation (Linux
+    /// `inode_lock`, in `generic_file_write_iter`, `mm/filemap.c:4514`, and
+    /// `do_truncate`). A write goes in by pieces; so two programs that append
+    /// to one file, each through an `open` of its own, never mix their pieces.
+    /// It comes after a position's lock and before every `SpinLock`.
+    pub write_turn: Mutex,
+    /// A leaf lock, never held across a user copy.
+    pub data: SpinLock<ScratchData>,
+}
+
 /// What a scratch file holds. It is charged to `SCRATCH` until the file's
 /// last owner drops it: a directory entry, or an open file.
 pub struct ScratchData {
@@ -274,8 +287,8 @@ pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(A
     if !d.writable {
         return Err(-EACCES);
     }
-    let data = FileData::Scratch(SpinLock::new(ScratchData::new()?));
-    let inode = Arc::new(Inode::new(S_IFREG | (perm & 0o666), InodeKind::File(data)));
+    let file = ScratchFile { write_turn: Mutex::new(), data: SpinLock::new(ScratchData::new()?) };
+    let inode = Arc::new(Inode::new(S_IFREG | (perm & 0o666), InodeKind::File(FileData::Scratch(file))));
     children.insert(name, inode.clone());
     Ok((inode, true))
 }
@@ -304,11 +317,29 @@ pub fn unlink(dir: &Arc<Inode>, name: &[u8]) -> Result<(), i64> {
     Ok(())
 }
 
+/// Removes the entry `name` of `dir` again, which [`create`] has just made for
+/// `inode`. A program on another CPU may have removed it by now, or even used
+/// the name for another file; then there is nothing to do.
+pub fn uncreate(dir: &Inode, name: &[u8], inode: &Arc<Inode>) {
+    let Ok(d) = directory(dir) else { return };
+    let removed = {
+        let mut children = d.children.lock();
+        let ours = children.map.get(name).is_some_and(|d| Arc::ptr_eq(&d.inode, inode));
+        if ours { children.map.remove(name) } else { None }
+    };
+    if let Some(d) = &removed {
+        d.inode.drop_nlink();
+    }
+    // After the guard.
+    drop(removed);
+}
+
 /// Empties a scratch file, for `O_TRUNC` (`do_truncate`). Nothing else can
 /// be opened with it, but a device, where it means nothing.
 pub fn truncate(inode: &Inode) {
-    if let InodeKind::File(FileData::Scratch(data)) = &inode.kind {
-        data.lock().truncate();
+    if let InodeKind::File(FileData::Scratch(file)) = &inode.kind {
+        let _turn = file.write_turn.lock();
+        file.data.lock().truncate();
     }
 }
 
@@ -337,8 +368,8 @@ impl FileOps for RegularFile {
                     let rest = bytes.get(pos as usize..).unwrap_or(&[]);
                     &rest[..rest.len().min(want)]
                 }
-                FileData::Scratch(data) => {
-                    let n = data.lock().read_at(pos, &mut buf_piece[..want]);
+                FileData::Scratch(file) => {
+                    let n = file.data.lock().read_at(pos, &mut buf_piece[..want]);
                     &buf_piece[..n]
                 }
             };
@@ -358,10 +389,11 @@ impl FileOps for RegularFile {
     /// Writes at the file's position, or at the end of the file with
     /// `O_APPEND`, and moves the position past each piece that was written.
     /// The call returns the bytes written before the first error, or
-    /// that error if there are none.
+    /// that error if there are none. The caller has the file's
+    /// [`write_turn`](ScratchFile::write_turn).
     fn write(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
         // `vfs_open` opens no archive file for writing.
-        let InodeKind::File(FileData::Scratch(data)) = &self.inode.kind else { return Err(-EINVAL) };
+        let InodeKind::File(FileData::Scratch(scratch)) = &self.inode.kind else { return Err(-EINVAL) };
         let mut buf_piece = [0; CHUNK];
         let mut done = 0;
         while done < count {
@@ -369,9 +401,8 @@ impl FileOps for RegularFile {
             // `sys_write` checked the whole range, so this does not wrap.
             let copied = copy_from_user(piece, UserPtr(buf.0 + done as u64)).map_err(|_| -EFAULT);
             let written = copied.and_then(|()| {
-                let mut data = data.lock();
-                // Under the same lock, so that no other write can come first
-                // (`generic_write_checks`).
+                let mut data = scratch.data.lock();
+                // `generic_write_checks`.
                 let pos = if file.append() { data.size() as u64 } else { file.pos() };
                 data.write_at(pos, piece).map(|n| (n, pos + n as u64))
             });

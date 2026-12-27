@@ -59,6 +59,10 @@ fn report_unknown(nr: u64) {
 /// Runs system call `nr` with the argument registers `args`, and returns
 /// what goes to `x0`.
 pub fn invoke_syscall(nr: u64, args: [u64; 6]) -> i64 {
+    #[cfg(feature = "test-smp-reserve")]
+    if nr == crate::mm::reserve_test::NR_RESERVE {
+        return crate::mm::reserve_test::sys_reserve(args);
+    }
     if cfg!(feature = "test-smp-gate") {
         if nr == gate::NR_GATE {
             return gate::sys_gate(args);

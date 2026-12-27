@@ -5,6 +5,8 @@
 //! the `pr_fmt` at `:8`).
 
 use crate::pr_emerg;
+use foundation::irq::local_irq_disable;
+use foundation::smp::{claim_panic, stop_other_cpus};
 use klib::uapi::errno::EINVAL;
 use klib::uapi::reboot::{
     LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_MAGIC2A, LINUX_REBOOT_MAGIC2B,
@@ -32,9 +34,17 @@ pub fn sys_reboot(magic1: i32, magic2: i32, cmd: u32, _arg: u64) -> i64 {
     }
 }
 
-/// Powers the machine off (`kernel_power_off`, `reboot.c:715-725`). There
-/// are no devices to shut down yet.
+/// Powers the machine off (`kernel_power_off`, `reboot.c:715-725`, and
+/// `machine_power_off`, `arch/arm64/kernel/process.c:114-119`). There are no
+/// devices to shut down yet. The other CPUs stop first: they do nothing more
+/// once the power is about to go.
 pub fn kernel_power_off() -> ! {
     pr_emerg!("reboot: Power down");
+    local_irq_disable();
+    stop_other_cpus();
+    // A CPU that has not stopped may be in a panic. Then it has the claim, and
+    // this CPU stops here, so that the report is not lost. The claim comes
+    // after the stop: a CPU that panics without it would say nothing.
+    claim_panic();
     foundation::power::power_off()
 }

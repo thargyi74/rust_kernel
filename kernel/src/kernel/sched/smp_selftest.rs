@@ -51,6 +51,7 @@ pub fn smp_sched_selftest() {
     forced_wake_selftest();
     moving_wake_selftest();
     balance_selftest();
+    pull_selftest();
     mutex_selftest();
 }
 
@@ -596,6 +597,46 @@ fn spinner(i: usize) {
         cond_resched();
     }
     RAN_NS[i].store(current_runtime_ns(), Relaxed);
+    do_exit(0)
+}
+
+/// How many tasks are held on CPU 1 in [`pull_selftest`]: more than CPU 2 has.
+const HELD_THERE: usize = 3;
+const PULL_TEST: &str = "pull self-test";
+static PULL_STOP: AtomicBool = AtomicBool::new(false);
+
+/// CPU 1 is the fullest one, but all its tasks are held there. The idle CPU 3
+/// must not give up: a task that waits on CPU 2 may come.
+fn pull_selftest() {
+    for _ in 0..HELD_THERE {
+        start(CpuMask::of(1), held, 0, "held");
+    }
+    start(CpuMask::of(2), held, 0, "held");
+    start(CpuMask::of(2), wants_cpu_3, 0, "wants-cpu-3");
+    reap(HELD_THERE + 2);
+    pr_info!("rust_kernel: {} OK (from CPU 2, although CPU 1 is fuller)", PULL_TEST);
+}
+
+/// Spins on its CPU until the other task has come to CPU 3.
+fn held(_: usize) {
+    while !PULL_STOP.load(Acquire) {
+        cond_resched();
+    }
+    do_exit(0)
+}
+
+/// Runs on CPU 2 until CPU 3 takes it. It never sleeps, so nothing else moves
+/// it.
+fn wants_cpu_3(_: usize) {
+    set_cpus_allowed_current(CpuMask::of(2).with(3));
+    let begin = jiffies();
+    while this_cpu() != 3 {
+        if jiffies() - begin >= STUCK_TICKS {
+            panic!("{PULL_TEST}: CPU 3 takes no task, with loads {:?}", loads());
+        }
+        cond_resched();
+    }
+    PULL_STOP.store(true, Release);
     do_exit(0)
 }
 

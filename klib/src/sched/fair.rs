@@ -115,6 +115,12 @@ impl<T> FairQueue<T> {
         FairQueue { entries: Vec::new(), last_v: 0 }
     }
 
+    /// An empty queue with room for `n` items: up to so many it allocates
+    /// nothing.
+    pub fn with_capacity(n: usize) -> Self {
+        FairQueue { entries: Vec::with_capacity(n), last_v: 0 }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -372,6 +378,17 @@ mod tests {
         assert_eq!(q.avg_vruntime(), 9_000_000);
         q.enqueue(id, e, false);
         assert_eq!(q.get(0).unwrap().1.vruntime, 9_000_000);
+    }
+
+    #[test]
+    fn a_queue_with_room_does_not_grow() {
+        let mut q = FairQueue::with_capacity(32);
+        let room = q.entries.capacity();
+        assert!(room >= 32);
+        for id in 0..32 {
+            q.enqueue(id, Entity::new(1024), true);
+        }
+        assert_eq!((q.len(), q.entries.capacity()), (32, room));
     }
 
     /// Runs `ticks` ticks of 4 ms on two entities of the given weights, the

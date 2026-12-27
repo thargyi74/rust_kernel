@@ -181,7 +181,7 @@ const LEAK_RUNS: usize = 5;
 /// What must not grow when programs come and go. The live counts see what
 /// the page count cannot: an object that is smaller than a page.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Live {
+pub(crate) struct Live {
     /// Free pages, and the pages that the heap's slabs and the kernel's
     /// tables keep. Those two only follow the busiest moment so far, which
     /// depends on timing: more of them is no leak.
@@ -202,7 +202,7 @@ pub(super) struct Live {
 
 impl Live {
     /// What is alive once every other CPU has let go of its last task.
-    pub(super) fn settled() -> Live {
+    pub(crate) fn settled() -> Live {
         wait_all_idle();
         Live::now()
     }
@@ -244,7 +244,7 @@ pub fn leak_selftest() {
         panic!("leak self-test: before {LEAK_RUNS} runs {before:?}, after them {after:?}");
     }
     pr_info!(
-        "rust_kernel: leak self-test OK ({} runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest and sigtest; pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged): {} pages free",
+        "rust_kernel: leak self-test OK ({} runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest, sigtest and smptest; pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged): {} pages free",
         LEAK_RUNS,
         nr_free_pages()
     );
@@ -254,7 +254,7 @@ pub fn leak_selftest() {
 /// that `forktest`, `vforksmp` and `sigtest` leave to `init` until none is
 /// left.
 fn leak_run() {
-    const PROGRAMS: [(&[u8], &[&[u8]]); 7] = [
+    const PROGRAMS: [(&[u8], &[&[u8]]); 8] = [
         (b"/forktest", &[b"forktest", b"quiet"]),
         (b"/fstest", &[b"fstest", b"quiet"]),
         (b"/pipetest", &[b"pipetest", b"quiet"]),
@@ -262,6 +262,9 @@ fn leak_run() {
         (b"/vforksmp", &[b"vforksmp", b"quiet"]),
         (b"/memtest", &[b"memtest", b"quiet"]),
         (b"/sigtest", &[b"sigtest", b"quiet"]),
+        // The last one: its last programs have just ended on other CPUs, so
+        // `settled` must wait for those.
+        (b"/smptest", &[b"smptest", b"quiet"]),
     ];
     for (path, argv) in PROGRAMS {
         match call_usermodehelper(path, argv) {

@@ -49,6 +49,7 @@ pub fn sys_write(fd: u32, buf: u64, count: u64) -> i64 {
 fn do_write(fd: u32, buf: u64, count: u64) -> Result<usize, i64> {
     let file = writable_file(fd)?;
     let _pos = file.lock_pos();
+    let _turn = file.lock_write();
     vfs_write(&file, buf, count)
 }
 
@@ -86,6 +87,7 @@ fn do_writev(fd: u32, vec: u64, vlen: u64) -> Result<usize, i64> {
     let file = writable_file(fd)?;
     // For all pieces together.
     let _pos = file.lock_pos();
+    let _turn = file.lock_write();
     if vlen > UIO_MAXIOV {
         return Err(-EINVAL);
     }

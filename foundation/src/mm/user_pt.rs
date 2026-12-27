@@ -22,7 +22,7 @@
 use crate::arch;
 use crate::irq::{local_irq_restore, local_irq_save};
 use crate::mm::kernel_pt::kernel_slot_entry;
-use crate::mm::{alloc_pages, free_page_at, kernel_roots};
+use crate::mm::{alloc_user_page, free_page_at, kernel_roots};
 use crate::per_cpu;
 use crate::smp::PerCpu;
 use core::sync::atomic::{
@@ -59,7 +59,8 @@ pub enum UserMapError {
     AlreadyMapped,
     /// A page of the range is not mapped.
     NotMapped,
-    /// No page left for a table or a user page.
+    /// No page left for a table or a user page: the rest is the kernel's
+    /// reserve.
     NoMemory,
 }
 
@@ -91,12 +92,13 @@ impl UserTables {
     }
 }
 
-/// A new zeroed page, or `None`. The zeros are visible to table walks
-/// before any descriptor that is stored after this returns.
+/// A new zeroed page, or `None` if only the kernel's reserve is left. All
+/// pages and tables of user programs come from here. The zeros are visible to
+/// table walks before any descriptor that is stored after this returns.
 fn zeroed_page(t: &UserTables) -> Option<PhysAddr> {
-    let pages = alloc_pages(0)?;
+    let pages = alloc_user_page()?;
     let pa = pages.addr();
-    // SAFETY: `alloc_pages` just gave us this page, so nothing else uses
+    // SAFETY: `alloc_user_page` just gave us this page, so nothing else uses
     // it, and the linear map covers all RAM read-write.
     unsafe { t.ptr(pa).write_bytes(0, PAGE_SIZE as usize) };
     arch::table_publish_barrier();

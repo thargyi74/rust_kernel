@@ -60,6 +60,11 @@ use klib::cpumask::CpuMask;
 use klib::sched::balance::{Load, busiest, select_cpu_new, select_cpu_wake};
 use klib::sched::fair::FairQueue;
 
+/// For so many tasks each run queue has room from the start. A queue keeps the
+/// largest size that it ever had, so without this one more task than ever
+/// before would look like a leak to the leak self-test.
+const RQ_ROOM: usize = 32;
+
 struct RunQueue {
     /// Whose run queue this is.
     cpu: usize,
@@ -351,11 +356,12 @@ fn init_rq(cpu: usize, thread: Arc<Thread>) {
     // Idle belongs to its CPU for good (`init_idle` → `cpumask_of(cpu)`).
     let idle = Arc::new(Task::new(0, thread, &format!("swapper/{cpu}"), CpuMask::of(cpu)));
     idle.set_cpu(cpu);
+    let fair = FairQueue::with_capacity(RQ_ROOM);
     let mut rq = RQ.of(cpu).lock_irqsave();
     if rq.is_some() {
         panic!("CPU {cpu} has a run queue already");
     }
-    *rq = Some(RunQueue { cpu, fair: FairQueue::new(), curr: idle.clone(), idle, exec_start: sched_clock() });
+    *rq = Some(RunQueue { cpu, fair, curr: idle.clone(), idle, exec_start: sched_clock() });
 }
 
 /// The timer tick's part (`sched_tick`, from `tick_handle_periodic`): ask
@@ -373,15 +379,19 @@ pub fn sched_tick() {
 }
 
 /// Takes a waiting task from the fullest CPU, for this one, which has nothing
-/// to run (Linux `sched_balance_newidle`, `fair.c:14856`). There may be none
-/// that can come. Only `schedule()` calls it, with IRQs masked and no run
-/// queue locked.
+/// to run (Linux `sched_balance_newidle`, `fair.c:14856`). If all that wait
+/// there must stay there, it asks the next one. There may be none that can
+/// come. Only `schedule()` calls it, with IRQs masked and no run queue locked.
 fn pull_task() {
     let this = this_cpu();
-    let Some(from) = busiest(this, online(), &loads()) else { return };
-    let taken = with_rq_of(from, |rq| rq.give_away(this));
-    if let Some(transfer) = taken {
-        transfer.finish();
+    let mut others = online();
+    while let Some(from) = busiest(this, others, &loads()) {
+        let taken = with_rq_of(from, |rq| rq.give_away(this));
+        if let Some(transfer) = taken {
+            transfer.finish();
+            return;
+        }
+        others = others.without(from);
     }
 }
 

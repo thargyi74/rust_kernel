@@ -3,7 +3,9 @@
 //! errors, and what happens when memory runs out. Each step prints
 //! `memtest: <what> OK`, or `memtest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures and skips steps 8 to 10,
-//! which use nearly all memory. Linux counterpart: none
+//! which use nearly all memory. With `argv[1] == "reserve"` it runs only step
+//! 11 (M7 plan, Task 12), as PID 1 in the scenario `reserve-smp`: `argv[2]` is
+//! how many pages each of its two programs fills. Linux counterpart: none
 //! (`tools/testing/selftests/mm` has similar checks).
 #![no_std]
 #![no_main]
@@ -16,8 +18,8 @@ mod sys;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use sys::{
     AT_FDCWD, EACCES, EEXIST, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EPERM, Line, MAP_ANONYMOUS, MAP_FIXED,
-    MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, O_RDONLY, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, brk, fill,
-    filled, mmap, munmap,
+    MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, NR_RESERVE, O_RDONLY, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    brk, fill, filled, mmap, munmap,
 };
 
 const PAGE: u64 = 4096;
@@ -29,6 +31,16 @@ const AREA_LIMIT: u64 = 256;
 /// `wait4` statuses: killed by `SIGSEGV`, and by `SIGKILL`.
 const SEGV: i32 = 11;
 const KILLED: i32 = 9;
+
+/// What `NR_RESERVE` does (`kernel/src/mm/reserve_test.rs`).
+const OP_START: u64 = 1;
+const OP_JOIN: u64 = 2;
+const OP_END: u64 = 3;
+const OP_REPORT: u64 = 4;
+/// How many rounds of step 11 count. One more, before them, is the warm-up.
+const RESERVE_ROUNDS: u64 = 5;
+/// The exit code of a program whose `fork` gave `-ENOMEM`, as it may.
+const REFUSED: i32 = 1;
 
 /// Whether to print the OK lines.
 static LOUD: AtomicBool = AtomicBool::new(true);
@@ -50,13 +62,22 @@ fn main(args: &sys::Args) -> i32 {
     if args.arg(1) == Some(b"quiet") {
         LOUD.store(false, Relaxed);
     }
-    match run() {
+    let result = match args.arg(1) {
+        Some(b"reserve") => reserve(args.arg(2)),
+        _ => run(),
+    };
+    let code = match result {
         Ok(()) => 0,
         Err(step) => {
             Line::new().push(b"memtest: FAIL step ").num(u64::from(step)).push(b"\n").print();
             i32::from(step)
         }
+    };
+    if sys::getpid() == 1 {
+        let e = sys::reboot(sys::LINUX_REBOOT_MAGIC1, sys::LINUX_REBOOT_MAGIC2, sys::LINUX_REBOOT_CMD_POWER_OFF, 0);
+        Line::new().push(b"memtest: FAIL: reboot gave ").int(e).push(b"\n").print();
     }
+    code
 }
 
 /// Runs `child` in a forked process; the status it ends with, or -1.
@@ -211,6 +232,78 @@ fn run() -> Result<(), u8> {
     check(filled(after, MIB, 1, 0x78) && munmap(after, MIB) == 0, 10)?;
     ok(b"vfork and exec cannot take the kernel's reserve");
     Ok(())
+}
+
+/// Step 11, with `pages` in decimal. The kernel holds the two programs of a
+/// round at the right place, compares the sizes, watches each page, and looks
+/// for leaks.
+fn reserve(pages: Option<&[u8]>) -> Result<(), u8> {
+    let pages = pages.and_then(number).ok_or(11)?;
+    let kernel = |op: u64, a: u64| sys::syscall3(NR_RESERVE, op, a, 0) == 0;
+    two_forks_at_once(pages)?;
+    check(kernel(OP_END, 0) && kernel(OP_START, 0), 11)?;
+    for _ in 0..RESERVE_ROUNDS {
+        two_forks_at_once(pages)?;
+        check(kernel(OP_END, 0), 11)?;
+    }
+    check(kernel(OP_REPORT, RESERVE_ROUNDS), 11)?;
+    ok(b"two forks at once cannot take the kernel's reserve");
+    Ok(())
+}
+
+/// The decimal number `digits`.
+fn number(digits: &[u8]) -> Option<u64> {
+    let digit = |b: u8| b.is_ascii_digit().then(|| u64::from(b - b'0'));
+    let more = |n: Option<u64>, &b: &u8| n?.checked_mul(10)?.checked_add(digit(b)?);
+    if digits.is_empty() { None } else { digits.iter().fold(Some(0), more) }
+}
+
+/// One round: two programs, on CPUs 0 and 1. There is room for one copy of
+/// their memory, and not for two, so at least one of the two forks must fail.
+fn two_forks_at_once(pages: u64) -> Result<(), u8> {
+    let mut pids = [0; 2];
+    for (cpu, slot) in pids.iter_mut().enumerate() {
+        *slot = match sys::fork() {
+            0 => sys::exit(fill_and_fork(cpu as u64, pages)),
+            pid => pid,
+        };
+        check(*slot > 0, 11)?;
+    }
+    let mut refused = 0;
+    for _ in pids {
+        let mut status = -1;
+        let pid = sys::wait4(-1, &mut status, 0);
+        check(pids.contains(&pid) && (status == 0 || status == REFUSED << 8), 11)?;
+        refused += i32::from(status != 0);
+    }
+    check(refused > 0, 11)
+}
+
+/// One of the two: fills `pages` pages on `cpu` and forks. It keeps its own
+/// memory whatever `fork` says, and the child has the same.
+fn fill_and_fork(cpu: u64, pages: u64) -> i32 {
+    let (len, value) = (pages * PAGE, 0x50 + cpu as u8);
+    if sys::sched_setaffinity(1 << cpu) != 0 || sys::getcpu() != cpu as i64 {
+        return 2;
+    }
+    let at = mmap(0, len, RW, ANON, 0);
+    if at < 0 {
+        return 3;
+    }
+    fill(at as u64, len, PAGE, value);
+    let whole = || filled(at as u64, len, PAGE, value);
+    if sys::syscall3(NR_RESERVE, OP_JOIN, 0, 0) != 0 {
+        return 4;
+    }
+    match sys::fork() {
+        0 => sys::exit(i32::from(!whole())),
+        e if e == -ENOMEM && whole() => REFUSED,
+        pid if pid > 0 => {
+            let mut status = -1;
+            if sys::wait4(pid as i32, &mut status, 0) == pid && status == 0 && whole() { 0 } else { 5 }
+        }
+        _ => 6,
+    }
 }
 
 extern "C" fn leave(_: u64) -> ! {

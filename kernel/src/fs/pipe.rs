@@ -121,22 +121,24 @@ struct PipeReader(Arc<Pipe>);
 struct PipeWriter(Arc<Pipe>);
 
 impl FileOps for PipeReader {
-    /// `anon_pipe_read` (`pipe.c:343-479`): the bytes that are there, up to
-    /// `count`. An empty pipe gives 0 once it has no writer; until then
-    /// the call sleeps, or gives `-EAGAIN` with `O_NONBLOCK`; a signal ends
-    /// the sleep with `-ERESTARTSYS`, before any byte has moved. Bytes that
-    /// could not be copied out stay in the pipe.
+    /// `anon_pipe_read` (`pipe.c:343-479`): the bytes that are there at the
+    /// first look, up to `count`. A writer on another CPU may add more
+    /// meanwhile, but they are for the next call: otherwise one call could keep
+    /// the readers' turn for as long as somebody writes. An empty pipe gives 0
+    /// once it has no writer; until then the call sleeps, or gives `-EAGAIN`
+    /// with `O_NONBLOCK`; a signal ends the sleep with `-ERESTARTSYS`, before
+    /// any byte has moved. Bytes that could not be copied out stay in the pipe.
     fn read(&self, file: &File, buf: UserPtr, count: usize) -> Result<usize, i64> {
         if count == 0 {
             return Ok(0);
         }
         let me = current();
         // Until the end of the call: the bytes that it sees stay there.
-        let _turn = loop {
+        let (_turn, count) = loop {
             let turn = self.0.read_turn.lock();
             let inner = self.0.inner.lock();
             if !inner.ring.is_empty() {
-                break turn;
+                break (turn, count.min(inner.ring.len()));
             }
             if inner.writers == 0 {
                 return Ok(0);

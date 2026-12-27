@@ -27,7 +27,7 @@ const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 /// The user programs in the boot archive (`user/src/bin`): `init`, then
 /// the programs in the order `init` runs them, then `ttytest` and `vforksmp`,
 /// which run alone as PID 1.
-const USER_PROGRAMS: [&str; 16] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest", "pie", "vforktest", "sigtest", "ttytest", "vforksmp"];
+const USER_PROGRAMS: [&str; 17] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest", "pie", "vforktest", "sigtest", "smptest", "ttytest", "vforksmp"];
 
 /// The environment variable that tells the kernel crate where the boot
 /// archive is (`kernel/src/usr/initramfs_data.rs`).
@@ -83,10 +83,10 @@ struct RunArgs {
     cpus: u32,
 }
 
-/// Parses the options of `run`, in any order. The kernel uses 8 CPUs at
-/// most, and QEMU's GICv2 has no more.
+/// Parses the options of `run`, in any order. Without `--smp` the machine has
+/// 4 CPUs. The kernel uses 8 at most, and QEMU's GICv2 has no more.
 fn run_args(rest: &[&str]) -> Result<RunArgs, String> {
-    let mut run = RunArgs { el2: false, busybox: false, cpus: 1 };
+    let mut run = RunArgs { el2: false, busybox: false, cpus: 4 };
     let mut rest = rest.iter();
     while let Some(&arg) = rest.next() {
         match arg {
@@ -470,10 +470,10 @@ mod tests {
 
     #[test]
     fn run_options() {
-        let default = RunArgs { el2: false, busybox: false, cpus: 1 };
+        let default = RunArgs { el2: false, busybox: false, cpus: 4 };
         assert_eq!(run_args(&[]), Ok(default));
-        let all = RunArgs { el2: true, busybox: true, cpus: 4 };
-        assert_eq!(run_args(&["--smp", "4", "--busybox", "--el2"]), Ok(all));
+        let all = RunArgs { el2: true, busybox: true, cpus: 1 };
+        assert_eq!(run_args(&["--smp", "1", "--busybox", "--el2"]), Ok(all));
         for wrong in [&["--smp"][..], &["--smp", "0"], &["--smp", "9"], &["--smp", "x"], &["--fast"]] {
             assert!(run_args(wrong).is_err(), "{wrong:?}");
         }

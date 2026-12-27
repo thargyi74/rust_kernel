@@ -75,10 +75,9 @@ fn open_create(start: &Arc<Inode>, path: &[u8], flags: &OpenFlags) -> Result<Arc
         }
         Err(e) => {
             // Linux takes the open file first (`path_openat`), so an open
-            // that fails with `-ENFILE` makes no file. Nothing ran since
-            // `create`, so the name is still ours.
+            // that fails with `-ENFILE` makes no file.
             if new {
-                ramfs::unlink(&dir, name)?;
+                ramfs::uncreate(&dir, name, &inode);
             }
             Err(e)
         }

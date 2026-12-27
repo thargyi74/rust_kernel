@@ -11,7 +11,9 @@ use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_n
 use crate::kernel::sched::gate;
 use crate::kernel::signal::fatal_signal_pending;
 use crate::kernel::task::{Task, TaskState};
-use crate::mm::mmap::{current_mm, user_pages_available};
+use crate::mm::mmap::{SharedMm, current_mm, user_pages_available};
+#[cfg(feature = "test-smp-reserve")]
+use crate::mm::reserve_test;
 use alloc::sync::Arc;
 use foundation::sync::SpinLock;
 use klib::mm::addr::PAGE_SIZE;
@@ -59,10 +61,8 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     let mm = if vfork {
         current_mm()
     } else {
-        // Under the space's lock: the copy reads every page through the
-        // linear map and makes no user copy.
-        match current_mm().map(|mm| mm.lock().duplicate()).transpose() {
-            Ok(mm) => mm.map(|mm| Arc::new(SpinLock::new(mm))),
+        match current_mm().map(|mm| dup_mm(&mm)).transpose() {
+            Ok(mm) => mm,
             Err(e) => return e,
         }
     };
@@ -101,6 +101,25 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
         }
     }
     i64::from(pid)
+}
+
+/// A copy of the caller's address space `mm` (`dup_mm`, `kernel/fork.c:1527`).
+/// `-ENOMEM` at once if it would not leave the kernel's reserve, and also if
+/// another CPU takes the pages meanwhile.
+fn dup_mm(mm: &SharedMm) -> Result<SharedMm, i64> {
+    // Its size cannot change before the copy: only this task uses it now.
+    let pages = mm.lock().copy_pages();
+    if !user_pages_available(pages) {
+        return Err(-ENOMEM);
+    }
+    #[cfg(feature = "test-smp-reserve")]
+    reserve_test::before_copy(mm);
+    // Under the space's lock: the copy reads every page through the linear
+    // map and makes no user copy.
+    let copy = mm.lock().duplicate();
+    #[cfg(feature = "test-smp-reserve")]
+    reserve_test::after_copy();
+    copy.map(|copy| Arc::new(SpinLock::new(copy)))
 }
 
 /// Sleeps until `child` has called [`mm_release`] (`fork.c:1445-1463`).

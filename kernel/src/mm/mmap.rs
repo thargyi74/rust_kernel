@@ -8,10 +8,9 @@
 //! The rules for the arguments of the calls are in `klib::mm::mmap`.
 
 use crate::kernel::sched::core::current;
-use crate::mm::memory::user_reserve;
 use alloc::sync::Arc;
-use foundation::mm::nr_free_pages;
 use foundation::mm::user_pt::{UserMapError, UserPageTable};
+use foundation::mm::{nr_free_pages, user_floor};
 use foundation::sync::SpinLock;
 use klib::mm::addr::PAGE_SIZE;
 use klib::mm::layout::{MMAP_MIN_ADDR, MMAP_TOP, TASK_SIZE};
@@ -59,10 +58,13 @@ pub fn current_mm() -> Option<SharedMm> {
     current().mm.lock().clone()
 }
 
-/// Whether `n` pages can go to user programs: at least the reserve must
-/// stay free for the kernel after that (M6 plan, Decision 4).
+/// Whether `n` pages can go to user programs now: at least the reserve must
+/// stay free for the kernel after that (M6 plan, Decision 4). It is an early
+/// answer, so that work which cannot succeed does not start. Another CPU may
+/// take pages right after it; so `foundation` checks again for each page that
+/// it gives to a program.
 pub fn user_pages_available(n: usize) -> bool {
-    nr_free_pages() >= n as u64 + user_reserve() as u64
+    nr_free_pages() >= n as u64 + user_floor()
 }
 
 /// The errno for a table error: only a lack of memory is `-ENOMEM`.
@@ -221,14 +223,16 @@ impl AddressSpace {
         self.pt.write(va, bytes).map_err(map_errno)
     }
 
+    /// How many pages [`duplicate`](Self::duplicate) takes.
+    pub fn copy_pages(&self) -> usize {
+        self.pt.owned_pages()
+    }
+
     /// A copy for `fork`: the same areas, and a copy of every mapped page
-    /// (Linux `dup_mm`; no copy-on-write, M4 plan, answer 3). Pages not
-    /// mapped yet stay demand-zero in the copy too. `-ENOMEM` at once if the
-    /// copy would not leave the kernel's reserve.
+    /// (no copy-on-write, M4 plan, answer 3). Pages not mapped yet stay
+    /// demand-zero in the copy too. `-ENOMEM` if only the kernel's reserve is
+    /// left on the way; then the pages of the half copy are free again.
     pub fn duplicate(&self) -> Result<AddressSpace, i64> {
-        if !user_pages_available(self.pt.owned_pages()) {
-            return Err(-ENOMEM);
-        }
         let pt = self.pt.duplicate().map_err(map_errno)?;
         Ok(AddressSpace::counted(pt, self.vmas.clone(), self.brk_start, self.brk))
     }

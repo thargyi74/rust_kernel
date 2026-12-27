@@ -38,8 +38,12 @@ test-smp-panic = []
 test-smp-panic-two = []
 # CPU 2 panics while CPU 1 is inside a message that never ends.
 test-smp-panic-console = []
+# CPU 1 panics while CPU 0 powers the machine off.
+test-smp-panic-off = []
 # `vforksmp`, as PID 1, uses one address space on two CPUs.
 test-smp-gate = []
+# `memtest reserve`, as PID 1, forks on two CPUs at once with little memory.
+test-smp-reserve = ["foundation/test-smp-reserve"]
 test-sea = ["foundation/test-hooks"]
 # PID 1 execs /init with argv[1] = "exit": init exits, and the kernel panics.
 test-init-exit = []

@@ -17,14 +17,14 @@ use klib::cpumask::CpuMask;
 use klib::uapi::errno::{EFAULT, EINVAL, EPERM, ESRCH};
 
 /// The CPUs that a user process may ask for (in Linux the cpuset decides,
-/// `cpuset_cpus_allowed`). Only CPU 0, until the rules for an address space
-/// that two CPUs use are tested (M7 plan, Tasks 11 and 12).
-pub const USER_CPUS: CpuMask = CpuMask::of(0);
+/// `cpuset_cpus_allowed`): every one that is online. The rules for an address
+/// space that two CPUs use come first (`foundation::mm::user_pt`), with the
+/// scenario `gate` as their test.
+pub const USER_CPUS: CpuMask = CpuMask::ALL;
 
-/// [`USER_CPUS`], or what the scenario `gate` allows its own processes.
+/// [`USER_CPUS`], or what the scenario `gate` allows.
 fn user_cpus() -> CpuMask {
-    let more = if cfg!(feature = "test-smp-gate") { gate::user_cpus() } else { None };
-    more.unwrap_or(USER_CPUS)
+    if cfg!(feature = "test-smp-gate") { gate::user_cpus() } else { USER_CPUS }
 }
 
 /// The bytes of a CPU mask (Linux `cpumask_size`): one `unsigned long`.

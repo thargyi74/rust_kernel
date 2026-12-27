@@ -12,3 +12,5 @@ klib = { path = "../klib" }
 [features]
 # Functions that fault on purpose, for the QEMU scenarios.
 test-hooks = []
+# Watch the pages that go to user programs, for the scenario `reserve-smp`.
+test-smp-reserve = []

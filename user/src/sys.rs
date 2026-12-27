@@ -77,6 +77,9 @@ const NR_WAIT4: u64 = 260;
 /// Only the kernel of the scenario `gate` has this one, for `vforksmp`
 /// (`kernel/src/kernel/sched/gate.rs`).
 pub const NR_GATE: u64 = 0x6761_7465;
+/// Only the kernel of the scenario `reserve-smp` has this one, for `memtest`
+/// (`kernel/src/mm/reserve_test.rs`).
+pub const NR_RESERVE: u64 = 0x7265_7376;
 
 /// Error numbers (`errno-base.h:6-36`, `errno.h:8`).
 pub const EPERM: i64 = 1;

@@ -3,7 +3,7 @@
 //! counterpart: `struct inode` (`include/linux/fs.h:762-858`) and
 //! `fs/inode.c`, cut down: a number, a mode, a link count and the contents.
 
-use crate::fs::ramfs::{Directory, ScratchData};
+use crate::fs::ramfs::{Directory, ScratchFile};
 use foundation::sync::SpinLock;
 use klib::uapi::stat::{S_IFDIR, S_IFMT, Stat, encode_dev};
 
@@ -39,9 +39,8 @@ pub enum InodeKind {
 pub enum FileData {
     /// In the archive built into the kernel: borrowed, and never changed.
     Archive(&'static [u8]),
-    /// In memory of its own: a file that a program created. A leaf lock,
-    /// never held across a user copy.
-    Scratch(SpinLock<ScratchData>),
+    /// In memory of its own: a file that a program created.
+    Scratch(ScratchFile),
 }
 
 impl Inode {
@@ -82,7 +81,7 @@ impl Inode {
         let (rdev, size) = match &self.kind {
             InodeKind::Dir(_) => (0, 0),
             InodeKind::File(FileData::Archive(bytes)) => (0, bytes.len()),
-            InodeKind::File(FileData::Scratch(data)) => (0, data.lock().size()),
+            InodeKind::File(FileData::Scratch(file)) => (0, file.data.lock().size()),
             InodeKind::CharDev { major, minor } => (encode_dev(*major, *minor), 0),
         };
         Stat { dev: RAMFS_DEV, ino: self.ino, mode: self.mode, nlink: self.nlink(), rdev, size: size as i64 }

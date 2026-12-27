@@ -266,9 +266,10 @@ pub fn launch() {
     LAUNCHED.store(true, Release);
 }
 
-/// The CPUs that a process may ask for, if they are more than usual.
-pub fn user_cpus() -> Option<CpuMask> {
-    LAUNCHED.load(Acquire).then_some(GATE_CPUS)
+/// The CPUs that a process may ask for in this kernel: before [`launch`] only
+/// CPU 0, so that nothing but `vforksmp` runs on two.
+pub fn user_cpus() -> CpuMask {
+    if LAUNCHED.load(Acquire) { GATE_CPUS } else { CpuMask::of(PARENT_CPU) }
 }
 
 /// Whether the running task is `who` in a round of `case`.

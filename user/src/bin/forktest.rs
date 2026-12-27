@@ -58,9 +58,6 @@ static LETTERS: [[u8; 2]; 26] = {
 /// `CLONE_VM` (`uapi/linux/sched.h:11`): refused without `CLONE_VFORK`.
 const CLONE_VM: u64 = 0x100;
 
-/// The CPUs that the kernel lets programs use (`USER_CPUS` in
-/// `kernel/src/kernel/sched/syscalls.rs`), also on a machine with more.
-const USER_CPUS: u64 = 1;
 /// A PID that no process has.
 const NO_PID: u64 = 999_999;
 /// Step 16's masks: one for the kernel to read, one for it to write.
@@ -331,14 +328,19 @@ fn affinity(step: u8) -> Result<(), u8> {
     let get = |pid: u64, len: u64, out: u64| syscall3(NR_SCHED_GETAFFINITY, pid, len, out);
     let parent = sys::getppid() as u64;
 
+    // All CPUs that there are. CPU 0 is always one of them.
+    check(sys::sched_setaffinity(u64::MAX) == 0, step)?;
+    let usable = sys::sched_getaffinity();
+    check(usable & 1 != 0 && sys::getcpu() >= 0 && usable & (1 << sys::getcpu()) != 0, step)?;
+
     // A call that fails changes nothing: no CPU in the mask, only CPUs that
-    // programs may not use, a bad address, no such process, another process.
-    let before = sys::sched_getaffinity();
-    let unchanged = || sys::sched_getaffinity() == before;
-    check(before != 0, step)?;
+    // are not there, a bad address, no such process, another process.
+    let unchanged = || sys::sched_getaffinity() == usable;
+    let first_missing = !usable & (usable + 1);
     check(sys::sched_setaffinity(0) == -EINVAL && unchanged(), step)?;
-    check(sys::sched_setaffinity(2) == -EINVAL && unchanged(), step)?;
-    check(sys::sched_setaffinity(!USER_CPUS) == -EINVAL && unchanged(), step)?;
+    check(sys::sched_setaffinity(first_missing) == -EINVAL && unchanged(), step)?;
+    check(sys::sched_setaffinity(!usable) == -EINVAL && unchanged(), step)?;
+    check(sys::sched_setaffinity(1 << 63) == -EINVAL && unchanged(), step)?;
     check(syscall3(NR_SCHED_SETAFFINITY, 0, 0, 0) == -EINVAL && unchanged(), step)?;
     check(set(0, UNMAPPED) == -EFAULT && unchanged(), step)?;
     check(set(NO_PID, mask) == -ESRCH && set(-1i64 as u64, mask) == -ESRCH && unchanged(), step)?;

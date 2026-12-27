@@ -8,13 +8,15 @@ use crate::boot::BootFdt;
 use crate::sync::SpinLock;
 use crate::{arch, console, irq};
 use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
 use klib::mm::buddy::{BuddyAllocator, Frame, PageBlock};
 use klib::mm::layout::{ImageLayout, LinearMap, THREAD_ALIGN, THREAD_SIZE, ioremap_va};
 use klib::mm::map::MapError;
 use klib::mm::memblock::{MAX_REGIONS, Memblock, MemblockError};
 
+#[cfg(feature = "test-smp-reserve")]
+pub mod floor_watch;
 pub mod heap;
 mod kernel_pt;
 pub mod kstack;
@@ -311,6 +313,41 @@ impl Pages {
 /// big enough or no allocator is installed yet.
 pub fn alloc_pages(order: u8) -> Option<Pages> {
     PAGES.lock().as_mut()?.alloc(order).map(|block| Pages { block })
+}
+
+/// How many pages must stay free for the kernel when one goes to a user
+/// program. 0 until [`set_user_floor`]. A plain load and store.
+static USER_FLOOR: AtomicU64 = AtomicU64::new(0);
+
+/// From now on, no page goes to a user program unless `pages` pages stay free
+/// after it (M7 plan, Decision 11). A kernel allocation that fails is a panic,
+/// so it may use these. Linux has watermarks for this (`min_free_kbytes` and
+/// `__zone_watermark_ok`, `mm/page_alloc.c:275`, `:3598`). The kernel calls
+/// this once, before the first user program.
+pub fn set_user_floor(pages: u64) {
+    USER_FLOOR.store(pages, Relaxed);
+}
+
+/// The number from [`set_user_floor`].
+pub fn user_floor() -> u64 {
+    USER_FLOOR.load(Relaxed)
+}
+
+/// One page for a user program, or for its page table. `None` if only the
+/// kernel's reserve would be left. The check and the allocation are one step,
+/// under the allocator's lock: two CPUs that both see the last free page above
+/// the floor must not both take one.
+pub(crate) fn alloc_user_page() -> Option<Pages> {
+    let mut pages = PAGES.lock();
+    let buddy = pages.as_mut()?;
+    let floor = user_floor();
+    let block = if buddy.free_pages() > floor { buddy.alloc(0) } else { None };
+    #[cfg(feature = "test-smp-reserve")]
+    let seen = floor_watch::record(buddy.free_pages(), floor, block.is_some());
+    drop(pages);
+    #[cfg(feature = "test-smp-reserve")]
+    floor_watch::check(seen);
+    block.map(|block| Pages { block })
 }
 
 /// Gives pages from [`alloc_pages`] back (Linux: `__free_pages`).

@@ -9,43 +9,37 @@
 use crate::kernel::sched::core::try_current;
 use crate::mm::mmap::current_mm;
 use crate::pr_info;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use foundation::mm::nr_free_pages;
+use foundation::mm::{nr_free_pages, set_user_floor};
 use foundation::user::UserFault;
 use klib::mm::addr::PAGE_SIZE;
 use klib::mm::vma::{FaultAccess, access_allowed};
 
 /// How many pages stay free for the kernel by default: 16 MiB (M6 plan,
 /// Decision 4). A kernel allocation that fails is a panic, so programs may
-/// not take the last page. Linux has watermarks for this
-/// (`min_free_kbytes`, `mm/page_alloc.c`).
-const USER_RESERVE_PAGES: usize = 4096;
-
-/// The reserve in use. A plain load and store.
-static USER_RESERVE: AtomicUsize = AtomicUsize::new(USER_RESERVE_PAGES);
+/// not take the last page: `foundation::mm::set_user_floor` keeps them from
+/// it.
+const USER_RESERVE_PAGES: u64 = 4096;
 
 /// The smallest reserve that `user_reserve_pages=` may ask for: 1 MiB. With
 /// less, a program could bring back the panic that the reserve prevents.
-const USER_RESERVE_MIN: usize = 256;
+const USER_RESERVE_MIN: u64 = 256;
 
-/// Changes the reserve to `pages` (`user_reserve_pages=`). Called once,
-/// before the first user program.
+/// Sets the reserve: the `asked` pages of `user_reserve_pages=`, or the
+/// default. Called once, before the first user program.
 ///
 /// # Panics
 ///
-/// Panics if `pages` is less than `USER_RESERVE_MIN` or more than half of
+/// Panics if `asked` is less than `USER_RESERVE_MIN` or more than half of
 /// the pages that are free now.
-pub fn set_user_reserve(pages: usize) {
-    if pages < USER_RESERVE_MIN || pages as u64 > nr_free_pages() / 2 {
-        panic!("user_reserve_pages={pages} is out of range");
+pub fn init_user_reserve(asked: Option<usize>) {
+    let pages = asked.map_or(USER_RESERVE_PAGES, |pages| pages as u64);
+    if asked.is_some() {
+        if pages < USER_RESERVE_MIN || pages > nr_free_pages() / 2 {
+            panic!("user_reserve_pages={pages} is out of range");
+        }
+        pr_info!("rust_kernel: user memory reserve: {} pages", pages);
     }
-    USER_RESERVE.store(pages, Relaxed);
-    pr_info!("rust_kernel: user memory reserve: {} pages", pages);
-}
-
-/// How many free pages an allocation of user pages must leave.
-pub fn user_reserve() -> usize {
-    USER_RESERVE.load(Relaxed)
+    set_user_floor(pages);
 }
 
 /// A translation fault at user address `addr`, by `access`: maps a zeroed

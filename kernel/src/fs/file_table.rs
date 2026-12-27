@@ -2,7 +2,7 @@
 //! Open files. Linux counterpart: `struct file` (`include/linux/fs.h:1255-1296`),
 //! `struct file_operations`, and `fs/file_table.c`, which counts them.
 
-use crate::fs::inode::{Inode, InodeKind};
+use crate::fs::inode::{FileData, Inode, InodeKind};
 use crate::kernel::locking::mutex::{Mutex, MutexGuard};
 use crate::kernel::task::Task;
 use alloc::boxed::Box;
@@ -169,6 +169,18 @@ impl File {
         match &self.inode.as_ref()?.kind {
             InodeKind::File(_) | InodeKind::Dir(_) => Some(self.pos_lock.lock()),
             InodeKind::CharDev { .. } => None,
+        }
+    }
+
+    /// Keeps all other writers out of the file for one call, also those that
+    /// opened it themselves ([`ScratchFile::write_turn`]). Take it after
+    /// [`lock_pos`](File::lock_pos). `None` for a file that is no scratch file.
+    ///
+    /// [`ScratchFile::write_turn`]: crate::fs::ramfs::ScratchFile::write_turn
+    pub fn lock_write(&self) -> Option<MutexGuard<'_>> {
+        match &self.inode.as_ref()?.kind {
+            InodeKind::File(FileData::Scratch(file)) => Some(file.write_turn.lock()),
+            _ => None,
         }
     }
 

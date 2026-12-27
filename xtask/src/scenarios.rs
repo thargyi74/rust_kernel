@@ -117,9 +117,400 @@ const CTRL_C_SCRIPT: &[Step] = &[
     Step { wait: "~ # ", send: b"poweroff -f\r" },
 ];
 
+/// Ctrl-C ends a program that makes no system call, on whatever CPU it runs.
+/// It has said that it runs before the key is typed.
+const CTRL_C_BUSY: &[Step] = &[
+    Step { wait: "~ # ", send: b"sh -c 'echo spin-re\"\"ady; while :; do :; done'\r" },
+    Step { wait: "spin-ready", send: b"\x03" },
+    wait("^C"),
+    Step { wait: "~ # ", send: b"echo \"st=$?\"\r" },
+    wait("st=130"),
+];
+
+/// The scenario `busybox-ctrl-c-smp`: that, and then all of `busybox-ctrl-c`.
+const CTRL_C_SMP_PARTS: &[&[Step]] = &[CTRL_C_BUSY, CTRL_C_SCRIPT];
+const CTRL_C_SMP_SCRIPT: [Step; total(CTRL_C_SMP_PARTS)] = join(CTRL_C_SMP_PARTS);
+
 /// The leak self-test, which runs before the shell, runs programs that fault
 /// on purpose. After the last self-test no program may.
 const NO_FAULT_IN_THE_SHELL: (&str, &[&str]) = ("rust_kernel: scheduler self-test OK", &["unhandled exception"]);
+
+/// All the texts, or steps, of `parts`, one part after the other. `N` is
+/// [`total`].
+const fn join<T: Copy, const N: usize>(parts: &[&[T]]) -> [T; N] {
+    let mut all = [parts[0][0]; N];
+    let (mut n, mut part) = (0, 0);
+    while part < parts.len() {
+        let mut i = 0;
+        while i < parts[part].len() {
+            all[n] = parts[part][i];
+            n += 1;
+            i += 1;
+        }
+        part += 1;
+    }
+    assert!(n == N);
+    all
+}
+
+/// How many entries `parts` have together.
+const fn total<T>(parts: &[&[T]]) -> usize {
+    let (mut n, mut part) = (0, 0);
+    while part < parts.len() {
+        n += parts[part].len();
+        part += 1;
+    }
+    n
+}
+
+/// The scenario `boot`: one CPU.
+const BOOT_PARTS: &[&[&str]] = &[BOOT_START, ONE_CPU, BOOT_PROGRAMS, SMPTEST_ONE_CPU, SPIN_ONE_CPU, POWER_DOWN];
+const BOOT: [&str; total(BOOT_PARTS)] = join(BOOT_PARTS);
+
+/// The scenario `boot-smp`: the same programs on four CPUs.
+const BOOT_SMP_PARTS: &[&[&str]] = &[BOOT_START, FOUR_CPUS, BOOT_PROGRAMS, SMPTEST, SPIN_SMP, POWER_DOWN];
+const BOOT_SMP: [&str; total(BOOT_SMP_PARTS)] = join(BOOT_SMP_PARTS);
+const BOOT_SMP_ANYWHERE_PARTS: &[&[&str]] = &[BOOT_ANYWHERE, SPIN_SMP_ANYWHERE];
+const BOOT_SMP_ANYWHERE: [&str; total(BOOT_SMP_ANYWHERE_PARTS)] = join(BOOT_SMP_ANYWHERE_PARTS);
+
+/// Up to the start of PID 1.
+const BOOT_START: &[&str] = &[
+    "rust_kernel: booting on aarch64",
+    "rust_kernel: CurrentEL = EL1",
+    "rust_kernel: dtb at 0x",
+    "version 17",
+    "psci: probing for conduit method from DT.",
+    "Early memory node ranges",
+    "  node   0: [mem 0x0000000040000000-0x000000005fffffff]",
+    "rust_kernel: MMU on",
+    "rust_kernel: ID_AA64MMFR1_EL1: PAN=0 HAFDBS=0",
+    "rust_kernel: spinlock self-test OK",
+    // K/524288K proves the 512 MiB came from the device tree.
+    "Memory: ",
+    "K/524288K available",
+    "rust_kernel: page allocator self-test OK",
+    "rust_kernel: heap self-test OK",
+    "rust_kernel: kernel stack self-test OK",
+    "rust_kernel: user page table self-test OK",
+    "rust_kernel: uaccess self-test OK",
+    "rust_kernel: irq self-test OK (SGI 15, on the IRQ stack)",
+    // The frequency is not pinned: QEMU picks it.
+    "arch_timer: cp15 timer running at ",
+    "MHz (virt).",
+    "rust_kernel: tick self-test OK (HZ=250, 25 jiffies in ",
+    "rust_kernel: context switch self-test OK (4 switches, TLS kept)",
+    // `rest_init` prints it before idle first runs.
+    "rust_kernel: boot stack: ",
+];
+
+/// `kernel_init` starts the other CPUs, and there are none.
+const ONE_CPU: &[&str] = &["smp: Brought up 1 node, 1 CPU"];
+
+/// It has started three more.
+const FOUR_CPUS: &[&str] = &["smp: Brought up 1 node, 4 CPUs", "rust_kernel: smp self-test OK (4 CPUs answered)"];
+
+/// The kernel's last self-tests, and the programs that `init` runs one after
+/// the other. The lines are in this order on any number of CPUs: `init` waits
+/// for each program, and the programs wait for the children that print.
+const BOOT_PROGRAMS: &[&str] = &[
+    // Then it unpacks the built-in archive.
+    "rust_kernel: rootfs: 26 entries unpacked from the built-in initramfs",
+    "rust_kernel: path walk self-test OK",
+    // PID 1 is `kernel_init`; its children take PIDs 2-5.
+    "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
+    // Five runs of each after a warm-up leave every live count as
+    // it was.
+    "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest, sigtest and smptest; \
+     pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged)",
+    "rust_kernel: scheduler self-test OK (sched-a ",
+    // PID 1 execs /init, which runs each program as its child.
+    // The PIDs are not pinned: the leak test uses a number of
+    // them that depends on forktest. The first user program, at
+    // EL0 (Review Focus 1-3):
+    "Hello from EL0!",
+    "hello: argc 1, argv[0] hello",
+    "hello: envp[0] HOME=/",
+    "rust_kernel: unknown system call 18446744073709551615",
+    "hello: unknown system call gives -ENOSYS",
+    "hello: write from a kernel address gives -EFAULT",
+    "hello: write to fd 3 gives -EBADF",
+    "hello: write from an unmapped address gives -EFAULT",
+    "hello: write running off a mapped page gives -EFAULT",
+    "hello: a zero-length read from the console gives 0",
+    "hello: close of fd 3 gives -EBADF",
+    "hello: a zero-length write from a kernel address gives -EFAULT",
+    "hello: .data and .bss work",
+    "init: hello[",
+    "] exited with code 0",
+    // A user fault kills only that process (Review Focus 5).
+    "fault: reading kernel memory at 0x40080000",
+    "]: unhandled exception: DABT (lower EL), ESR 0x",
+    "level 3 permission fault",
+    "pc : 0000000000400",
+    "init: fault[",
+    "] killed by signal 11",
+    "fault: overflowing the user stack",
+    "]: unhandled exception: DABT (lower EL), ESR 0x",
+    "translation fault",
+    "init: fault[",
+    "] killed by signal 11",
+    "undef: running an undefined instruction",
+    "]: unhandled exception: undefined instruction",
+    "init: undef[",
+    "] killed by signal 4",
+    // fork, wait4, getpid and getppid (Review Focus 2-3).
+    "forktest: getppid is 1 OK",
+    "forktest: clone with CLONE_VM gives -EINVAL OK",
+    "forktest: fork, exit 42 and wait OK",
+    "forktest: wait4 with no child gives -ECHILD OK",
+    "forktest: wait4 WNOHANG OK",
+    "forktest: wait4 with unknown options gives -EINVAL OK",
+    "forktest: wait4 into read-only text gives -EFAULT, child reaped OK",
+    "forktest: orphan adopted by init OK",
+    // A failed exec leaves the caller running (Review Focus 1).
+    "forktest: execve of a missing file gives -ENOENT OK",
+    "forktest: execve of a file that is not ELF gives -ENOEXEC OK",
+    "forktest: execve with a bad filename gives -EFAULT, a long one -ENAMETOOLONG OK",
+    "forktest: execve with a bad argv string gives -EFAULT, too many gives -E2BIG OK",
+    "hello: argv[1] from-exec",
+    "hello: envp[0] K=V",
+    "forktest: fork+exec+wait OK",
+    // A task at EL0 is switched out on the tick (Decision 6).
+    "forktest: a spinning child preempted its parent OK",
+    "forktest: 1800 short arguments arrive whole OK",
+    // The CPUs of a process (M7 plan, Task 10).
+    "forktest: sched_setaffinity, sched_getaffinity and getcpu OK",
+    "init: forktest[",
+    "] exited with code 0",
+    // Files (M5): openat, read, close and dup3.
+    "fstest: open and read /etc/message OK",
+    "fstest: a second open has its own position OK",
+    "fstest: read to EOF OK",
+    "fstest: read into a bad buffer gives -EFAULT, position kept OK",
+    "fstest: path lookup errors OK",
+    "fstest: directories and open flags OK",
+    "fstest: openat relative to a directory fd OK",
+    "fstest: close, and the lowest free fd is reused OK",
+    "fstest: dup3 shares a position and replaces the target OK",
+    "fstest: 64 fds, then -EMFILE OK",
+    // fds across fork and exec.
+    "fstest: fork shares the open file, not the table OK",
+    "fstest: a failed exec keeps every fd OK",
+    "fstest: exec closes close-on-exec fds only OK",
+    // Scratch files (M5 plan, Review Focus 1, 2 and 5).
+    "fstest: create, write and read back /tmp/a OK",
+    "fstest: the boot files cannot be changed OK",
+    "fstest: an unlinked file lives while it is open OK",
+    "fstest: /tmp limits give -ENOSPC and -EFBIG OK",
+    // File information, lists, the working directory (M6 plan, Task 13).
+    "fstest: newfstatat tells type, size and mode OK",
+    "fstest: fstat OK",
+    "fstest: getdents64 lists every name once OK",
+    "fstest: removing while listing skips nothing OK",
+    "fstest: chdir and getcwd OK",
+    "fstest: fcntl OK",
+    "fstest: O_APPEND OK",
+    "fstest: writev, uname, ids OK",
+    "fstest: two names, one file OK",
+    "fstest: /dev/null OK",
+    "init: fstest[",
+    "] exited with code 0",
+    // Pipes (Review Focus 2 and 3).
+    "pipetest: pipe2 gives a read end and a write end OK",
+    "pipetest: read with a bad buffer keeps the data OK",
+    "pipetest: nonblocking empty and full OK",
+    "pipetest: EOF after the writer closes OK",
+    "pipetest: write with no reader gives -EPIPE OK",
+    "pipetest: pipe2 with a bad pointer leaks no fd OK",
+    "pipetest: pipe2 with one free slot gives -EMFILE OK",
+    "pipetest: a blocked reader wakes at EOF OK",
+    "pipetest: a blocked writer gets -EPIPE when the reader goes OK",
+    // The M5 exit test, and PIPE_BUF.
+    "pipetest: cat /etc/message through a pipe: 12288 bytes, then EOF OK",
+    "pipetest: two writers' 4096-byte records stay whole OK",
+    "pipetest: a small writev is one record OK",
+    "pipetest: ppoll on pipes OK",
+    "init: pipetest[",
+    "] exited with code 0",
+    // FP/SIMD registers per process (M6 plan, Task 6).
+    "fptest: a new program starts with zeros OK",
+    "fptest: a system call keeps the registers OK",
+    "fptest: a fork child starts with the parent's values, and changes stay separate OK",
+    "fptest: two processes keep their own values under preemption OK",
+    "fptest: a failed exec keeps them; a new program does not see them OK",
+    "init: fptest[",
+    "] exited with code 0",
+    // mmap, munmap, brk and the memory reserve (M6 plan, Task 7).
+    "memtest: brk grows, shrinks and gives zeros again OK",
+    "memtest: mmap gives zeroed memory OK",
+    "memtest: munmap in the middle leaves both sides OK",
+    "memtest: a guard page over the heap OK",
+    "memtest: bad requests OK",
+    "memtest: a read into unmapped memory gives -EFAULT OK",
+    "memtest: the area limit gives -ENOMEM OK",
+    "Out of memory: Killed process ",
+    "memtest: a program that eats all memory dies alone OK",
+    "memtest: fork without enough memory gives -ENOMEM OK",
+    "memtest: vfork and exec cannot take the kernel's reserve OK",
+    "init: memtest[",
+    "] exited with code 0",
+    // A static PIE relocates itself (M6 plan, Task 8).
+    "pie: loaded at the ET_DYN base OK",
+    "pie: AT_PHDR and AT_ENTRY hold real addresses OK",
+    "pie: a static pointer was relocated OK",
+    "pie: args: [from-init]",
+    "init: pie[",
+    "] exited with code 0",
+    // vfork (M6 plan, Task 9).
+    "vforktest: the child's write is seen, and the parent did not run early OK",
+    "vforktest: exec releases the parent OK",
+    "vforktest: a failed exec keeps the parent asleep OK",
+    "vforktest: a child killed by a fault wakes the parent OK",
+    "vforktest: fds are separate OK",
+    "vforktest: other flag words give -EINVAL OK",
+    "init: vforktest[",
+    "] exited with code 0",
+    // Signals (M6 plan, Task 10).
+    "sigtest: a default signal kills a child OK",
+    "sigtest: kill checks its arguments OK",
+    "sigtest: ignored signals do nothing OK",
+    "sigtest: a blocked signal waits OK",
+    "sigtest: PID 1 survives SIGKILL OK",
+    "sigtest: vfork and SIGKILL OK",
+    "unhandled exception: User debug trap",
+    "sigtest: brk gives SIGTRAP OK",
+    // Handlers and rt_sigreturn (Task 11; Review Focus 1).
+    "sigtest: a handler runs, and every register comes back OK",
+    "sigtest: a forged frame gives SIGSEGV OK",
+    "sigtest: flags and masks OK",
+    // Interrupted calls (Task 12; Review Focus 2).
+    "sigtest: read without SA_RESTART gives -EINTR OK",
+    "sigtest: read with SA_RESTART goes on OK",
+    "sigtest: wait4, both ways OK",
+    "sigtest: a SIGCHLD handler does not change wait4's result OK",
+    "sigtest: a write that moved bytes returns their count OK",
+    "sigtest: SIGPIPE kills by default OK",
+    "sigtest: rt_sigsuspend OK",
+    "sigtest: ignored SIGCHLD leaves no zombie OK",
+    "sigtest: groups OK",
+    "sigtest: setsid and setpgid errors OK",
+    "sigtest: SIGKILL ends a process that sleeps OK",
+    "init: sigtest[",
+    "] exited with code 0",
+];
+
+/// Programs on several CPUs at once (M7 plan, Task 12).
+const SMPTEST: &[&str] = &[
+    "smptest: a read gives no more than a full pipe OK",
+    "smptest: two readers of one pipe get every word once OK",
+    "smptest: two readers of one open file get every word once OK",
+    "smptest: two programs that append never mix their records OK",
+    "smptest: 8 busy programs use more than one CPU OK",
+    "smptest: a program moves between two busy CPUs OK",
+    "smptest: a signal from CPU 0 to a busy CPU 1 OK, after ",
+    "init: smptest[",
+    "] exited with code 0",
+];
+const SMPTEST_ONE_CPU: &[&str] =
+    &["smptest: skipped, there is only one CPU", "init: smptest[", "] exited with code 0"];
+
+const SPIN_ONE_CPU: &[&str] = &[
+    // Two spinning processes interleave under preemption, each
+    // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
+    // other process to have made progress since the one before.
+    "spin 1: round 2 OK",
+    "spin 2: round 4 OK",
+    "spin 1: round 6 OK",
+    "spin 2: round 8 OK",
+    // spin 2 ends after its last round, and init reaps it after.
+    "spin 2: done",
+    "init: spin[",
+    "] exited with code 0",
+];
+
+/// The two spinning processes, each on a CPU of its own. Which one is ahead
+/// depends on the CPUs, so their lines are in [`SPIN_SMP_ANYWHERE`].
+const SPIN_SMP: &[&str] = &["init: spin[", "] exited with code 0", "init: spin[", "] exited with code 0"];
+const SPIN_SMP_ANYWHERE: &[&str] = &["spin 1: round 8 OK", "spin 2: round 8 OK", "spin 2: done"];
+
+/// `init` powers off (`kernel_power_off`, `reboot.c:721`).
+const POWER_DOWN: &[&str] = &["reboot: Power down"];
+
+/// `forktest`'s orphan is reaped by `init` whenever it exits: before or after
+/// `forktest` itself. `spin 1` started first, so it may end (and be reaped)
+/// before or after `spin 2`'s last round. The kernel prints one line for each
+/// forged frame of `sigtest`. It names an unknown call only once, for the first
+/// `fstest` of the leak test.
+const BOOT_ANYWHERE: &[&str] = &[
+    "init: reaped orphan [",
+    "spin 1: done",
+    "]: bad frame in rt_sigreturn: pc=",
+    "rust_kernel: unknown system call 71 (sendfile)",
+];
+
+const BOOT_FORBIDDEN: &[&str] = &[
+    "Kernel panic",
+    "wrong address",
+    "Internal error",
+    "Unhandled",
+    "Unable to handle kernel",
+    "hello: FAIL",
+    "forktest: FAIL",
+    "fstest: FAIL",
+    "cat: FAIL",
+    "pipetest: FAIL",
+    "fptest: FAIL",
+    "memtest: FAIL",
+    "pie: FAIL",
+    "vforktest: FAIL",
+    "vforksmp: FAIL",
+    "sigtest: FAIL",
+    "smptest: FAIL",
+    "user panic",
+    "init: FAIL",
+    "spin 1: FAIL",
+    "spin 2: FAIL",
+];
+
+/// What somebody types in the scenarios `tty` and `tty-smp`. `ttytest` asks for
+/// each answer.
+const TTY_SCRIPT: &[Step] = &[
+    Step { wait: "ttytest: ready 1", send: b"abc\r" },
+    Step { wait: "ttytest: ready 2", send: b"abX\x7fc\r" },
+    Step { wait: "ttytest: ready 3", send: b"xy\x04" },
+    Step { wait: "ttytest: ready 3b", send: b"\x04" },
+    Step { wait: "ttytest: ready 4", send: &LONG_LINE },
+    Step { wait: "ttytest: ready 4b", send: b"ok\r" },
+    Step { wait: "ttytest: ready 5", send: b"q" },
+    Step { wait: "ttytest: ready 5b", send: b"\x03" },
+    Step { wait: "ttytest: ready 6", send: b"half" },
+    Step { wait: "ttytest: ready 9", send: b"k" },
+    Step { wait: "ttytest: ready 11", send: b"\x03" },
+];
+
+/// What `ttytest` prints. The order is the same on several CPUs: the terminal
+/// writes the echo before it lets anybody read the line.
+const TTYTEST: &[&str] = &[
+    // The echo, on its own line, and then the answer.
+    "ttytest: ready 1\nabc\nttytest: a line OK",
+    "ttytest: ready 2\nabX\x08 \x08c\nttytest: erase OK",
+    // A Ctrl-D is not shown.
+    "ttytest: ready 3\nxyttytest: ready 3b\nttytest: Ctrl-D OK",
+    "ttytest: 5,000 letters OK",
+    // No echo in raw mode.
+    "ttytest: ready 5\nttytest: ready 5b\nttytest: raw mode OK",
+    "ttytest: keys typed early OK",
+    "ttytest: ioctl errors OK",
+    "ttytest: a nonblocking read gives -EAGAIN OK",
+    "ttytest: ppoll on the terminal OK",
+    "ttytest: nanosleep OK",
+    "ttytest: ready 11\n^C",
+    "ttytest: job control OK",
+];
+const TTY_PARTS: &[&[&str]] = &[&["Kernel command line: rdinit=/ttytest"], ONE_CPU, TTYTEST, POWER_DOWN];
+const TTY: [&str; total(TTY_PARTS)] = join(TTY_PARTS);
+const TTY_SMP_PARTS: &[&[&str]] = &[&["Kernel command line: rdinit=/ttytest"], FOUR_CPUS, TTYTEST, POWER_DOWN];
+const TTY_SMP: [&str; total(TTY_SMP_PARTS)] = join(TTY_SMP_PARTS);
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -131,267 +522,10 @@ pub const SCENARIOS: &[Scenario] = &[
         cmdline: "",
         script: &[],
         expect: Expect {
-            must_contain: &[
-                "rust_kernel: booting on aarch64",
-                "rust_kernel: CurrentEL = EL1",
-                "rust_kernel: dtb at 0x",
-                "version 17",
-                "psci: probing for conduit method from DT.",
-                "Early memory node ranges",
-                "  node   0: [mem 0x0000000040000000-0x000000005fffffff]",
-                "rust_kernel: MMU on",
-                "rust_kernel: ID_AA64MMFR1_EL1: PAN=0 HAFDBS=0",
-                "rust_kernel: spinlock self-test OK",
-                // K/524288K proves the 512 MiB came from the device tree.
-                "Memory: ",
-                "K/524288K available",
-                "rust_kernel: page allocator self-test OK",
-                "rust_kernel: heap self-test OK",
-                "rust_kernel: kernel stack self-test OK",
-                "rust_kernel: user page table self-test OK",
-                "rust_kernel: uaccess self-test OK",
-                "rust_kernel: irq self-test OK (SGI 15, on the IRQ stack)",
-                // The frequency is not pinned: QEMU picks it.
-                "arch_timer: cp15 timer running at ",
-                "MHz (virt).",
-                "rust_kernel: tick self-test OK (HZ=250, 25 jiffies in ",
-                "rust_kernel: context switch self-test OK (4 switches, TLS kept)",
-                // `rest_init` prints it before idle first runs.
-                "rust_kernel: boot stack: ",
-                // `kernel_init` starts the other CPUs, and there are none.
-                "smp: Brought up 1 node, 1 CPU",
-                // Then it unpacks the built-in archive.
-                "rust_kernel: rootfs: 25 entries unpacked from the built-in initramfs",
-                "rust_kernel: path walk self-test OK",
-                // PID 1 is `kernel_init`; its children take PIDs 2-5.
-                "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
-                // Five runs of each after a warm-up leave every live count as
-                // it was.
-                "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest and sigtest; \
-                 pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged)",
-                "rust_kernel: scheduler self-test OK (sched-a ",
-                // PID 1 execs /init, which runs each program as its child.
-                // The PIDs are not pinned: the leak test uses a number of
-                // them that depends on forktest. The first user program, at
-                // EL0 (Review Focus 1-3):
-                "Hello from EL0!",
-                "hello: argc 1, argv[0] hello",
-                "hello: envp[0] HOME=/",
-                "rust_kernel: unknown system call 18446744073709551615",
-                "hello: unknown system call gives -ENOSYS",
-                "hello: write from a kernel address gives -EFAULT",
-                "hello: write to fd 3 gives -EBADF",
-                "hello: write from an unmapped address gives -EFAULT",
-                "hello: write running off a mapped page gives -EFAULT",
-                "hello: a zero-length read from the console gives 0",
-                "hello: close of fd 3 gives -EBADF",
-                "hello: a zero-length write from a kernel address gives -EFAULT",
-                "hello: .data and .bss work",
-                "init: hello[",
-                "] exited with code 0",
-                // A user fault kills only that process (Review Focus 5).
-                "fault: reading kernel memory at 0x40080000",
-                "]: unhandled exception: DABT (lower EL), ESR 0x",
-                "level 3 permission fault",
-                "pc : 0000000000400",
-                "init: fault[",
-                "] killed by signal 11",
-                "fault: overflowing the user stack",
-                "]: unhandled exception: DABT (lower EL), ESR 0x",
-                "translation fault",
-                "init: fault[",
-                "] killed by signal 11",
-                "undef: running an undefined instruction",
-                "]: unhandled exception: undefined instruction",
-                "init: undef[",
-                "] killed by signal 4",
-                // fork, wait4, getpid and getppid (Review Focus 2-3).
-                "forktest: getppid is 1 OK",
-                "forktest: clone with CLONE_VM gives -EINVAL OK",
-                "forktest: fork, exit 42 and wait OK",
-                "forktest: wait4 with no child gives -ECHILD OK",
-                "forktest: wait4 WNOHANG OK",
-                "forktest: wait4 with unknown options gives -EINVAL OK",
-                "forktest: wait4 into read-only text gives -EFAULT, child reaped OK",
-                "forktest: orphan adopted by init OK",
-                // A failed exec leaves the caller running (Review Focus 1).
-                "forktest: execve of a missing file gives -ENOENT OK",
-                "forktest: execve of a file that is not ELF gives -ENOEXEC OK",
-                "forktest: execve with a bad filename gives -EFAULT, a long one -ENAMETOOLONG OK",
-                "forktest: execve with a bad argv string gives -EFAULT, too many gives -E2BIG OK",
-                "hello: argv[1] from-exec",
-                "hello: envp[0] K=V",
-                "forktest: fork+exec+wait OK",
-                // A task at EL0 is switched out on the tick (Decision 6).
-                "forktest: a spinning child preempted its parent OK",
-                "forktest: 1800 short arguments arrive whole OK",
-                // The CPUs of a process (M7 plan, Task 10).
-                "forktest: sched_setaffinity, sched_getaffinity and getcpu OK",
-                "init: forktest[",
-                "] exited with code 0",
-                // Files (M5): openat, read, close and dup3.
-                "fstest: open and read /etc/message OK",
-                "fstest: a second open has its own position OK",
-                "fstest: read to EOF OK",
-                "fstest: read into a bad buffer gives -EFAULT, position kept OK",
-                "fstest: path lookup errors OK",
-                "fstest: directories and open flags OK",
-                "fstest: openat relative to a directory fd OK",
-                "fstest: close, and the lowest free fd is reused OK",
-                "fstest: dup3 shares a position and replaces the target OK",
-                "fstest: 64 fds, then -EMFILE OK",
-                // fds across fork and exec.
-                "fstest: fork shares the open file, not the table OK",
-                "fstest: a failed exec keeps every fd OK",
-                "fstest: exec closes close-on-exec fds only OK",
-                // Scratch files (M5 plan, Review Focus 1, 2 and 5).
-                "fstest: create, write and read back /tmp/a OK",
-                "fstest: the boot files cannot be changed OK",
-                "fstest: an unlinked file lives while it is open OK",
-                "fstest: /tmp limits give -ENOSPC and -EFBIG OK",
-                // File information, lists, the working directory (M6 plan, Task 13).
-                "fstest: newfstatat tells type, size and mode OK",
-                "fstest: fstat OK",
-                "fstest: getdents64 lists every name once OK",
-                "fstest: removing while listing skips nothing OK",
-                "fstest: chdir and getcwd OK",
-                "fstest: fcntl OK",
-                "fstest: O_APPEND OK",
-                "fstest: writev, uname, ids OK",
-                "fstest: two names, one file OK",
-                "fstest: /dev/null OK",
-                "init: fstest[",
-                "] exited with code 0",
-                // Pipes (Review Focus 2 and 3).
-                "pipetest: pipe2 gives a read end and a write end OK",
-                "pipetest: read with a bad buffer keeps the data OK",
-                "pipetest: nonblocking empty and full OK",
-                "pipetest: EOF after the writer closes OK",
-                "pipetest: write with no reader gives -EPIPE OK",
-                "pipetest: pipe2 with a bad pointer leaks no fd OK",
-                "pipetest: pipe2 with one free slot gives -EMFILE OK",
-                "pipetest: a blocked reader wakes at EOF OK",
-                "pipetest: a blocked writer gets -EPIPE when the reader goes OK",
-                // The M5 exit test, and PIPE_BUF.
-                "pipetest: cat /etc/message through a pipe: 12288 bytes, then EOF OK",
-                "pipetest: two writers' 4096-byte records stay whole OK",
-                "pipetest: a small writev is one record OK",
-                "pipetest: ppoll on pipes OK",
-                "init: pipetest[",
-                "] exited with code 0",
-                // FP/SIMD registers per process (M6 plan, Task 6).
-                "fptest: a new program starts with zeros OK",
-                "fptest: a system call keeps the registers OK",
-                "fptest: a fork child starts with the parent's values, and changes stay separate OK",
-                "fptest: two processes keep their own values under preemption OK",
-                "fptest: a failed exec keeps them; a new program does not see them OK",
-                "init: fptest[",
-                "] exited with code 0",
-                // mmap, munmap, brk and the memory reserve (M6 plan, Task 7).
-                "memtest: brk grows, shrinks and gives zeros again OK",
-                "memtest: mmap gives zeroed memory OK",
-                "memtest: munmap in the middle leaves both sides OK",
-                "memtest: a guard page over the heap OK",
-                "memtest: bad requests OK",
-                "memtest: a read into unmapped memory gives -EFAULT OK",
-                "memtest: the area limit gives -ENOMEM OK",
-                "Out of memory: Killed process ",
-                "memtest: a program that eats all memory dies alone OK",
-                "memtest: fork without enough memory gives -ENOMEM OK",
-                "memtest: vfork and exec cannot take the kernel's reserve OK",
-                "init: memtest[",
-                "] exited with code 0",
-                // A static PIE relocates itself (M6 plan, Task 8).
-                "pie: loaded at the ET_DYN base OK",
-                "pie: AT_PHDR and AT_ENTRY hold real addresses OK",
-                "pie: a static pointer was relocated OK",
-                "pie: args: [from-init]",
-                "init: pie[",
-                "] exited with code 0",
-                // vfork (M6 plan, Task 9).
-                "vforktest: the child's write is seen, and the parent did not run early OK",
-                "vforktest: exec releases the parent OK",
-                "vforktest: a failed exec keeps the parent asleep OK",
-                "vforktest: a child killed by a fault wakes the parent OK",
-                "vforktest: fds are separate OK",
-                "vforktest: other flag words give -EINVAL OK",
-                "init: vforktest[",
-                "] exited with code 0",
-                // Signals (M6 plan, Task 10).
-                "sigtest: a default signal kills a child OK",
-                "sigtest: kill checks its arguments OK",
-                "sigtest: ignored signals do nothing OK",
-                "sigtest: a blocked signal waits OK",
-                "sigtest: PID 1 survives SIGKILL OK",
-                "sigtest: vfork and SIGKILL OK",
-                "unhandled exception: User debug trap",
-                "sigtest: brk gives SIGTRAP OK",
-                // Handlers and rt_sigreturn (Task 11; Review Focus 1).
-                "sigtest: a handler runs, and every register comes back OK",
-                "sigtest: a forged frame gives SIGSEGV OK",
-                "sigtest: flags and masks OK",
-                // Interrupted calls (Task 12; Review Focus 2).
-                "sigtest: read without SA_RESTART gives -EINTR OK",
-                "sigtest: read with SA_RESTART goes on OK",
-                "sigtest: wait4, both ways OK",
-                "sigtest: a SIGCHLD handler does not change wait4's result OK",
-                "sigtest: a write that moved bytes returns their count OK",
-                "sigtest: SIGPIPE kills by default OK",
-                "sigtest: rt_sigsuspend OK",
-                "sigtest: ignored SIGCHLD leaves no zombie OK",
-                "sigtest: groups OK",
-                "sigtest: setsid and setpgid errors OK",
-                "sigtest: SIGKILL ends a process that sleeps OK",
-                "init: sigtest[",
-                "] exited with code 0",
-                // Two spinning processes interleave under preemption, each
-                // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
-                // other process to have made progress since the one before.
-                "spin 1: round 2 OK",
-                "spin 2: round 4 OK",
-                "spin 1: round 6 OK",
-                "spin 2: round 8 OK",
-                // spin 2 ends after its last round, and init reaps it after.
-                "spin 2: done",
-                "init: spin[",
-                "] exited with code 0",
-                // `init` powers off (`kernel_power_off`, `reboot.c:721`).
-                "reboot: Power down",
-            ],
-            // forktest's orphan is reaped by `init` whenever it exits: before
-            // or after forktest itself. spin 1 started first, so it may end
-            // (and be reaped) before or after spin 2's last round. The kernel
-            // prints one line for each forged frame of sigtest. It names an
-            // unknown call only once, for the first fstest of the leak test.
-            must_contain_anywhere: &[
-                "init: reaped orphan [",
-                "spin 1: done",
-                "]: bad frame in rt_sigreturn: pc=",
-                "rust_kernel: unknown system call 71 (sendfile)",
-            ],
+            must_contain: &BOOT,
+            must_contain_anywhere: BOOT_ANYWHERE,
             once: &[],
-            must_not_contain: &[
-                "Kernel panic",
-                "wrong address",
-                "Internal error",
-                "Unhandled",
-                "Unable to handle kernel",
-                "hello: FAIL",
-                "forktest: FAIL",
-                "fstest: FAIL",
-                "cat: FAIL",
-                "pipetest: FAIL",
-                "fptest: FAIL",
-                "memtest: FAIL",
-                "pie: FAIL",
-                "vforktest: FAIL",
-                "vforksmp: FAIL",
-                "sigtest: FAIL",
-                "user panic",
-                "init: FAIL",
-                "spin 1: FAIL",
-                "spin 2: FAIL",
-            ],
+            must_not_contain: BOOT_FORBIDDEN,
             must_not_contain_after: None,
         },
         // The debug boot takes about 36 s on the test PC (2026-12-26): 19 s
@@ -399,6 +533,25 @@ pub const SCENARIOS: &[Scenario] = &[
         // the leak self-test.
         allowed_unknown: None,
         timeout: Duration::from_secs(120),
+    },
+    Scenario {
+        // `boot` again, with every program on any of four CPUs.
+        name: "boot-smp",
+        features: &[],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "",
+        script: &[],
+        expect: Expect {
+            must_contain: &BOOT_SMP,
+            must_contain_anywhere: &BOOT_SMP_ANYWHERE,
+            once: &[],
+            must_not_contain: BOOT_FORBIDDEN,
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(180),
     },
     Scenario {
         name: "panic",
@@ -719,6 +872,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: forced wake-up self-test OK (100 during a switch, 100 during a move, 100 with an old CPU number)",
                 "rust_kernel: wake-up self-test OK (4 pairs that move, 80000 turns)",
                 "rust_kernel: balance self-test OK (8 tasks on 4 CPUs)",
+                "rust_kernel: pull self-test OK (from CPU 2, although CPU 1 is fuller)",
                 "rust_kernel: mutex self-test OK (4 CPUs, 20000 turns)",
                 "reboot: Power down",
             ],
@@ -756,6 +910,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "rust_kernel: forced wake-up self-test OK (100 during a switch, 100 during a move, 100 with an old CPU number)",
                 "rust_kernel: wake-up self-test OK (4 pairs that move, 80000 turns)",
                 "rust_kernel: balance self-test OK (8 tasks on 8 CPUs)",
+                "rust_kernel: pull self-test OK (from CPU 2, although CPU 1 is fuller)",
                 "rust_kernel: mutex self-test OK (8 CPUs, 40000 turns)",
                 "reboot: Power down",
             ],
@@ -880,6 +1035,32 @@ pub const SCENARIOS: &[Scenario] = &[
         timeout: Duration::from_secs(20),
     },
     Scenario {
+        // CPU 1 panics while CPU 0 powers the machine off. CPU 0 must not cut
+        // the report off. CPU 1 has its interrupts masked, so whether CPU 0
+        // still says "SMP: failed to stop" depends on the time.
+        name: "smp-panic-off",
+        features: &["test-smp-panic-off"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "smp: Brought up 1 node, 4 CPUs",
+                "reboot: Power down",
+                "Kernel panic - not syncing: smp-panic-off: CPU 1 gives up",
+                "---[ end Kernel panic - not syncing: smp-panic-off: CPU 1 gives up ]---",
+            ],
+            must_contain_anywhere: &[],
+            once: &["\nKernel panic - not syncing: ", "\n---[ end Kernel panic - not syncing: "],
+            must_not_contain: &["recursive"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(20),
+    },
+    Scenario {
         // The gate before user programs run on every CPU: `vforksmp`, as
         // PID 1, uses one address space on two CPUs. The kernel checks the
         // place and the order of every step, and counts only the rounds in
@@ -918,6 +1099,37 @@ pub const SCENARIOS: &[Scenario] = &[
         },
         allowed_unknown: None,
         timeout: Duration::from_secs(120),
+    },
+    Scenario {
+        // Two programs fork at the same time, on CPUs 0 and 1. There is room
+        // for one copy, and the kernel holds both until each has passed the
+        // early check. It watches the free pages after each allocation.
+        // 37,000 pages are about 30% of the memory that is free then; the
+        // kernel checks that one copy fits and two do not.
+        name: "reserve-smp",
+        features: &["test-smp-reserve"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "rdinit=/memtest -- reserve 37000",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/memtest -- reserve 37000",
+                "smp: Brought up 1 node, 4 CPUs",
+                "reserve: both early checks passed: ",
+                "reserve: 5 rounds complete (two copies at once, at least one refused, never less than ",
+                " pages free), leak check OK",
+                "memtest: two forks at once cannot take the kernel's reserve OK",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &["reserve: 5 rounds complete "],
+            must_not_contain: &["Kernel panic", "BUG:", "memtest: FAIL", "Out of memory"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(180),
     },
     Scenario {
         // A read where nothing answers (4 GiB, with the MMU off) takes a
@@ -979,39 +1191,28 @@ pub const SCENARIOS: &[Scenario] = &[
         machine: "virt",
         cpus: 1,
         cmdline: "rdinit=/ttytest",
-        script: &[
-            Step { wait: "ttytest: ready 1", send: b"abc\r" },
-            Step { wait: "ttytest: ready 2", send: b"abX\x7fc\r" },
-            Step { wait: "ttytest: ready 3", send: b"xy\x04" },
-            Step { wait: "ttytest: ready 3b", send: b"\x04" },
-            Step { wait: "ttytest: ready 4", send: &LONG_LINE },
-            Step { wait: "ttytest: ready 4b", send: b"ok\r" },
-            Step { wait: "ttytest: ready 5", send: b"q" },
-            Step { wait: "ttytest: ready 5b", send: b"\x03" },
-            Step { wait: "ttytest: ready 6", send: b"half" },
-            Step { wait: "ttytest: ready 9", send: b"k" },
-            Step { wait: "ttytest: ready 11", send: b"\x03" },
-        ],
+        script: TTY_SCRIPT,
         expect: Expect {
-            must_contain: &[
-                "Kernel command line: rdinit=/ttytest",
-                // The echo, on its own line, and then the answer.
-                "ttytest: ready 1\nabc\nttytest: a line OK",
-                "ttytest: ready 2\nabX\x08 \x08c\nttytest: erase OK",
-                // A Ctrl-D is not shown.
-                "ttytest: ready 3\nxyttytest: ready 3b\nttytest: Ctrl-D OK",
-                "ttytest: 5,000 letters OK",
-                // No echo in raw mode.
-                "ttytest: ready 5\nttytest: ready 5b\nttytest: raw mode OK",
-                "ttytest: keys typed early OK",
-                "ttytest: ioctl errors OK",
-                "ttytest: a nonblocking read gives -EAGAIN OK",
-                "ttytest: ppoll on the terminal OK",
-                "ttytest: nanosleep OK",
-                "ttytest: ready 11\n^C",
-                "ttytest: job control OK",
-                "reboot: Power down",
-            ],
+            must_contain: &TTY,
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["Kernel panic", "ttytest: FAIL"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(60),
+    },
+    Scenario {
+        // The same on four CPUs.
+        name: "tty-smp",
+        features: &[],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "rdinit=/ttytest",
+        script: TTY_SCRIPT,
+        expect: Expect {
+            must_contain: &TTY_SMP,
             must_contain_anywhere: &[],
             once: &[],
             must_not_contain: &["Kernel panic", "ttytest: FAIL"],
@@ -1032,6 +1233,31 @@ pub const SCENARIOS: &[Scenario] = &[
         expect: Expect {
             must_contain: &[
                 "Kernel command line: rdinit=/bin/sh",
+                // As on Linux: `/dev/console` is no controlling terminal.
+                "can't access tty; job control turned off",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["Kernel panic", "Out of memory", "panicked"],
+            must_not_contain_after: Some(NO_FAULT_IN_THE_SHELL),
+        },
+        allowed_unknown: Some(BUSYBOX_UNKNOWN),
+        timeout: Duration::from_secs(120),
+    },
+    Scenario {
+        // The same on four CPUs.
+        name: "busybox-smp",
+        features: &[],
+        archive: Archive::Busybox,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "rdinit=/bin/sh",
+        script: BUSYBOX_SCRIPT,
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/bin/sh",
+                "smp: Brought up 1 node, 4 CPUs",
                 // As on Linux: `/dev/console` is no controlling terminal.
                 "can't access tty; job control turned off",
                 "reboot: Power down",
@@ -1075,6 +1301,42 @@ pub const SCENARIOS: &[Scenario] = &[
         allowed_unknown: Some(BUSYBOX_UNKNOWN),
         timeout: Duration::from_secs(120),
     },
+    Scenario {
+        // The same on four CPUs, and before that with a program that never
+        // makes a system call. `smptest` proves that a signal reaches another
+        // CPU; here it comes from the terminal.
+        name: "busybox-ctrl-c-smp",
+        features: &[],
+        archive: Archive::Busybox,
+        machine: "virt",
+        cpus: 4,
+        cmdline: "rdinit=/bin/setsid -- -c /bin/sh",
+        script: &CTRL_C_SMP_SCRIPT,
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/bin/setsid -- -c /bin/sh",
+                "smp: Brought up 1 node, 4 CPUs",
+                "spin-ready",
+                "^C",
+                "st=130",
+                "half^C",
+                "st=130",
+                "st=131",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &[
+                "job control turned off",
+                "Kernel panic",
+                "Out of memory",
+                "panicked",
+            ],
+            must_not_contain_after: Some(NO_FAULT_IN_THE_SHELL),
+        },
+        allowed_unknown: Some(BUSYBOX_UNKNOWN),
+        timeout: Duration::from_secs(120),
+    },
 ];
 
 #[cfg(test)]
@@ -1090,13 +1352,37 @@ mod tests {
         assert!(unknown_calls("").is_empty());
     }
 
+    /// A list for four CPUs differs from the one for one CPU only where it says
+    /// so.
+    #[test]
+    fn lists_are_joined_in_order() {
+        const PARTS: &[&[u8]] = &[&[1, 2], &[], &[3]];
+        const ALL: [u8; total(PARTS)] = join(PARTS);
+        assert_eq!(ALL, [1, 2, 3]);
+        assert!(BOOT.starts_with(BOOT_START) && BOOT_SMP.starts_with(BOOT_START));
+        assert_eq!(BOOT.last(), Some(&"reboot: Power down"));
+        assert!(BOOT.contains(&"smp: Brought up 1 node, 1 CPU") && !BOOT.contains(&FOUR_CPUS[0]));
+        assert!(BOOT_SMP.contains(&FOUR_CPUS[0]) && SMPTEST.iter().all(|line| BOOT_SMP.contains(line)));
+    }
+
+    /// Two scenarios with one name: `cargo xtask scenario` would only find the
+    /// first.
+    #[test]
+    fn names_are_unique() {
+        for (i, s) in SCENARIOS.iter().enumerate() {
+            assert!(SCENARIOS[..i].iter().all(|other| other.name != s.name), "{}", s.name);
+        }
+    }
+
     /// No answer that a step waits for may be in a line that is typed, or
     /// the echo would match it.
     #[test]
     fn busybox_answers_are_not_in_the_typing() {
         let first = ["hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "aarch64", "slept", "w=0"];
         let second = ["linked", "half^C", "st=130", "go", "^\\", "st=131", "p=0"];
-        for (script, answers) in [(BUSYBOX_SCRIPT, &first[..]), (CTRL_C_SCRIPT, &second[..])] {
+        let busy = ["spin-ready", "^C", "st=130"];
+        let scripts = [(BUSYBOX_SCRIPT, &first[..]), (CTRL_C_SCRIPT, &second[..]), (CTRL_C_BUSY, &busy[..])];
+        for (script, answers) in scripts {
             let typed: Vec<&str> = script.iter().map(|s| std::str::from_utf8(s.send).unwrap()).collect();
             for answer in answers {
                 assert!(script.iter().any(|s| s.wait == *answer), "{answer}");
