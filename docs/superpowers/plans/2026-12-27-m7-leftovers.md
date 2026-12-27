@@ -23,19 +23,36 @@
 | Requirement of the user | Task | Shown by |
 |---|---|---|
 | 1. Time never goes back, on four CPUs | 1 | `timetest` steps 3 and 4, in `boot` and `boot-smp`; patch 01 |
-| 2. A read that wakes up checks the front group again | 7 | `ttytest` step 13; patch 07 |
-| 3. `/proc`: one function, an open file belongs to its process, no kernel address | 9, 10 | `proctest`, scenario `proc-hidden`, host test `a_reused_pid_is_another_process`; patch 09 |
-| 4. A limit for directories | 3 | `fstest` step 31; patch 03 |
-| 5. A sleep keeps its end time | 6 | `timetest` steps 6 and 7; patch 06 |
+| 2. A read that wakes up checks the front group again | 7 | `ttytest` steps 13 and 17, scenario `tty-race`; patches 10 and 11 |
+| 3. `/proc`: one function, an open file belongs to its process, no kernel address | 9, 10 | `proctest`, scenario `proc-hidden`, host test `a_reused_pid_is_another_process`; patches 12 and 13 |
+| 4. A limit for directories | 3 | `fstest` step 31; patch 05 |
+| 5. A sleep keeps its end time | 6 | `timetest` steps 6 and 7; patch 09 |
 | 6. The difference of `/dev/console` is written down | 7, closing | comment at `ConsoleFile::read`; "What really happened" |
 | 7. busybox on one CPU and on four | 1, 3, 7, 11 | `busybox`, `busybox-smp`, `busybox-ctrl-c`, `busybox-ctrl-c-smp` |
 | 8. No `rename` and `chmod` | — | not in this plan |
 
 ## Decisions
 
-**Made by the user** (2026-12-27): the five answers and the eight requirements in the study note. Everything in the earlier plans' Decisions still holds, except M6's Decision 8 (stops are ignored), which ends here.
+**Made by the user**
+- 2026-12-27: the five answers and the eight requirements in the study note.
+- 2026-12-27, review of this plan: all 14 decisions below are accepted, with ten corrections (next table). The three parts stay. Sonnet builds Parts 1 and 3, Opus builds Part 2 and does every review.
+- 2026-12-27: **the PC gets local snapshots over SSH. Nothing is pushed without the user's explicit yes.**
+- Everything in the earlier plans' Decisions still holds, except M6's Decision 8 (stops are ignored), which ends here.
 
-**Proposed by Claude** (please review)
+| Correction from the review | Task | Shown by |
+|---|---|---|
+| 1. `sendfile`: a race-free rule for positions | 2 | `smptest` steps 10 and 11, `fstest` step 29; patches 03 and 04 |
+| 2. `readv`: a later buffer faults | 2 | `fstest` step 29, `pipetest` step 14 |
+| 3. `fstest` step 15: `AT_REMOVEDIR` on a file | 3 | the changed line |
+| 4. `sendfile` and `PIPE_BUF` | 2 | `pipetest` step 15 |
+| 5. CPU-time tests under load | 1, 10 | `timetest` step 2, `proctest` step 3 |
+| 6. Terminal: group, front and input under one rule | 7 | `ttytest` step 17, scenario `tty-race`; patch 10 |
+| 7. Inherited `SIGTTOU` settings | 7 | `ttytest` step 12 checks them first |
+| 8. `proc-hidden` against the leak self-test | 10 | `proc-hidden` runs the leak self-test and passes it |
+| 9. Permission taken away from an open `/proc` file | 10 | scenario `proc-hidden`; patch 13 |
+| 10. Counting fields and reserved bytes | 8, 9, 10 | host tests, `proctest` steps 1 and 3 |
+
+**Proposed by Claude, accepted by the user on 2026-12-27**
 1. **`readv` is one read with a list of pieces, not a loop.** This changes one row of the note's design table. With a loop, a pipe that holds exactly the first piece makes the second read wait, although there are bytes to return. musl's `fread` uses two pieces, so such a program would hang. So `Dest` gets a third form, `Pieces`.
 2. **Clocks 0 to 7 can be read** (real, monotonic, the two CPU-time clocks, raw, the two coarse ones, boot time). Clocks 8, 9 and 11, negative numbers and all others give `-EINVAL`. A coarse clock gives the exact time. Only 0, 1 and 7 can be slept on; 2 to 6 give `-EOPNOTSUPP` (Linux can also sleep on clock 2).
 3. **Scenarios start at a fixed date.** QEMU gets `-rtc base=2026-01-02T03:04:05`, so a test knows the right date. `cargo xtask run` keeps the real time.
@@ -43,32 +60,46 @@
 5. **A new process starts with umask `022`,** as in Linux. So a new file in `/tmp` is `0644`, not `0666`.
 6. **Stop signals, `SIGCONT` and `SIGKILL` are sent only with `TASKLIST` held.** All senders do so today. It becomes a rule, because the stop is decided under the same lock: a `SIGCONT` comes either before or after a stop, never in the middle.
 7. **The sender of `SIGCONT` reports the continue,** not the continued program as in Linux. A parent that calls `wait4` right after `kill` gets a definite answer.
-8. **If the front group changes, sleeping readers are not woken.** They check when the next key wakes them, before they take a line. No line can go to the wrong group.
+8. **If the front group changes, sleeping readers are not woken.** They check when the next key wakes them. The caller's group, the front group and the taking of the line are looked at under `TASKLIST` and `TTY` together, so no `setpgid` or `tcsetpgrp` can come in between.
 9. **`TOSTOP` works** (`stty tostop`): then a write from the background also stops the program. Off by default, as in Linux.
 10. **A `/proc` value that we do not count:** a field in `PID/stat` is 0, and a line in `stat` or `meminfo` is left out. This covers page faults, the children's times and the interrupt counts.
 11. **`PID/stat` shows no address at all.** Linux shows the user addresses (stack, code) to those who may debug the process. We print 0 for everybody.
-12. **A test build says "no".** The scenario `proc-hidden` makes the one function hide PID 1. PID 1 must then disappear from the listing, from lookups and from reads. Without this, nobody would see that a path skips the question.
-13. **Two new programs,** `timetest` and `proctest`. Tests for stopping go into `sigtest` and `ttytest`, for files into `fstest` and `pipetest`.
+12. **A test build says "no".** In the scenario `proc-hidden` the one function hides PID 1 from a program whose umask is `0707`. No other program sets that, so the leak self-test sees PID 1 as usual. And a program can switch its own view while it has files open. PID 1 must disappear from the listing, from lookups and from open files, also when the text exists already.
+13. **Two new programs,** `timetest` and `proctest`. Tests for stopping go into `sigtest` and `ttytest`, for files into `fstest`, `pipetest` and `smptest`.
 14. **Seven new names for busybox:** `date`, `free`, `mkdir`, `ps`, `rmdir`, `top`, `uptime`. Not `pidof` (it also reads the link `PID/exe`), `cp` and `more`.
 
 ## Execution in 3 parts
 
 Each part runs Native (superpowers:executing-plans) in its **own fresh session** on the Mac.
 
-| Part | Tasks | Done when the PC shows |
-|---|---|---|
-| 1 | 1–3: clocks; `readv`, `lseek`, `sendfile`; directories | 35 scenarios pass (new: `no-rtc`); `date` is right in `busybox` |
-| 2 | 4–7: stop and continue; sleeps that go on; the terminal | the same 35; Ctrl-Z, `jobs`, `bg`, `fg` in both `busybox-ctrl-c` scenarios |
-| 3 | 8–11: time used, load, `/proc`, busybox; then close M7 | 36 scenarios (new: `proc-hidden`), three full runs in a row |
+| Part | Tasks | Built by | Done when the PC shows |
+|---|---|---|---|
+| 1 | 1–3: clocks; `readv`, `lseek`, `sendfile`; directories | Sonnet | 35 scenarios pass (new: `no-rtc`); `date` is right in `busybox` |
+| 2 | 4–7: stop and continue; sleeps that go on; the terminal | Opus | 36 scenarios (new: `tty-race`); Ctrl-Z, `jobs`, `bg`, `fg` in both `busybox-ctrl-c` scenarios |
+| 3 | 8–11: time used, load, `/proc`, busybox; then close M7 | Sonnet | 37 scenarios (new: `proc-hidden`), three full runs in a row |
+
+**Before Part 1: SSH must work.** On 2026-12-27 the Mac had no key and no entry `oakar-pc`, so nothing can be tested yet. The user follows `README.md`, "Connect the Mac over SSH", once. Part 1 starts with this check, and stops if it fails:
+
+```sh
+ssh oakar-pc '. "$HOME/.cargo/env" && uname -sm && rustc --version && qemu-system-aarch64 --version'
+```
 
 **Rules for every part.** These override executing-plans where they differ.
 - **Machines.** The Mac is for reading, writing and commits. Never run `cargo` or QEMU there. The PC only tests; never edit source there.
-- **How the PC tests:** as in M7. A Claude session on the PC gets the code from GitHub, runs the commands and reports. So a test needs a push, and a push needs the user's yes. The start text below gives it for that part only.
+- **Nothing is pushed** without the user's explicit yes for that push. A test needs none: the PC gets a snapshot of one local commit over SSH, so the user's other local changes are never in it.
+
+```sh
+git archive --prefix=oakar/ <commit> |
+  ssh oakar-pc 'work=$(mktemp -d "$HOME/oakar.XXXXXXXX") && tar -x -C "$work" && echo "$work/oakar"'
+```
+
+- **On the PC, in that new directory:** `. "$HOME/.cargo/env"`, `set -o pipefail`, `cargo xtask fetch-busybox --file <the kept package>` (`README.md`, "Busybox"), then the commands of the task with `tee` into a log. Write down the commit, the versions, the exit code and the result. Delete only snapshot directories that this session has made, by their full name.
+- **Never write the PC's address or user name into the repository;** it is public.
 - **Test each task on the PC before the next one starts:** `cargo test`, then the scenarios that the task names. At the end of the part: `cargo xtask test` with exit code 0 and `xtask: all checks passed`.
 - **If the PC does not answer,** write down the open checks and stop. The next task stays blocked.
 - **Commit each task** with its `docs/`. Leave the user's other local changes out of the commit.
-- **The part's review:** one fresh reviewer, `model: "opus"`, for the part's commits, then one fix pass, then the last PC round.
-- **Patches** break the kernel on purpose. They need the user's yes on the PC and a throwaway copy. A build error or another failure than the expected one does not count.
+- **The part's review:** one fresh reviewer, `model: "opus"`, for the part's commits, then one fix pass, then the last PC round. Only then ask the user whether to push.
+- **Patches** break the kernel on purpose. Make each variant on the Mac: extract the same snapshot into a new temporary directory, `patch -p1`, send it like a snapshot. Never patch the repository or the source on the PC. The 13 patches in this plan are approved together with it; any other one needs the user's yes. A build error or another failure than the expected one does not count.
 - **A failure on several CPUs is never repeated away.** Find the cause (superpowers:systematic-debugging).
 - **The record** is `.superpowers/sdd/2026-12-27-m7-leftovers/progress.md` (git-ignored; keep it until Part 3's review).
 - **Stop after the part.** Finish with the rulings, the deferred minors and the text that starts the next part.
@@ -76,7 +107,7 @@ Each part runs Native (superpowers:executing-plans) in its **own fresh session**
 **Start text:**
 
 ```
-Run Part 1 of docs/superpowers/plans/2026-12-27-m7-leftovers.md (Tasks 1–3), following its "Execution in 3 parts" section. You may push this part's commits to origin main for the PC tests.
+Run Part 1 of docs/superpowers/plans/2026-12-27-m7-leftovers.md (Tasks 1–3), following its "Execution in 3 parts" section. Test over SSH with local snapshots. Do not push.
 ```
 
 ## Cost estimate
@@ -85,12 +116,10 @@ A guess, scaled from the M7 plan's own guesses; nobody recorded real counts sinc
 
 | Part | Cached re-reads | New input | Output | Why |
 |---|---|---|---|---|
-| 1 | 10–16M | 0.25M | 0.12M | Many small changes in the file code |
-| 2 | 14–22M | 0.30M | 0.15M | Delicate: signals, wake-ups and the terminal together |
+| 1 | 12–18M | 0.28M | 0.13M | Many small changes in the file code; `sendfile` is delicate |
+| 2 | 16–24M | 0.32M | 0.16M | Delicate: signals, wake-ups and the terminal together |
 | 3 | 12–20M | 0.30M | 0.15M | Much new code, but simple rules |
-| **Total** | **36–58M** | **0.85M** | **0.42M** | |
-
-**Recommendation:** Opus for Part 2. Sonnet is enough for Parts 1 and 3, which saves tokens. All three reviews use Opus.
+| **Total** | **40–62M** | **0.90M** | **0.44M** | |
 
 ## Global Constraints
 
@@ -101,7 +130,7 @@ Every Global Constraint of the earlier plans still applies.
 - **Other numbers:** `TIMER_ABSTIME` 1; `SEEK_SET/CUR/END/DATA/HOLE` 0 to 4; `AT_REMOVEDIR` 0x200; `WCONTINUED` 8; `CLD_STOPPED` 5, `CLD_CONTINUED` 6; `TOSTOP` 0x100; `/dev/tty` is 5:0.
 - **Wait status:** stopped is `sig << 8 | 0x7f`, continued is `0xffff`.
 - **Times in `/proc`** are in 1/100 s (`USER_HZ`), our tick is 1/250 s.
-- **Locks.** `TASKLIST` → one run queue; `TASKLIST` → a task's own locks; `TASKLIST` → `TTY`; a `Mutex` before any spinlock. New: the children of a directory before those of its subdirectory. Drop an `Arc<Inode>` or `Arc<Task>` only after the guard.
+- **Locks.** `TASKLIST` → one run queue; `TASKLIST` → a task's own locks; `TASKLIST` → `TTY`; a `Mutex` before any spinlock. New: `Tty::pgrp` and `Tty::session` change only with `TASKLIST` and `TTY` held; two position locks in the order of the files' addresses, the same file once; no position lock is held while a call waits for a pipe; the children of a directory before those of its subdirectory. Drop an `Arc<Inode>` or `Arc<Task>` only after the guard.
 - **Interrupt handlers** take no lock, allocate nothing and wake nobody. The tick only adds to atomic counters.
 - **A new entry in the boot archive** (program or device) also changes: `user/Cargo.toml`, `USER_PROGRAMS` in `xtask/src/main.rs`, the tests in `xtask/src/initramfs.rs`, `ROOT_NAMES` and `BIN` in `fstest`, and the exact count in `xtask/src/scenarios.rs` (27 today).
 - **`README.md`** lists the scenarios and follows each change.
@@ -138,8 +167,8 @@ kernel/src/kernel/sched/{cputime,loadavg}.rs                                   �
 kernel/src/fs/proc/{mod,files}.rs       the tree; collecting the values        ↔ fs/proc/{root,base,array}.c
 kernel/src/fs/{file_table,read_write,ramfs,readdir,namei,dcache,char_dev,inode,exec,pipe}.rs
 kernel/src/kernel/{signal,exit,fork,task,syscall}.rs, sched/{core,selftest}.rs
-kernel/src/time/{hrtimer,timer,tick_common}.rs, drivers/tty/{tty_io,tty_jobctrl}.rs, init/{main,initramfs}.rs
-user/src/bin/{timetest,proctest}.rs     new; and sys.rs, init, fstest, pipetest, sigtest, ttytest, loadtest
+kernel/src/time/{hrtimer,timer,tick_common}.rs, drivers/tty/{tty_io,tty_ioctl,tty_jobctrl}.rs, init/{main,initramfs}.rs
+user/src/bin/{timetest,proctest}.rs     new; and sys.rs, init, fstest, pipetest, smptest, sigtest, ttytest, loadtest
 xtask/src/{main,busybox,initramfs,scenarios}.rs
 docs/superpowers/experiments/2026-12-27-m7-leftovers/   the patches, with a README like M7's
 ```
@@ -195,7 +224,7 @@ pub fn ktime_get_real() -> u64;                         // ns since 1970: ktime_
 
 - [ ] **Step 2: Write `timetest`.** It prints `timetest: <what> OK`, or `timetest: FAIL step N`, like the other programs.
   1. The real time is at least 1,767,323,045 s, `gettimeofday` differs from it by less than 1 s, and `time_since_boot = real - monotonic` is the same twice within 10 ms.
-  2. Results and errors: the table of Decision 2 for each clock from -1 to 12; a bad pointer `-EFAULT`; `clock_getres` with NULL gives 0. After `spin_ms(50)` the CPU-time clock has risen by at least 40 ms, and over a `nanosleep` of 200 ms by less than 100 ms.
+  2. Results and errors: the table of Decision 2 for each clock from -1 to 12; a bad pointer `-EFAULT`; `clock_getres` with NULL gives 0. The CPU-time clocks: the program spins until clock 2 has risen by 50 ms, however long that takes (the limit is `patience(5_000)`). Over that time clock 1 has risen by at least as much, less 1 ms. Over a `nanosleep` of 200 ms clock 2 rises by less than 100 ms. Nothing here expects a share of the CPU, so it also holds under load.
   3. **Moving:** 40,000 reads of clock 1, each at least as large as the one before. After every 100 the program moves to the next CPU (`sched_setaffinity`; on one CPU it stays).
   4. **Two CPUs:** two processes on CPUs 0 and 1 (or both on 0) pass their last time through two pipes, 2,000 rounds. A time read after a message is never smaller than the time in it.
 - [ ] **Step 3: Implement.** `init` runs `timetest` after `smptest`; the archive has 28 entries. Leave `clock_gettime` and `gettimeofday` out of `BUSYBOX_UNKNOWN`. Add the seven names of Decision 14 to `APPLETS`.
@@ -208,34 +237,53 @@ pub fn ktime_get_real() -> u64;                         // ns since 1970: ktime_
 
 **Files:**
 - Create: `klib/src/fs/seek.rs`
-- Modify: `foundation/src/uaccess.rs`, `kernel/src/fs/{file_table.rs, read_write.rs, inode.rs, ramfs.rs, readdir.rs, pipe.rs, char_dev.rs}`, `kernel/src/drivers/tty/tty_io.rs`, `kernel/src/mm/selftest.rs` (`uaccess_selftest`), `klib/src/syscall.rs`, `user/src/{sys.rs, bin/fstest.rs, bin/pipetest.rs}`, `xtask/src/scenarios.rs`
+- Modify: `foundation/src/uaccess.rs`, `kernel/src/fs/{file_table.rs, read_write.rs, inode.rs, ramfs.rs, readdir.rs, pipe.rs, char_dev.rs}`, `kernel/src/drivers/tty/tty_io.rs`, `kernel/src/mm/selftest.rs` (`uaccess_selftest`), `klib/src/syscall.rs`, `user/src/{sys.rs, bin/fstest.rs, bin/pipetest.rs, bin/smptest.rs}`, `xtask/src/scenarios.rs`
 
 **Interfaces — Produces:**
 
 ```rust
 // foundation::uaccess (safe: built from copy_to_user and copy_from_user)
 pub enum Dest<'a> { User(UserPtr), Pieces(&'a [(UserPtr, usize)]), Kernel(&'a mut [u8]) }
-impl Dest<'_> { pub fn put(&mut self, at: usize, bytes: &[u8]) -> Result<(), BadAddress>; }   // `at`: from the start of the whole
+impl Dest<'_> { pub fn put(&mut self, at: usize, bytes: &[u8]) -> usize; }   // `at`: from the start of the whole; returns how many bytes arrived
 pub enum Source<'a> { User(UserPtr), Kernel(&'a [u8]) }
 impl Source<'_> { pub fn get(&self, at: usize, bytes: &mut [u8]) -> Result<(), BadAddress>; }
-// Both: a range outside the pieces or the slice is BadAddress, and an address never wraps.
+// Outside the pieces or the slice is a bad address, and an address never wraps. A piece that faults counts as 0 bytes; the pieces before it count.
 
 // klib::fs::seek
 pub enum Seek { No, Null, Listing, Bytes { size: u64 } }  // pipe or terminal; /dev/null; directory or /proc; file
 pub fn seek(kind: Seek, pos: u64, offset: i64, whence: u32) -> Result<u64, i64>;
 
-// trait FileOps: `read` and `write` change, two methods are new
+// trait FileOps: `read` and `write` change, four methods are new
 fn read(&self, file: &File, to: &mut Dest<'_>, count: usize) -> Result<usize, i64>;
 fn write(&self, file: &File, from: &Source<'_>, count: usize) -> Result<usize, i64>;
 fn read_at(&self, pos: u64, to: &mut Dest<'_>, count: usize) -> Option<Result<usize, i64>> { None }  // None: no positions
 fn seek(&self) -> Seek { Seek::No }
+fn write_now(&self, file: &File, from: &Source<'_>, count: usize) -> Result<usize, i64> { self.write(file, from, count) }
+//   as `write`, but -EAGAIN in place of waiting for room; only the pipe has its own
+fn wait_room(&self, count: usize) -> Result<(), i64> { Ok(()) }
+//   sleeps until `count` bytes fit or the last reader has gone; -ERESTARTSYS for a signal; only the pipe has its own
+
+// kernel::fs::file_table
+pub fn lock_two<'a>(a: &'a Arc<File>, b: &'a Arc<File>) -> (Option<MutexGuard<'a>>, Option<MutexGuard<'a>>);
 ```
 
 **Rules:**
 - `seek`: the check of `whence` comes first (above 4: `-EINVAL`), then `No` gives `-ESPIPE` and `Null` gives 0. `Listing` knows only `SEEK_SET` and `SEEK_CUR`. A negative or too large result is `-EINVAL`. `SEEK_DATA` and `SEEK_HOLE` outside `0..size` are `-ENXIO`, else `offset` and `size`.
 - `lseek` holds `lock_pos` like `read`. A position past the end is fine. `write_at` in `ramfs.rs` already fills a gap with zeros, counts it, and gives `-EFBIG` from `SCRATCH_MAX_FILE` on; until now no program could get there.
 - `readv`: at most `UIO_MAXIOV` pieces, checked with `access_ok` before anything is read, then **one** `read` with `Dest::Pieces`. The list is a `Vec` made with `try_reserve` (`-ENOMEM`).
-- `sendfile(out, in, offset, count)`: `-EBADF` for the wrong modes; an input without `read_at` is `-ESPIPE` with an `offset` pointer and `-EINVAL` without; output with `O_APPEND` and a negative `offset` are `-EINVAL`. It reads one page of kernel memory with `read_at` and writes it with `Source::Kernel`. It never holds the position locks of two files at once, so two opposite calls cannot wait for each other. The position (or `*offset`) moves by what was written. An error counts only if nothing was written.
+- **A bad address in a later piece:** a read returns what arrived before it, or `-EFAULT` if nothing did. Only the bytes that arrived leave a pipe or move a position. The terminal loses the rest, as today. A piece outside user memory is `-EFAULT` before anything is read.
+- `sendfile(out, in, offset, count)`: `-EBADF` for the wrong modes; an input without `read_at` is `-ESPIPE` with an `offset` pointer and `-EINVAL` without; output with `O_APPEND` and a negative `offset` are `-EINVAL`. An error counts only if nothing was written.
+- **`sendfile` works in chunks of at most `PIPE_BUF` (4,096) bytes. One chunk is one step under the position locks:**
+  1. Take the position lock of the input (not if there is an `offset`: then the file's own position plays no part) and of the output, with `lock_two`: the lower address first, the same open file once. Then `lock_write` of the output.
+  2. `read_at` the position into one page of kernel memory, then `write_now`.
+  3. **Set** the input's position (or the local `offset`) to the old one plus what was **written**. Then drop all locks.
+  4. After `-EAGAIN` from a pipe: with `O_NONBLOCK` stop. Else call `wait_room` for this chunk **with no lock held**, and go to 1. (Not `poll`: it asks for 4,096 free bytes, so a small chunk could wait too long.) A signal ends the wait: the bytes so far, or `-ERESTARTSYS`.
+- What follows from this:
+  - Two programs that share an open file never copy the same byte twice and lose none. Their chunks may alternate, as with two `read`s. Linux promises less: it takes no position lock here.
+  - Opposite transfers cannot wait for each other, because both take the two locks in the same order.
+  - A full pipe never keeps another program from its file. This keeps the promise in `mutex.rs`, "no holder waits for another program".
+  - The same open file on both sides writes the same bytes to the same place, and the position moves once.
+  - A chunk goes into a pipe whole or not at all, so a transfer into a pipe stops only at the end of a chunk.
 
 - [ ] **Step 1: Write the host tests**
 
@@ -245,15 +293,19 @@ fn seek(&self) -> Seek { Seek::No }
 #[test] fn seek_elsewhere() // No→-ESPIPE; No with whence 5→-EINVAL; Null (7, SET)→0; Listing: (2, SET)→2, (0, END)→-EINVAL
 ```
 
-- [ ] **Step 2: Extend `uaccess_selftest`:** `put` across the border of two `Pieces`, `put` past the last piece, `get` past the end of a `Kernel` slice.
+- [ ] **Step 2: Extend `uaccess_selftest`:** `put` across the border of two `Pieces`; `put` with a bad second piece returns the length of the first; `put` past the last piece; `get` past the end of a `Kernel` slice.
 - [ ] **Step 3: Write the program tests.**
   - `fstest` step 28: `lseek` on `/etc/message`, a directory (listing it twice), `/dev/null`, a pipe. A gap in a `/tmp` file reads as zeros. After `lseek(i64::MAX)` a write gives `-EFBIG` and a read 0, and the file is unchanged.
-  - `fstest` step 29: `readv` with three pieces, one of them empty; `sendfile` from `/etc/message` to `/tmp`, with and without `offset`, with each error above, and with the same file on both sides.
-  - `pipetest` step 14: a pipe holds 3 bytes, `readv` with pieces of 3 and 10 bytes returns 3 at once. `sendfile` into a nonblocking pipe that is almost full moves the position only by what fitted.
+  - `fstest` step 29, `readv`: three pieces, one of them empty. A good piece of 5 bytes and then an unmapped one: 5, and the position is 5. The bad one first: `-EFAULT`, and the position stays. A piece at a kernel address: `-EFAULT`, nothing read.
+  - `fstest` step 29, `sendfile`: from `/etc/message` to `/tmp` with and without `offset`; each error above; `sendfile(f, f)` for 100 bytes leaves the file as it is and moves the position by 100, once; two opens of one file copy its start to its end. **Opposite directions:** two children, on CPUs 0 and 1 if they exist, share the open files A and B. 2,000 times each sets both positions to 0 and copies up to 4,096 bytes, one from A to B, the other from B to A. Both end within the usual patience, and each result is between 0 and 4,096.
+  - `pipetest` step 14: a pipe holds 3 bytes, `readv` with pieces of 3 and 10 bytes returns 3 at once. With 10 bytes in the pipe, a good piece of 5 and an unmapped one give 5, and the next `read` gives the other 5.
+  - `pipetest` step 15, `sendfile` of `/etc/message` (12,288 bytes) into a nonblocking pipe of 8,192 bytes that holds 3,000 already: 5,192 are free, but only one whole chunk goes in: 4,096, and the position is 4,096. After the pipe is empty: 8,192, and the position is 12,288. With 100 bytes free: a count of 200 gives `-EAGAIN` and the position stays; a count of 100 gives 100. With no reader: `-EPIPE` and `SIGPIPE`.
+  - `smptest` step 10: two processes on two CPUs share one open `/etc/message`. Each calls `sendfile` for 100 bytes at a time into a pipe of its own until it gets 0. The two results have 12,288 bytes together, and each letter as often as the file has it.
+  - `smptest` step 11: a process waits in `sendfile` on a full pipe. Another one that shares the input file calls `lseek(0, SEEK_CUR)`: it gets an answer at once, and the answer is what has gone into the pipe. Then the pipe is emptied, and `sendfile` returns the whole count. The same with a count of 100: it goes on as soon as 100 bytes are free.
   - `fstest` step 25 uses call 71 as "unknown" today. It uses 283 (`membarrier`) from now on, and so does the line that the scenarios expect.
 - [ ] **Step 4: Implement.** Take `sendfile` out of `BUSYBOX_UNKNOWN`; only `socket` is left.
 - [ ] **Step 5: Test on the PC:** `cargo test`; `boot`, `boot-smp`, `tty`, `load`, `busybox`. Expected: all `ok`.
-- [ ] **Step 6: Patch `02-readv-in-a-loop`:** one `read` for each piece. `boot` must fail: `pipetest` never gets past step 14.
+- [ ] **Step 6: Patches.** `02-readv-in-a-loop` (one `read` for each piece) → `boot` fails: `pipetest` never gets past step 14. `03-sendfile-without-a-position-lock` → `boot-smp` fails, `smptest: FAIL step 10`. `04-sendfile-locks-as-given` (input first, then output) → `boot-smp` fails: `fstest` never gets past step 29.
 - [ ] **Step 7: Commit** `feat: readv, lseek and sendfile`
 
 ### Task 3: `mkdir`, `rmdir` and `umask`
@@ -280,14 +332,14 @@ pub struct ScratchUse { pub files: usize, pub bytes: usize, pub dirs: usize }   
 - `umask(mask)` stores `mask & 0o777` and returns the old one. `openat` with `O_CREAT` uses it too.
 
 - [ ] **Step 1: Write the host test** `walk_parent_tells_the_last_name`: `/tmp/.` → `Dot`, `/tmp/..` → `DotDot`, `/` and `//` → `Root`, `/tmp/a/` → `Name` with `trailing_slash`.
-- [ ] **Step 2: Write the program tests.** `fstest` step 19 expects mode `0o100_644` now (a new file still gets no execute bits).
+- [ ] **Step 2: Write the program tests.** `fstest` step 19 expects mode `0o100_644` now (a new file still gets no execute bits). Step 15 calls `unlinkat` with `AT_REMOVEDIR` on the regular file `/tmp/a`: it expects `-ENOTDIR` now, not `-EINVAL` (`fstest.rs:320`).
   - Step 30: make `/tmp/d` and `/tmp/d/e`; link counts and modes; every error above. A child process goes into `/tmp/d/e`; the parent removes both; in the child `getcwd`, `openat("x", O_CREAT)`, `getdents64` of an open fd, `mkdir("y")` and `..` give `-ENOENT`.
   - Step 31: `mkdir` works exactly 64 times, then `-ENOSPC`. After removing all of them it works again.
   - Step 32: `umask(0o077)` returns `0o022`; a new file is `0600`, a new directory `0700`; a child inherits the mask.
 - [ ] **Step 3: Implement.** `Live` in the leak self-test also compares `dirs`.
 - [ ] **Step 4: `BUSYBOX_SCRIPT`:** `mkdir -p /tmp/x/y && echo ma""de` → `made`; `rmdir /tmp/x/y /tmp/x && echo go""ne` → `gone`; `umask` → `0022`.
 - [ ] **Step 5: Test on the PC:** `cargo test`; `boot`, `boot-smp`, `busybox`, `busybox-smp`.
-- [ ] **Step 6: Patches.** `03-no-directory-limit` → `boot` fails, `fstest: FAIL step 31`. `04-dead-directory-in-use` (nobody looks at `dead`) → `boot` fails, `fstest: FAIL step 30`.
+- [ ] **Step 6: Patches.** `05-no-directory-limit` → `boot` fails, `fstest: FAIL step 31`. `06-dead-directory-in-use` (nobody looks at `dead`) → `boot` fails, `fstest: FAIL step 30`.
 - [ ] **Step 7: Commit** `feat: mkdir, rmdir and umask`, then the review of Part 1, the fix pass, a full `cargo xtask test` (35 scenarios), Status, stop.
 
 ---
@@ -367,6 +419,7 @@ pub fn background_access(sig: u8, blocked_or_ignored: bool, orphaned: bool) -> A
 pub enum TaskState { Running, Interruptible, Stopped, Dead }
 pub fn wake_up_stopped(t: &Arc<Task>) -> bool;           // sched::core: from Interruptible or Stopped
 pub fn send_in_tree(tree: &mut ProcessTree<Arc<Task>>, pid: Pid, info: SigInfo, to_group: bool);   // signal.rs
+pub fn kill_pgrp_in(tree: &mut ProcessTree<Arc<Task>>, pgrp: Pid, info: SigInfo) -> i64;   // kill_pgrp for a caller that holds TASKLIST
 fn do_signal_stop(me: &Arc<Task>);
 fn notify_parent_stop(tree: &ProcessTree<Arc<Task>>, pid: Pid, report: Report);
 ```
@@ -390,7 +443,7 @@ fn notify_parent_stop(tree: &ProcessTree<Arc<Task>>, pid: Pid, report: Report);
   - 27: a child whose parent ends while it is stopped gets `SIGHUP` and `SIGCONT` (its handlers write one byte each). In an orphaned group `SIGTSTP` does nothing and `SIGSTOP` stops. `kill(1, SIGSTOP)` changes nothing.
 - [ ] **Step 2: Implement.**
 - [ ] **Step 3: Test on the PC:** `cargo test`; `boot`, `boot-smp --times 10`, `load`, `gate`.
-- [ ] **Step 4: Patches.** `05-continue-leaves-the-stop` (`SIGCONT` does not remove waiting stop signals) → `boot-smp` fails, `sigtest` step 26. `08-orphans-stay-stopped` (`exit_notify` does not look at `orphaned`) → `boot` fails, `sigtest` step 27.
+- [ ] **Step 4: Patches.** `07-continue-leaves-the-stop` (`SIGCONT` does not remove waiting stop signals) → `boot-smp` fails, `sigtest` step 26. `08-orphans-stay-stopped` (`exit_notify` does not look at `orphaned`) → `boot` fails, `sigtest` step 27.
 - [ ] **Step 5: Commit** `feat: stop and continue a process`
 
 ### Task 6: Sleeps that go on
@@ -419,29 +472,44 @@ pub fn sys_clock_nanosleep(clock: i32, flags: i32, rqtp: u64, rmtp: u64) -> i64;
   The upper limits grow with `patience`, like those of the other programs.
 - [ ] **Step 2: Implement.** `ttytest` step 10 (`-EINTR` with a handler) must stay as it is.
 - [ ] **Step 3: Test on the PC:** `cargo test`; `boot`, `boot-smp`, `tty`.
-- [ ] **Step 4: Patch `06-sleep-starts-again`** (the restart sleeps the whole time again) → `boot` fails, `timetest: FAIL step 6`.
+- [ ] **Step 4: Patch `09-sleep-starts-again`** (the restart sleeps the whole time again) → `boot` fails, `timetest: FAIL step 6`.
 - [ ] **Step 5: Commit** `feat: a sleep keeps its end time across a stop`
 
 ### Task 7: The terminal, `/dev/tty` and Ctrl-Z in the shell
 
-**Files:** Modify `kernel/src/drivers/tty/{tty_io.rs, tty_jobctrl.rs}`, `kernel/src/fs/char_dev.rs`, `kernel/src/init/initramfs.rs`, `klib/src/initramfs.rs`, `user/src/bin/{ttytest.rs, fstest.rs}`, `user/src/sys.rs`, `xtask/src/{initramfs.rs, scenarios.rs}`
+**Files:** Modify `kernel/src/drivers/tty/{tty_io.rs, tty_ioctl.rs, tty_jobctrl.rs}`, the `Cargo.toml` files for `test-tty-race`, `kernel/src/fs/char_dev.rs`, `kernel/src/init/initramfs.rs`, `klib/src/initramfs.rs`, `user/src/bin/{ttytest.rs, fstest.rs}`, `user/src/sys.rs`, `xtask/src/{initramfs.rs, scenarios.rs}`
 
 **Interfaces:**
-- Consumes: `background_access`, `is_orphaned`, `kill_pgrp`.
-- Produces: `tty_check_change(sig: u8) -> Result<(), i64>`: `Refused` is `-EIO`; `Signal` sends `sig` to the caller's group and gives `-ERESTARTSYS`. `NodeKind::Tty`.
+- Consumes: `background_access`, `is_orphaned`, `kill_pgrp_in`.
+- Produces: `NodeKind::Tty`, and in `tty_jobctrl.rs`, in place of `tty_check_change`:
+
+```rust
+/// Runs `f` if the caller may use the terminal now. TASKLIST and TTY are held from the check to the end of `f`.
+pub fn with_front<R>(sig: u8, f: impl FnOnce(&ProcessTree<Arc<Task>>, &mut Tty) -> Result<R, i64>) -> Result<R, i64>;
+```
 
 **Rules:**
-- `ConsoleFile::read` gets the caller's group before each round. **Inside the `TTY` lock, before it takes anything from the line discipline,** it compares that group with the front group. If they differ, it leaves the lock and calls `tty_check_change(SIGTTIN)`. So the check and the taking are one step, also after a sleep.
-- The comment there says what differs from Linux: `/dev/console` is treated like any terminal (question 3, option A; Linux: `n_tty.c:2096`), the check is repeated after a sleep (Linux: `:2094`), and that question 3 comes back when Oakar has an init system.
-- `write` checks with `SIGTTOU` if `TOSTOP` is set. `tcsetattr` and `tcsetpgrp` use the same function. `tiocspgrp` still turns `-EIO` into `-ENOTTY`.
+- **One rule for the terminal.** Three things belong together: the caller's group, the front group, and what `f` does (take a line, change the settings, change the front group). `with_front` locks `TASKLIST`, looks at the caller's group, session and signal settings, locks `TTY`, compares, and runs `f` with both locks. `setpgid` and `setsid` need `TASKLIST`, and `tcsetpgrp` needs both, so none of them can come between the check and `f`.
+- If the caller is behind: free `TTY`, keep `TASKLIST`, ask `background_access`. `Refused` is `-EIO`. `Signal` sends `sig` with `kill_pgrp_in` to the group that was just checked, and gives `-ERESTARTSYS`. `f` does not run.
+- `f` copies nothing to or from user memory, does not sleep and wakes nobody. So `tcsetattr` and `tcsetpgrp` copy their argument in first, and `read` copies its line out afterwards.
+- `ConsoleFile::read` calls `with_front(SIGTTIN, …)` in **each** round, also after a sleep: `f` takes a line, or puts the caller into `read_wait` and sets `Interruptible`.
+- `tcsetattr` and `tcsetpgrp` use `SIGTTOU`; `tiocspgrp` still turns `-EIO` into `-ENOTTY`. `tiocsctty` and `disassociate_ctty` also change `session` and `pgrp` only with both locks. A key's signal (Ctrl-C) still goes to the group that was in front when the key was handled.
+- `write` calls `with_front(SIGTTOU, …)` before each chunk if `TOSTOP` is set. It takes no input, so a front group that changes later may let that one chunk through.
+- The comment at `ConsoleFile::read` says what differs from Linux: `/dev/console` is treated like any terminal (question 3, option A; Linux: `n_tty.c:2096`); the check is repeated after a sleep (Linux: `:2094`) and is one step with the taking; question 3 comes back when Oakar has an init system.
 - `/dev/tty` (5:0, mode 0666): `open` gives the terminal if it belongs to the caller's session, else `-ENXIO`. The archive has 29 entries.
 
 - [ ] **Step 1: Write the tests in `ttytest`** (scenario `tty`, PID 1). Step 11 stays: those groups are orphaned. For the new steps PID 1 starts a helper S; S starts a program G in a group of its own. S ignores `SIGTTOU`, as a shell does, so it can take the front back.
-  - 12: G reads from behind: S sees status `0x157f`. S puts G in front and continues it: G gets the next typed line.
+  **Clean signals first.** Step 11 leaves `SIGTTOU` blocked, and a child inherits both the mask and what is ignored. So S and G each begin with an empty mask and the default action for `SIGTTIN`, `SIGTTOU`, `SIGTSTP` and `SIGCONT`; only then S ignores `SIGTTOU`. G does it again, because it inherits that from S. Otherwise a missing stop would look right.
+  - 12: G checks that its mask is empty and the four actions are the default ones. G reads from behind: S sees status `0x157f`. S puts G in front and continues it: G gets the next typed line.
   - 13: **the second check.** G is in front and sleeps in `read`. S takes the front back and reads too. One line is typed: S gets all of it, G stops with `0x157f`. S puts G in front and continues it: G gets the next line.
   - 14: `SIGTTIN` ignored or blocked → `-EIO`. `tcsetattr` from behind → `0x167f`; with `SIGTTOU` ignored it works. A write from behind works, and with `TOSTOP` it stops.
   - 15: `/dev/tty` opens and is device `0x500`; after `setsid` in a child it gives `-ENXIO`.
   - 16: Ctrl-Z is typed: G in front stops with `0x147f`; the screen shows `^Z`.
+  - 17: **everything at once.** Two readers in two groups ignore `SIGTTIN` and read in a loop (`-EIO` means "again"). S puts one and then the other in front without a pause, and moves a third reader between the two groups with `setpgid`. Meanwhile 40 numbered lines are typed. Each line arrives whole and exactly once, and nobody hangs.
+- [ ] **Step 1b: Scenario `tty-race`** (4 CPUs, feature `test-tty-race`, `cmdline: "rdinit=/ttytest -- race"`). In this build `with_front` waits 50 ms between the check and `f` when `sig` is `SIGTTIN`, so a change of group always falls into the gap, if there is one. R ignores `SIGTTIN` and reads in a loop with `O_NONBLOCK` on CPU 1, with a sleep of 1 ms after each read; S runs on CPU 2. 10 rounds each:
+  - `setpgid`: S and R are in the front group. S moves R into another group, and **after the call has returned** it asks for the line `L<round>`. S must get it; R must get none.
+  - `tcsetpgrp`: R's group is in front. S puts its own group in front, and after the call it asks for the line. The same result.
+  Expected: `ttytest: 20 races, no line for the wrong group OK`.
 - [ ] **Step 2: Extend `TTY_SCRIPT`** with the typed answers, and add `JOBS_SCRIPT` before `CTRL_C_SCRIPT` in both `busybox-ctrl-c` scenarios. Typed text splits its marker words with `""`, so that no awaited answer appears in it.
 
 | Shell | Typed | Awaited |
@@ -456,8 +524,8 @@ pub fn sys_clock_nanosleep(clock: i32, flags: i32, rqtp: u64, rmtp: u64) -> i64;
 
   The shell's words in this table are an expectation; nobody has seen them on our kernel yet. If the PC shows other words, write them down and correct the script. A different *behaviour* is a finding.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Test on the PC:** `cargo test`; `tty --times 10`, `tty-smp --times 10`, `tty-load`, `busybox-ctrl-c`, `busybox-ctrl-c-smp`, `boot`.
-- [ ] **Step 5: Patch `07-no-second-check`** (the check runs only once, before the first sleep) → `tty` fails in `ttytest` step 13: G takes the line, or never stops.
+- [ ] **Step 4: Test on the PC:** `cargo test`; `tty --times 10`, `tty-smp --times 10`, `tty-race --times 5`, `tty-load`, `busybox-ctrl-c`, `busybox-ctrl-c-smp`, `boot`.
+- [ ] **Step 5: Patches.** `10-check-before-the-locks` (`with_front` frees both locks after the check and takes `TTY` again for `f`) → `tty-race` fails: a line for the wrong group. `11-no-second-check` (the check runs only before the first sleep) → `tty` fails in `ttytest` step 13: G takes the line, or never stops.
 - [ ] **Step 6: Commit** `feat: Ctrl-Z, background programs and /dev/tty`, then the review of Part 2, the fix pass, a full `cargo xtask test`, Status, stop.
 
 ---
@@ -505,10 +573,11 @@ pub fn avenrun() -> [u64; 3];                                       // for 1, 5 
 #[test] fn no_overflow() // (1, 1, u64::MAX, 0/0) → system u64::MAX / 2, and both parts together u64::MAX
 #[test] fn load_steps() // calc_load(0, EXP, 2048) → 164, 34, 11; calc_load(2048, 1884, 0) → 1884; 400 steps without work → 0
 #[test] fn load_after_a_minute() // 12 steps with one task → 1299, 378, 132 → "0.63", "0.18", "0.06"
-#[test] fn sysinfo_layout() // 112 bytes; loads at 8, totalram at 32, freeram at 40, procs at 80, mem_unit at 104; the rest 0
+#[test] fn sysinfo_layout() // 112 bytes; uptime at 0, loads at 8, totalram at 32, freeram at 40, procs at 80, mem_unit (1) at 104.
+                            // 0: 48..80 (shared, buffers, swap), 82..88 (pad), 88..104 (high memory), 108..112 (the end)
 ```
 
-- [ ] **Step 2: Write `proctest`** step 1: `sysinfo` into a buffer full of `0xaa`: total between 400 and 512 MiB, free below total, `procs` at least 1, no `0xaa` left; a bad pointer gives `-EFAULT`. `init` runs `proctest` after `timetest`; the archive has 30 entries.
+- [ ] **Step 2: Write `proctest`** step 1: `sysinfo` into a buffer full of `0xaa`: total between 400 and 512 MiB, free below total, `procs` at least 1, `mem_unit` 1. The reserved bytes are 0: 48 to 79, 82 to 103 and 108 to 111. (A search for `0xaa` in the whole buffer would be wrong: a real number may contain it.) A bad pointer gives `-EFAULT`. `init` runs `proctest` after `timetest`; the archive has 30 entries.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Test on the PC:** `cargo test`; `boot`, `boot-smp`. **Commit** `feat: count the time that programs use, and the load`
 
@@ -545,7 +614,7 @@ impl<T> ProcessTree<T> {
 #[test] fn pid_stat_line()
 // pid 17, comm "a) R 1 (b", 'S', parent 1, group and session 17, tty Some(17), 50/20 ms, start 12.34 s, 8 MiB, 3 pages, cpu 2 →
 // "17 (a) R 1 (b) S 1 17 17 1281 17 0 0 0 0 0 5 2 0 0 20 0 1 0 1234 8388608 3 18446744073709551615 0 0 0 0 0 0 0 0 0 1 0 0 17 2 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
-#[test] fn pid_stat_without_a_terminal() // "... 0 -1 ..."; state 'R' → field 35 is 0; always 52 fields after the last ')'
+#[test] fn pid_stat_without_a_terminal() // "... 0 -1 ..."; state 'R' → field 35 is 0; 52 fields in all: PID and name, and 50 after the last ')'
 #[test] fn stat_text() // cpus [(0,[250,500,2500]),(1,[0,0,250])] →
 // "cpu  100 0 200 1100 0 0 0 0 0 0\ncpu0 100 0 200 1000 0 0 0 0 0 0\ncpu1 0 0 0 100 0 0 0 0 0 0\nctxt 9\nbtime 1767323045\nprocesses 40\nprocs_running 2\nprocs_blocked 0\n"
 #[test] fn meminfo_text() // total 131072 pages → "MemTotal:         524288 kB\n"; free 100, reserve 40 → MemFree 400, MemAvailable 240; reserve above free → 0
@@ -578,25 +647,32 @@ fn still(task: &Weak<Task>, pid: Pid) -> Result<Arc<Task>, i64>;           // fo
 
 **Rules:**
 - `populate_rootfs` adds `proc` to `/` after the archive (the count of entries does not change). Everything is read-only: directories `0555`, files `0444`, size 0. Opening for writing, creating and removing give `-EACCES`.
-- `process` and `still` both call `may_see`, and nothing else in `/proc` reads the process tree. `still` also asks `holds(pid, same Arc)`, so it gives `-ESRCH` as soon as the process is reaped.
-- **Every** `read` of a `PID` file calls `still`, also when the text exists already. The text is made at position 0 and kept with the open file (its own `Mutex`), so a slow reader gets one consistent text.
+- `process` and `still` both call `may_see`, and nothing else in `/proc` reads the process tree. The viewer is always the **running** task, not the one that opened the file.
+- `still` gives `-ESRCH` as soon as the process is reaped (`holds(pid, same Arc)`), and the same `-ESRCH` if the viewer may not see it any more. So the answer does not tell which of the two it is.
+- **Every** `read`, `readv` and `sendfile` of a `PID` file goes through its `read_at`, and that calls `still` first, also when the text exists already. `File::lock_pos` covers `/proc` files and directories too. The text is made at position 0 and kept with the open file (its own `Mutex`), so a slow reader gets one consistent text.
 - Collect the values first and make the text after the last lock is free. Never hold `TASKLIST` while asking for the memory of a process.
 - The state letter: `R`, `S`, `T`, and `Z` for a zombie.
 - `exec` stores the arguments, each with its NUL, at most 4,096 bytes. `fork` shares them. `do_exit` empties them. A kernel thread has none.
+- An open directory `/proc/17` calls `process` for each listing, lookup and `getcwd`.
 - Listing: `.`, `..`, `stat`, `meminfo`, `loadavg`, then the PIDs with `next_from`. `getcwd` in `/proc/17` gives that path; after the process is gone `-ENOENT`.
 
 - [ ] **Step 1: Write the tests in `proctest`.**
   - 2: the listing has the three files, PID 1 and itself, in rising order. Modes, sizes, and `-EACCES` for `O_WRONLY`, `O_CREAT`, `mkdir` and `unlink`. `/proc/0`, `/proc/01` and `/proc/999999` give `-ENOENT`.
-  - 3: its own `stat`: 52 fields, PID, parent, group, session. After `spin_ms(300)`, `utime` + `stime` agrees with clock 2 to within 3 (30 ms). A stopped child shows `T`, a sleeping one `S`, an ended one `Z` with an empty `cmdline`.
+  - 3: its own `stat`: 52 fields in all (50 after the last `)`), PID, parent, group, session. It spins until clock 2 shows at least 300 ms. Then it reads clock 2, `stat` and clock 2 again: `utime` + `stime` is not above the second time and at most 2 units (20 ms) below the first one. This holds under load too. A stopped child shows `T`, a sleeping one `S`, an ended one `Z` with an empty `cmdline`.
   - 4: 200 rounds of listing and reading everything while two children start and end processes. Only `-ENOENT` and `-ESRCH` are allowed errors.
   - 5: **identity.** Open `stat` and `cmdline` of a child and read 1 byte. The child ends and is reaped. The next `read`, a `read` after `lseek(0)`, and a `sendfile` give `-ESRCH`.
   - 6: `cmdline` is its own arguments with their NULs; 5,000 bytes of arguments are cut at 4,096. A program that overwrites its arguments on its stack changes nothing.
   - 7: **no kernel address.** In every file of every process no number is at or above `0xffff_0000_0000_0000`, except field 25.
   - 8: reading in pieces of 7 bytes gives the same text as one read. `getcwd` in `/proc/1` is `/proc/1`.
-- [ ] **Step 2: Scenario `proc-hidden`:** feature `test-proc-hidden` (`may_see` is false for PID 1), `cmdline: "rdinit=/proctest -- hidden"`. PID 1 starts a child. For it PID 1 is not in the listing, `/proc/1`, `/proc/1/stat` and `/proc/1/cmdline` give `-ENOENT`, and it finds itself. Expected: `proctest: PID 1 is hidden OK`, then power off.
+- [ ] **Step 2: Scenario `proc-hidden`:** feature `test-proc-hidden`, `cmdline: "rdinit=/proctest -- hidden"`. In this build `may_see` is false if the target is PID 1 and the viewer's umask is `0o707`. The leak self-test runs before PID 1's program and has the umask `022`, so it passes here as in every build. PID 1 starts a child:
+  1. With umask `022` the child sees PID 1. It opens `/proc`, `/proc/1`, `/proc/1/stat` twice and `/proc/1/cmdline`, and reads 5 bytes of each file, so the texts exist.
+  2. It sets umask `0o707`. New access: PID 1 is not in the listing of the open `/proc`; `/proc/1`, `/proc/1/stat` and `/proc/1/cmdline` give `-ENOENT`; the child finds itself.
+  3. The open files: `read` at the old position, `read` after `lseek(0)`, `readv` and `sendfile` (with and without `offset`) give `-ESRCH`, and not one byte arrives. In the open `/proc/1`: `getdents64` and `openat("stat")` give `-ENOENT`.
+  4. The other way round: a second child with umask `022` inherits the same open files and can read them. After the first child goes back to `022`, it can too.
+  Expected: `proctest: PID 1 is hidden, open files too OK`, then power off.
 - [ ] **Step 3: Implement.** `fstest`'s `ROOT_NAMES` gets `proc`. The leak self-test runs `proctest` too (new text in its success line). One lane of `loadtest` gets `timetest` and `proctest`.
 - [ ] **Step 4: Test on the PC:** `cargo test`; `boot`, `boot-smp --times 10`, `proc-hidden`, `load --times 3`. Note the least kernel stack left (35,832 of 65,536 bytes today).
-- [ ] **Step 5: Patch `09-old-text`** (`read` checks the process only when it makes the text) → `boot` fails, `proctest: FAIL step 5`.
+- [ ] **Step 5: Patches.** `12-old-text` (`read_at` calls `still` only when it makes the text) → `boot` fails, `proctest: FAIL step 5`. `13-open-file-keeps-its-rights` (`still` does not call `may_see`) → `proc-hidden` fails in its step 3, and `boot` passes.
 - [ ] **Step 6: Commit** `feat: a read-only /proc for ps, top and free`
 
 ### Task 11: busybox on one CPU and on four
@@ -614,12 +690,12 @@ fn still(task: &Weak<Task>, pid: Pid) -> Result<Arc<Task>, i64>;           // fo
 
   `allowed_unknown` stays `["socket"]`. If one of the programs asks for another call, that is a finding: write it down and ask the user before adding a call or an exception.
 - [ ] **Step 2: Look at the output by eye** in the PC's log, once for each number of CPUs. `MemTotal` is close to 512 MiB; `top` shows an idle machine as idle; the times in `ps` are plausible.
-- [ ] **Step 3: The last PC round,** after the review of Part 3 and its fix pass: `cargo xtask test` three times in a row (36 scenarios); `busybox`, `busybox-smp`, `busybox-ctrl-c`, `busybox-ctrl-c-smp`, `tty-smp` and `boot-smp` 10 times each; all nine patches once.
+- [ ] **Step 3: The last PC round,** after the review of Part 3 and its fix pass: `cargo xtask test` three times in a row (37 scenarios); `busybox`, `busybox-smp`, `busybox-ctrl-c`, `busybox-ctrl-c-smp`, `tty-smp`, `tty-race` and `boot-smp` 10 times each; all 13 patches once.
 - [ ] **Step 4: Commit** `test: busybox reads /proc`
 
 ### Closing M7
 
 Only after Task 11's PC round has passed.
-- [ ] "What really happened" in `docs/study/07-leftovers.md`: the rulings and minors; which statements about busybox were right; the two differences from Linux for `/dev/console` (requirement 6).
+- [ ] "What really happened" in `docs/study/07-leftovers.md`: the rulings and minors; which statements about busybox were right; what differs from Linux for `/dev/console` (requirement 6) and for the position in `sendfile`.
 - [ ] Mark M7 done in the roadmap, update `README.md` and Status. Status also says that M14's minimal `/proc` has its first part, and that M10 gets `rename` and `chmod`, M11 the right to set the time and `may_see`.
-- [ ] Ask the user whether to push the last commits. The next step is then M8, Study.
+- [ ] Ask the user whether to push. Do not push without a yes. The next step is then M8, Study.
