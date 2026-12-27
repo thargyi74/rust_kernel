@@ -523,7 +523,7 @@ impl SignalState {
 }
 
 /// The waiting signals that `sig` removes when it is sent: a stop and a
-/// continue cancel each other (`prepare_signal`, `kernel/signal.c:890-908`).
+/// continue cancel each other (`prepare_signal`, `kernel/signal.c:890-914`).
 fn cancelled_by(sig: u8) -> SigSet {
     if sig == SIGCONT {
         SigSet::STOP

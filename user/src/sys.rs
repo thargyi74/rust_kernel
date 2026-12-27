@@ -224,7 +224,10 @@ pub const SIGSEGV: i32 = 11;
 pub const SIGUSR2: i32 = 12;
 pub const SIGPIPE: i32 = 13;
 pub const SIGTERM: i32 = 15;
+pub const SIGCONT: i32 = 18;
+pub const SIGSTOP: i32 = 19;
 pub const SIGTSTP: i32 = 20;
+pub const SIGTTIN: i32 = 21;
 pub const SIGTTOU: i32 = 22;
 /// The two handlers that are not addresses, and how `sigprocmask` changes
 /// the mask (`signal-defs.h:71-89`).
@@ -234,6 +237,7 @@ pub const SIG_BLOCK: i32 = 0;
 pub const SIG_UNBLOCK: i32 = 1;
 pub const SIG_SETMASK: i32 = 2;
 /// `sa_flags` (`signal-defs.h:30-65`; `SA_RESTORER`: `asm/signal.h:21`).
+pub const SA_NOCLDSTOP: u64 = 1;
 pub const SA_NOCLDWAIT: u64 = 2;
 pub const SA_SIGINFO: u64 = 4;
 pub const SA_RESTORER: u64 = 0x0400_0000;
@@ -246,9 +250,13 @@ pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_FS: u64 = 0x200;
 pub const CLONE_VFORK: u64 = 0x4000;
 pub const VFORK: u64 = CLONE_VM | CLONE_VFORK | SIGCHLD;
-/// `wait4`'s options: do not sleep, and report stopped children (`wait.h:5-6`).
+/// `wait4`'s options: do not sleep, and report children that stopped or that
+/// go on (`wait.h:5-9`).
 pub const WNOHANG: i32 = 1;
 pub const WUNTRACED: i32 = 2;
+pub const WCONTINUED: i32 = 8;
+/// The wait status of a child that goes on after a stop.
+pub const CONTINUED: i32 = 0xffff;
 
 /// `reboot`'s magic numbers and its power-off command
 /// (`uapi/linux/reboot.h:9-10`, `:33`).
@@ -521,6 +529,11 @@ pub fn vfork_exec(path: &CStr, argv: &[*const u8]) -> i64 {
 /// only handed to the kernel.
 pub fn wait4(pid: i32, status: *mut i32, options: i32) -> i64 {
     syscall6(NR_WAIT4, [pid as i64 as u64, status as u64, options as i64 as u64, 0, 0, 0])
+}
+
+/// The wait status of a child that signal `sig` stopped.
+pub const fn stopped_by(sig: i32) -> i32 {
+    (sig << 8) | 0x7f
 }
 
 /// `execve(filename, argv, envp)`, with every argument a plain address (a

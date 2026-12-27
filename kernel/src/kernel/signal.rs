@@ -8,25 +8,28 @@
 
 use crate::kernel::exit::do_exit;
 use crate::kernel::pid::TASKLIST;
-use crate::kernel::sched::core::{current, set_current_state, wake_up_process};
+use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_process, wake_up_stopped};
 use crate::kernel::sched::wait::sleep_interruptible;
 use crate::kernel::task::{Pid, Task, TaskState};
 use crate::mm::memory::fault_was_oom;
 use crate::mm::mmap::current_mm;
 use crate::{pr_err, pr_info};
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use foundation::task::{UserRegs, fp_state, interrupted_syscall, set_fp_state, set_user_regs, user_regs};
 use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user_u64};
 use foundation::user::UserFault;
 use klib::arch::aarch64::signal::{FRAME_SIZE, SigContext, build_frame, frame_address, parse_frame};
-use klib::process::{INIT_PID, signal_status};
+use klib::process::{INIT_PID, ProcessTree, Report, signal_status};
 use klib::signal::{
-    ERESTARTNOHAND, Forced, Restart, SigAction, SigFields, SigInfo, SigSet, SignalState, Taken, Wake, restart,
+    DefaultAction, ERESTARTNOHAND, Forced, Restart, SigAction, SigFields, SigInfo, SigSet, SignalState, Taken, Wake,
+    default_action, restart,
 };
 use klib::uapi::errno::{EFAULT, EINTR, EINVAL, ESRCH};
 use klib::uapi::signal::{
-    BUS_ADRALN, CLD_EXITED, CLD_KILLED, ILL_ILLOPC, NSIG, SA_NOCLDWAIT, SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR,
-    SI_KERNEL, SI_TKILL, SI_USER, SIG_IGN, SIGBUS, SIGCHLD, SIGILL, SIGKILL, SIGPIPE, SIGSEGV, SIGTRAP, TRAP_BRKPT,
+    BUS_ADRALN, CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ILL_ILLOPC, NSIG, SA_NOCLDSTOP, SA_NOCLDWAIT,
+    SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR, SI_KERNEL, SI_TKILL, SI_USER, SIG_IGN, SIGBUS, SIGCHLD, SIGCONT, SIGILL,
+    SIGKILL, SIGPIPE, SIGSEGV, SIGTRAP, TRAP_BRKPT,
 };
 
 /// The size of a signal set, which every `rt_` call must give.
@@ -54,30 +57,65 @@ pub fn restart_pending() -> bool {
     interrupted_syscall().is_some() && restart(user_regs().regs[0] as i64, None) != Restart::No
 }
 
-/// Sends `info` to `t`, and wakes it if it sleeps and does not block the
-/// signal (`send_signal_locked` → `complete_signal`,
-/// `kernel/signal.c:1206`, `:969`). A task without user memory, a kernel thread
-/// or one that has ended, never gets a signal (M6 plan, Decision 13). The
-/// caller may hold `TASKLIST`, but no lock that comes later.
-pub fn send_signal(t: &Arc<Task>, info: SigInfo) {
-    send_with(t, info, SignalState::send);
-}
-
-/// [`send_signal`] to each process of a group, or to all processes. The caller
-/// holds `TASKLIST` for all of them together, so a child that is being made is
-/// either in the tree by then, or gets the signal from its parent
-/// (`add_to_tree` in `fork.rs`).
-fn send_group_signal(t: &Arc<Task>, info: SigInfo) {
-    send_with(t, info, SignalState::send_to_group);
-}
-
-fn send_with(t: &Arc<Task>, info: SigInfo, send: fn(&mut SignalState, SigInfo) -> Wake) {
-    if t.mm.lock().is_none() {
-        return;
-    }
-    let wake = send(&mut t.signal.lock(), info);
-    if wake != Wake::No {
+/// Sends `info`, a `SIGCHLD` or `SIGPIPE`, to `t`, and wakes it if it sleeps
+/// and does not block the signal (`send_signal_locked` → `complete_signal`,
+/// `kernel/signal.c:1206`, `:969`). The caller may hold `TASKLIST`, but no lock
+/// that comes later. All other signals go through [`send_in_tree`].
+///
+/// # Panics
+///
+/// If the signal stops a process, continues or kills it. That needs `TASKLIST`
+/// (M7 leftovers plan, Decision 6).
+fn send_signal(t: &Arc<Task>, info: SigInfo) {
+    let sig = info.signo;
+    let needs_tree = matches!(sig, SIGCONT | SIGKILL) || default_action(sig) == DefaultAction::Stop;
+    assert!(!needs_tree, "send_signal: signal {sig} needs the lock of the process tree");
+    if send_to_task(t, info, SignalState::send) != Wake::No {
         wake_up_process(t);
+    }
+}
+
+/// `send` for the signals of `t`. A task without user memory, a kernel thread
+/// or one that has ended, never gets a signal (M6 plan, Decision 13).
+fn send_to_task(t: &Arc<Task>, info: SigInfo, send: fn(&mut SignalState, SigInfo) -> Wake) -> Wake {
+    if t.mm.lock().is_none() {
+        return Wake::No;
+    }
+    send(&mut t.signal.lock(), info)
+}
+
+/// Sends `info` to process `pid`, if there is one, and wakes it as the signal
+/// asks. The caller holds `TASKLIST`, for `tree`. So a process that is about to
+/// stop has either stopped by now, or sees a `SIGCONT` or `SIGKILL` first
+/// ([`do_signal_stop`]).
+///
+/// `to_group`: the signal goes to a whole group, or to all processes, and the
+/// caller keeps the lock for all of them together. Then a child that is being
+/// made is either in the tree already, or gets the signal from its parent
+/// (`add_to_tree` in `fork.rs`).
+///
+/// The sender of `SIGCONT` tells the parent, and not the process that goes on,
+/// as in Linux (Decision 7): a parent that calls `wait4` right after `kill`
+/// gets a definite answer.
+pub fn send_in_tree(tree: &mut ProcessTree<Arc<Task>>, pid: Pid, info: SigInfo, to_group: bool) {
+    // The tree keeps its own count for as long as the caller has the lock, so
+    // the drop of this one frees nothing.
+    let Some(t) = tree.get(pid).cloned() else { return };
+    let send = if to_group { SignalState::send_to_group } else { SignalState::send };
+    match send_to_task(&t, info, send) {
+        Wake::No => {}
+        Wake::Sleeper => {
+            wake_up_process(&t);
+        }
+        Wake::Killed => {
+            tree.set_report(pid, None);
+            wake_up_stopped(&t);
+        }
+        Wake::Continued => {
+            tree.set_report(pid, Some(Report::Continued));
+            wake_up_stopped(&t);
+            notify_parent_stop(tree, pid, Report::Continued);
+        }
     }
 }
 
@@ -103,6 +141,49 @@ pub fn do_notify_parent(parent: &Arc<Task>, pid: Pid, status: u32) -> bool {
     let fields = SigFields::Chld { pid, uid: 0, status: detail as i32 };
     send_signal(parent, SigInfo { signo: SIGCHLD, code, fields });
     act.handler == SIG_IGN || act.flags & SA_NOCLDWAIT != 0
+}
+
+/// Tells the parent of `pid` that its child stopped or goes on
+/// (`do_notify_parent_cldstop`, `kernel/signal.c:2356-2415`): with `SIGCHLD`,
+/// unless it ignores that or has set `SA_NOCLDSTOP`. It is woken in any case,
+/// because it may wait in `wait4`. The caller holds `TASKLIST`, for `tree`.
+fn notify_parent_stop(tree: &ProcessTree<Arc<Task>>, pid: Pid, report: Report) {
+    let Some(parent) = tree.parent(pid).and_then(|parent| tree.get(parent)) else { return };
+    let (code, status) = match report {
+        Report::Stopped(sig) => (CLD_STOPPED, sig),
+        Report::Continued => (CLD_CONTINUED, SIGCONT),
+    };
+    // As in `do_notify_parent`, this only looks.
+    let act = parent.signal.lock().action(SIGCHLD, None).unwrap_or(SigAction::DEFAULT);
+    if act.handler != SIG_IGN && act.flags & SA_NOCLDSTOP == 0 {
+        let fields = SigFields::Chld { pid, uid: 0, status: i32::from(status) };
+        send_signal(parent, SigInfo { signo: SIGCHLD, code, fields });
+    }
+    wake_up_process(parent);
+}
+
+/// Stops `me`, the running task, if its next signal still says so
+/// (`do_signal_stop`, `kernel/signal.c:2627-2745`). Returns when a `SIGCONT` or
+/// `SIGKILL` has come, or at once if the process does not stop.
+///
+/// Linux looks at the process group without the signal lock, and must then
+/// notice a `SIGCONT` that came in between (`:3041-3073`). Here every `SIGCONT`
+/// needs `TASKLIST`, which is held from the decision until the state is
+/// `Stopped`. So it comes before both, and takes the stop signal away, or after
+/// them, and finds a stopped process.
+fn do_signal_stop(me: &Arc<Task>) {
+    let mut tree = TASKLIST.lock();
+    let orphaned = tree.pgid(me.pid).is_none_or(|pgid| tree.is_orphaned(pgid));
+    let taken = me.signal.lock().take_stop(orphaned);
+    let Some(sig) = taken else { return };
+    let report = Report::Stopped(sig);
+    tree.set_report(me.pid, Some(report));
+    notify_parent_stop(&tree, me.pid, report);
+    // The signal lock is free: this takes the run queue's lock, before it
+    // stores the state. So no older wake-up can overwrite it, as in `do_exit`.
+    set_current_state(TaskState::Stopped);
+    drop(tree);
+    schedule();
 }
 
 /// The signal for a fault of the running program
@@ -180,10 +261,9 @@ pub fn do_signal() {
             drop(me);
             do_exit(signal_status(info.signo));
         }
-        // Nothing stops yet: the signal is taken, and the program goes on.
-        Taken::Stop => {
-            me.signal.lock().take_stop(true);
-        }
+        // Afterwards the exit loop looks again: at the signals, and at a call
+        // that the stop has interrupted.
+        Taken::Stop => do_signal_stop(&me),
         Taken::Handle(info, act) => {
             let started = handle_signal(&me, &info, &act);
             drop(me);
@@ -343,10 +423,12 @@ fn kill_info(sig: u8, code: i32) -> SigInfo {
 /// Sends `info` to process `pid`; signal 0 only looks for it. A zombie is
 /// still found, as in Linux.
 fn kill_one(pid: Pid, info: SigInfo) -> i64 {
-    let tree = TASKLIST.lock();
-    let Some(t) = tree.get(pid) else { return -ESRCH };
+    let mut tree = TASKLIST.lock();
+    if tree.get(pid).is_none() {
+        return -ESRCH;
+    }
     if info.signo != 0 {
-        send_signal(t, info);
+        send_in_tree(&mut tree, pid, info, false);
     }
     0
 }
@@ -355,15 +437,24 @@ fn kill_one(pid: Pid, info: SigInfo) -> i64 {
 /// `kernel/signal.c:1472-1488`); signal 0 only looks for one. `-ESRCH` if there
 /// is no such group. A zombie counts, but gets nothing.
 pub fn kill_pgrp(pgrp: Pid, info: SigInfo) -> i64 {
-    let tree = TASKLIST.lock();
-    let mut found = false;
-    for (_, t) in tree.group(pgrp) {
-        found = true;
-        if info.signo != 0 {
-            send_group_signal(t, info);
+    kill_pgrp_in(&mut TASKLIST.lock(), pgrp, info)
+}
+
+/// [`kill_pgrp`] for a caller that holds `TASKLIST`, for `tree`.
+pub fn kill_pgrp_in(tree: &mut ProcessTree<Arc<Task>>, pgrp: Pid, info: SigInfo) -> i64 {
+    let members = tree.group(pgrp).map(|(pid, _)| pid).collect();
+    kill_all_in(tree, members, info)
+}
+
+/// Sends `info` to each of `pids`; signal 0 sends nothing. `-ESRCH` if there
+/// are none.
+fn kill_all_in(tree: &mut ProcessTree<Arc<Task>>, pids: Vec<Pid>, info: SigInfo) -> i64 {
+    if info.signo != 0 {
+        for &pid in &pids {
+            send_in_tree(tree, pid, info, true);
         }
     }
-    if found { 0 } else { -ESRCH }
+    if pids.is_empty() { -ESRCH } else { 0 }
 }
 
 /// `kill(pid, sig)` (`kill_something_info`, `kernel/signal.c:1615-1649`): one
@@ -381,15 +472,10 @@ pub fn sys_kill(pid: i32, sig: i32) -> i64 {
         let group = if pid == 0 { TASKLIST.lock().pgid(me) } else { Some(pid.unsigned_abs()) };
         return group.map_or(-ESRCH, |group| kill_pgrp(group, info));
     }
-    let tree = TASKLIST.lock();
-    let mut found = false;
-    for t in tree.iter().filter(|t| t.pid != INIT_PID && t.pid != me && t.mm.lock().is_some()) {
-        found = true;
-        if sig != 0 {
-            send_group_signal(t, info);
-        }
-    }
-    if found { 0 } else { -ESRCH }
+    let mut tree = TASKLIST.lock();
+    let others = tree.iter().filter(|t| t.pid != INIT_PID && t.pid != me && t.mm.lock().is_some());
+    let others = others.map(|t| t.pid).collect();
+    kill_all_in(&mut tree, others, info)
 }
 
 /// `tkill(pid, sig)` (`kernel/signal.c:4258-4265`): a process has one thread,

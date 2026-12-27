@@ -2,7 +2,7 @@
 
 A test is only worth something if it fails when the kernel is wrong. Each patch here breaks one thing, and the test beside it must notice. They belong to the [plan for the M7 leftovers](../../plans/2026-12-27-m7-leftovers.md).
 
-Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-name.patch`), never in the repository, and never commit the result. Each patch gets its own copy, freshly unpacked. The patches fit the last commit of their part; later code may need new ones.
+Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-name.patch`), never in the repository, and never commit the result. Each patch gets its own copy, freshly unpacked. The patches fit the last commit of the plan.
 
 | Part | Patch | What it breaks | What must happen |
 |---|---|---|---|
@@ -12,3 +12,5 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 1 | `04-sendfile-locks-as-given` | `sendfile` takes the lock of the input first and then that of the output, in place of the lower address first | `cargo xtask scenario boot-smp` fails: two programs wait for each other in `fstest` step 29. After 20 seconds it says `fstest: FAIL step 29`: in the leak self-test, which then panics, or in the loud `fstest` later. In the second case the boot never ends, because the two programs still wait |
 | 1 | `05-no-directory-limit` | There may be any number of directories in `/tmp` | `cargo xtask scenario boot` fails: `fstest: FAIL step 31`, in the leak self-test, which then panics |
 | 1 | `06-dead-directory-in-use` | Nobody looks whether a directory was removed: new files can be made in it | `cargo xtask scenario boot` fails: `fstest: FAIL step 30`, in the leak self-test, which then panics |
+| 2 | `07-continue-leaves-the-stop` | `SIGCONT` does not remove a stop signal that still waits | `cargo xtask scenario boot-smp` fails: `sigtest: FAIL step 26`, in the leak self-test, which then panics. `boot` fails in the same way: with one CPU the child sees both signals only after the parent has sent them |
+| 2 | `08-orphans-stay-stopped` | An exit does not look at the groups that it orphans | `cargo xtask scenario boot` fails: `sigtest: FAIL step 27`, in the leak self-test, which then panics |

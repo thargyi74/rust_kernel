@@ -1,0 +1,11 @@
+--- a/kernel/src/kernel/exit.rs
++++ b/kernel/src/kernel/exit.rs
+@@ -119,7 +119,7 @@
+     let mut released = Vec::new();
+     let mut tree = TASKLIST.lock();
+     let notice = tree.exit(pid, status).unwrap_or_else(|e| panic!("do_exit: PID {pid}: {e:?}"));
+-    for &pgrp in &notice.orphaned {
++    for &pgrp in notice.orphaned.iter().take(0) {
+         if tree.group(pgrp).any(|(_, t)| t.signal.lock().stopped().is_some()) {
+             for signo in [SIGHUP, SIGCONT] {
+                 kill_pgrp_in(&mut tree, pgrp, SigInfo { signo, code: SI_KERNEL, fields: SigFields::None });

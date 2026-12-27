@@ -1,0 +1,11 @@
+--- a/klib/src/signal.rs
++++ b/klib/src/signal.rs
+@@ -526,7 +526,7 @@
+ /// continue cancel each other (`prepare_signal`, `kernel/signal.c:890-914`).
+ fn cancelled_by(sig: u8) -> SigSet {
+     if sig == SIGCONT {
+-        SigSet::STOP
++        SigSet::EMPTY
+     } else if SigSet::STOP.has(sig) {
+         SigSet::of(SIGCONT)
+     } else {

@@ -2,7 +2,8 @@
 //! Signals (M6 plan, Tasks 10-12 and 21): `kill`, the mask, the default
 //! actions, handlers and the way back from them, interrupted and restarted
 //! calls, `SIGCHLD`, `SIGPIPE` and `rt_sigsuspend`; then process groups and
-//! sessions, and processes that are killed in their sleep. Each step prints
+//! sessions, and processes that are killed in their sleep; then stopping and
+//! continuing (M7 leftovers plan, Task 5). Each step prints
 //! `sigtest: <what> OK`, or `sigtest: FAIL step N` and returns N. With
 //! `argv[1] == "quiet"` it prints only failures; with `load` it says on fd 2
 //! what works, for `loadtest`, and has more patience; with
@@ -22,10 +23,11 @@ mod sys;
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use sys::{
-    EACCES, EAGAIN, ECHILD, EINTR, EINVAL, EPERM, ESRCH, Handler, Line, MAP_ANONYMOUS, MAP_PRIVATE, NR_GETPID, NR_KILL,
-    O_CLOEXEC, O_NONBLOCK, PROT_READ, SA_NOCLDWAIT, SA_NODEFER, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK,
-    SIG_DFL, SIG_IGN, SIG_UNBLOCK, SIGCHLD, SIGKILL, SIGPIPE, SIGSEGV, SIGTERM, SIGTRAP, SIGTSTP, SIGUSR1, SIGUSR2,
-    WAIT_FD, WUNTRACED, handler, kill, sigaction, sigbit,
+    CONTINUED, EACCES, EAGAIN, ECHILD, EINTR, EINVAL, EPERM, ESRCH, Handler, Line, MAP_ANONYMOUS, MAP_PRIVATE,
+    NR_GETPID, NR_KILL, O_CLOEXEC, O_NONBLOCK, POLLIN, PROT_READ, PollFd, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER,
+    SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_UNBLOCK, SIGCHLD, SIGCONT, SIGHUP, SIGKILL,
+    SIGPIPE, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, WAIT_FD, WCONTINUED,
+    WNOHANG, WUNTRACED, handler, kill, sigaction, sigbit, stopped_by,
 };
 
 /// How long a child runs that a signal must end: so long that the test sees
@@ -51,11 +53,21 @@ const PAGE: u64 = 4096;
 const PIPE_SIZE: usize = 8192;
 /// How many children step 14 waits for.
 const ROUNDS: i32 = 50;
+/// How long a stopped child must do nothing.
+const STILL_MS: i64 = 50;
+/// How often step 26 stops and continues its child: so many times without a
+/// look at it, and so many looks.
+const FLIPS: u32 = 100;
+const FLIP_ROUNDS: u32 = 20;
+/// What [`wait_for`] gives while there is nothing to report.
+const NOTHING: i32 = -1;
 
 // Offsets in the signal frame (`klib/src/arch/aarch64/signal.rs`).
 const SI_CODE: u64 = 8;
 /// `si_pid`, or `si_addr` for a fault.
 const SI_FIELDS: u64 = 16;
+/// `si_status`, for `SIGCHLD`.
+const SI_STATUS: u64 = 24;
 const UCONTEXT: u64 = 128;
 const SIGMASK: u64 = 168;
 const FAULT_ADDRESS: u64 = 304;
@@ -85,6 +97,8 @@ static CASE: AtomicU32 = AtomicU32::new(0);
 /// The address and the `si_code` that `see_fault` expects.
 static FAULT: AtomicU64 = AtomicU64::new(0);
 static FAULT_CODE: AtomicI32 = AtomicI32::new(0);
+/// What `see_child` saw: the PID, the `si_code` and the status.
+static CHILD: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
 
 fn ok(what: &[u8]) {
     sys::report_ok(b"sigtest", what);
@@ -201,6 +215,20 @@ extern "C" fn just_count(_: i32, _: u64, _: u64) {
     }
 }
 
+/// Writes the number of its signal to `TOLD`.
+extern "C" fn tell_which(sig: i32, _: u64, _: u64) {
+    sys::write(TOLD.load(Relaxed), &[sig as u8]);
+    count();
+}
+
+/// For `SIGCHLD` with `SA_SIGINFO`.
+extern "C" fn see_child(_: i32, info: u64, _: u64) {
+    for (seen, at) in CHILD.iter().zip([SI_FIELDS, SI_CODE, SI_STATUS]) {
+        seen.store(sys::peek_i32(info + at), Relaxed);
+    }
+    count();
+}
+
 /// For `SIGUSR1` with `SA_SIGINFO`: looks at the details, and makes every
 /// FP/SIMD register dirty.
 extern "C" fn look(sig: i32, info: u64, context: u64) {
@@ -269,15 +297,299 @@ fn run() -> Result<(), u8> {
     interrupting()?;
     children()?;
     groups()?;
-    killed_asleep()
+    killed_asleep()?;
+    stopping()?;
+    stopped_in_a_call()?;
+    change_signals()?;
+    signals_to_the_stopped()?;
+    stop_race()?;
+    orphans()
+}
+
+/// Waits for a signal that ends the process. It ends by itself after a while.
+fn wait_for_the_end() -> i32 {
+    sys::spin_ms(sys::patience(LONG_MS));
+    1
 }
 
 /// A child that only waits for a signal.
 fn victim() -> i32 {
-    spawn(|| {
-        sys::spin_ms(sys::patience(LONG_MS));
-        1
-    })
+    spawn(wait_for_the_end)
+}
+
+/// As [`spawn`], but the child is alone in a process group of its own. Its
+/// parent is in another group of the same session, so it can stop it: the group
+/// is not orphaned.
+fn job(child: impl FnOnce() -> i32) -> i32 {
+    let pid = spawn(|| {
+        sys::setpgid(0, 0);
+        child()
+    });
+    // Here too, as a shell does it: the child may start late.
+    sys::setpgid(pid, 0);
+    pid
+}
+
+/// What `wait4` says about `pid`: the status, [`NOTHING`], or a negative errno.
+fn wait_for(pid: i32, options: i32) -> i32 {
+    let mut status = NOTHING;
+    match sys::wait4(pid, &mut status, options) {
+        0 => NOTHING,
+        error if error < 0 => error as i32,
+        _ => status,
+    }
+}
+
+/// Sends `sig` to the child `pid`, if there is one.
+fn send(pid: i32, sig: i32) -> bool {
+    pid > 0 && kill(pid, sig) == 0
+}
+
+/// Sends `sig` to `pid`, and waits until that has stopped it.
+fn stops(pid: i32, sig: i32) -> bool {
+    send(pid, sig) && wait_for(pid, WUNTRACED) == stopped_by(sig)
+}
+
+/// Continues `pid`, which is stopped. The report is there when `kill` returns.
+fn continues(pid: i32) -> bool {
+    send(pid, SIGCONT) && wait_for(pid, WCONTINUED | WNOHANG) == CONTINUED
+}
+
+/// Ends `pid`, also if it is stopped.
+fn ends(pid: i32) -> bool {
+    send(pid, SIGKILL) && status_of(pid) == SIGKILL
+}
+
+fn sleep_ms(ms: i64) {
+    sys::nanosleep(ms / 1000, ms % 1000 * 1_000_000, &mut [0; 2]);
+}
+
+/// Whether a byte comes from `fd` in time.
+fn answers(fd: u32) -> bool {
+    let mut fds = [PollFd::new(fd as i32, POLLIN)];
+    sys::ppoll(&mut fds, Some(sys::patience(LONG_MS))) == 1 && read_byte(fd).is_some()
+}
+
+/// Reads all that is in the nonblocking pipe `fd`. It ends also if a program
+/// goes on writing.
+fn drain(fd: u32) {
+    const PIECE: usize = 64;
+    for _ in 0..=PIPE_SIZE / PIECE {
+        if sys::read(fd, &mut [0; PIECE]) <= 0 {
+            return;
+        }
+    }
+}
+
+/// Writes a byte to the nonblocking pipe `to` again and again: a program of
+/// which one can see that it runs. `SIGPIPE` ends it when nobody can read any
+/// more; `from` is this process's own read end.
+fn tick(from: u32, to: u32) -> i32 {
+    sys::close(from);
+    loop {
+        sys::write(to, b".");
+        sys::sched_yield();
+    }
+}
+
+/// Step 22: each stop signal stops a child, once, and `SIGCONT` continues it.
+fn stopping() -> Result<(), u8> {
+    for sig in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+        let (from, to) = pipe(O_NONBLOCK).ok_or(22)?;
+        let child = job(|| tick(from, to));
+        sys::close(to);
+        let good = answers(from) && stops(child, sig) && {
+            // The stop is reported only once, and the child has not ended.
+            let once = wait_for(child, WUNTRACED | WNOHANG) == NOTHING && wait_for(child, WNOHANG) == NOTHING;
+            drain(from);
+            sleep_ms(STILL_MS);
+            once && sys::read(from, &mut [0; 1]) == -EAGAIN
+        };
+        let good = good && send(child, SIGCONT) && {
+            // Only a wait that asks for it hears that it goes on.
+            let not_asked = wait_for(child, WUNTRACED | WNOHANG) == NOTHING && wait_for(child, WNOHANG) == NOTHING;
+            not_asked && wait_for(child, WCONTINUED) == CONTINUED
+        };
+        let good = good && wait_for(child, WCONTINUED | WUNTRACED | WNOHANG) == NOTHING && answers(from);
+        // In any case, so that nothing is left behind.
+        check(ends(child) && good, 22)?;
+        sys::close(from);
+    }
+    ok(b"four signals stop a child, and SIGCONT continues it");
+    Ok(())
+}
+
+/// Step 23: a program that is stopped while it waits for a pipe goes on
+/// waiting. It loses nothing, and sees no `-EINTR`.
+fn stopped_in_a_call() -> Result<(), u8> {
+    const WORD: &[u8] = b"stopped";
+    for while_stopped in [false, true] {
+        let (from, to) = pipe(0).ok_or(23)?;
+        let child = job(|| {
+            sys::close(to);
+            let mut buf = [0; 16];
+            let n = sys::read(from, &mut buf);
+            i32::from(!(n == WORD.len() as i64 && buf.starts_with(WORD)))
+        });
+        pause();
+        let stopped = stops(child, SIGSTOP);
+        let early = while_stopped && sys::write(to, WORD) == WORD.len() as i64;
+        let continued = continues(child);
+        let late = !while_stopped && {
+            pause();
+            sys::write(to, WORD) == WORD.len() as i64
+        };
+        if !(stopped && continued) {
+            send(child, SIGKILL);
+        }
+        check(status_of(child) == 0 && (early || late), 23)?;
+        sys::close(from);
+        sys::close(to);
+    }
+    ok(b"a read goes on after a stop");
+    Ok(())
+}
+
+/// Step 24: `SIGCHLD` for a child that stops or goes on.
+fn change_signals() -> Result<(), u8> {
+    const CLD_STOPPED: i32 = 5;
+    const CLD_CONTINUED: i32 = 6;
+    let told = passes(|| {
+        let child = job(wait_for_the_end);
+        let saw = |n: u32, code: i32, status: i32| {
+            let seen = [0, 1, 2].map(|i| CHILD[i].load(Relaxed));
+            COUNT.load(Relaxed) == n && seen == [child, code, status]
+        };
+        on(SIGCHLD as i32, see_child, SA_SIGINFO, 0);
+        let good = stops(child, SIGTSTP) && saw(1, CLD_STOPPED, SIGTSTP);
+        let good = good && continues(child) && saw(2, CLD_CONTINUED, SIGCONT);
+        // With this flag only the end is worth a signal.
+        on(SIGCHLD as i32, see_child, SA_SIGINFO | SA_NOCLDSTOP, 0);
+        let good = good && stops(child, SIGSTOP) && continues(child) && COUNT.load(Relaxed) == 2;
+        ends(child) && good && COUNT.load(Relaxed) == 3
+    });
+    check(told, 24)?;
+    ok(b"SIGCHLD tells of a stop and a continue");
+    Ok(())
+}
+
+/// Step 25: what other signals do to a stopped child.
+fn signals_to_the_stopped() -> Result<(), u8> {
+    let child = job(wait_for_the_end);
+    let waits = stops(child, SIGSTOP) && send(child, SIGTERM) && {
+        sleep_ms(STILL_MS);
+        wait_for(child, WNOHANG) == NOTHING
+    };
+    send(child, SIGCONT);
+    check(status_of(child) == SIGTERM && waits, 25)?;
+
+    let child = job(wait_for_the_end);
+    let stopped = stops(child, SIGTTIN);
+    check(ends(child) && stopped, 25)?;
+    ok(b"SIGTERM waits for SIGCONT, and SIGKILL does not");
+    Ok(())
+}
+
+/// Step 26: a stop and a continue right after it, again and again, to a child
+/// that runs on another CPU, if there is one. However the two meet, the child
+/// runs in the end.
+fn stop_race() -> Result<(), u8> {
+    let (word, tell) = pipe(O_NONBLOCK).ok_or(26)?;
+    let (from, to) = pipe(O_NONBLOCK).ok_or(26)?;
+    let elsewhere = sys::sched_getaffinity() & !(1 << sys::getcpu().max(0));
+    let child = job(|| {
+        sys::close(tell);
+        if elsewhere != 0 {
+            sys::sched_setaffinity(elsewhere);
+        }
+        // Ends when the parent has closed its end.
+        while poll_byte(word) == 1 {
+            sys::write(to, b"a");
+        }
+        0
+    });
+    sys::close(word);
+    let mut runs = true;
+    for _ in 0..FLIP_ROUNDS {
+        for _ in 0..FLIPS {
+            runs &= send(child, SIGTSTP) && send(child, SIGCONT);
+        }
+        runs = runs && sys::write(tell, b"w") == 1 && answers(from);
+        if !runs {
+            break;
+        }
+    }
+    sys::close(tell);
+    if !runs {
+        send(child, SIGKILL);
+    }
+    check(status_of(child) == 0 && runs, 26)?;
+    sys::close(from);
+    sys::close(to);
+    ok(b"2,000 times stop and continue, and the child runs");
+    Ok(())
+}
+
+/// Step 27: groups that nobody can continue, and PID 1.
+fn orphans() -> Result<(), u8> {
+    // The child stops its own child and ends. That one says its PID, and which
+    // signals its handlers get.
+    let (from, to) = pipe(0).ok_or(27)?;
+    let parent = spawn(|| {
+        sys::close(from);
+        let Some((ready, tell)) = pipe(0) else { return 1 };
+        let left = job(|| {
+            TOLD.store(to, Relaxed);
+            on(SIGHUP, tell_which, 0, 0);
+            on(SIGCONT, tell_which, 0, 0);
+            sys::write(to, &me().to_le_bytes());
+            sys::write(tell, b"r");
+            let start = sys::read_cntvct();
+            while COUNT.load(Relaxed) < 2 && sys::ms_since(start) < sys::patience(LONG_MS) {
+                sys::sched_yield();
+            }
+            0
+        });
+        sys::close(tell);
+        i32::from(!(read_byte(ready).is_some() && stops(left, SIGSTOP)))
+    });
+    sys::close(to);
+    let stopped = status_of(parent) == 0;
+    let mut pid = [0; 4];
+    let named = sys::read(from, &mut pid) == 4;
+    let mut fds = [PollFd::new(from as i32, POLLIN)];
+    let told = sys::ppoll(&mut fds, Some(sys::patience(LONG_MS))) == 1;
+    if named && !told {
+        // `init` cannot continue it, so it would stay for good.
+        send(i32::from_le_bytes(pid), SIGKILL);
+    }
+    let mut got = [read_byte(from), read_byte(from)];
+    got.sort_unstable();
+    // The end of the pipe: that process has ended too.
+    let gone = read_byte(from).is_none();
+    check(stopped && named && got == [Some(SIGHUP as u8), Some(SIGCONT as u8)] && gone, 27)?;
+    sys::close(from);
+
+    // Alone in a session: nobody in it could continue the child.
+    let (from, to) = pipe(O_NONBLOCK).ok_or(27)?;
+    let child = spawn(|| {
+        sys::setsid();
+        tick(from, to)
+    });
+    sys::close(to);
+    let runs = answers(from) && [SIGTSTP, SIGTTIN, SIGTTOU].iter().all(|&sig| {
+        let sent = send(child, sig);
+        sleep_ms(STILL_MS);
+        drain(from);
+        sent && wait_for(child, WUNTRACED | WNOHANG) == NOTHING && answers(from)
+    });
+    let stopped = stops(child, SIGSTOP);
+    check(ends(child) && runs && stopped, 27)?;
+    sys::close(from);
+
+    check(kill(1, SIGSTOP) == 0 && kill(1, SIGTSTP) == 0 && kill(1, 0) == 0, 27)?;
+    ok(b"orphaned groups, and PID 1");
+    Ok(())
 }
 
 /// Steps 19 and 20: process groups and sessions.
@@ -664,6 +976,9 @@ fn sending() -> Result<(), u8> {
     ok(b"kill checks its arguments");
 
     let ignored = || {
+        // In a session of its own its group is orphaned, whoever has started
+        // this program. So `SIGTSTP` does nothing.
+        sys::setsid();
         let set = sys::sigaction_raw(SIGUSR1, &[SIG_IGN, 0, 0, 0]) == 0 && sys::sigaction_get(SIGUSR1)[0] == SIG_IGN;
         let kept = sys::sigaction_get(SIGTSTP)[0] == SIG_DFL;
         set && kept && [SIGUSR1, SIGCHLD as i32, SIGTSTP].iter().all(|&sig| kill(me(), sig) == 0)

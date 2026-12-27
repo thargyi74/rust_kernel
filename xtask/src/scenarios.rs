@@ -423,6 +423,13 @@ const BOOT_PROGRAMS: &[&str] = &[
     "sigtest: groups OK",
     "sigtest: setsid and setpgid errors OK",
     "sigtest: SIGKILL ends a process that sleeps OK",
+    // Stop and continue (M7 leftovers plan, Task 5; Review Focus 2).
+    "sigtest: four signals stop a child, and SIGCONT continues it OK",
+    "sigtest: a read goes on after a stop OK",
+    "sigtest: SIGCHLD tells of a stop and a continue OK",
+    "sigtest: SIGTERM waits for SIGCONT, and SIGKILL does not OK",
+    "sigtest: 2,000 times stop and continue, and the child runs OK",
+    "sigtest: orphaned groups, and PID 1 OK",
     "init: sigtest[",
     "] exited with code 0",
 ];

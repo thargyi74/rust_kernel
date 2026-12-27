@@ -67,7 +67,7 @@ Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 
 **Busybox (M6)**
 - The shell of Alpine Linux's static busybox runs as PID 1, unchanged. `echo`, `ls`, `cat`, `grep`, `wc`, pipes, background jobs and files in `/tmp` work. Try it with `cargo xtask run --busybox`.
-- Signals: handlers, masks, `SIGCHLD`, `SIGPIPE`, and calls that a signal interrupts and restarts. There is no "stop" yet, so no Ctrl-Z.
+- Signals: handlers, masks, `SIGCHLD`, `SIGPIPE`, and calls that a signal interrupts and restarts. A process can stop and go on (`SIGSTOP`, `SIGCONT`), and `wait4` reports it.
 - A terminal with line and raw mode, echo and erasing. Sessions and process groups: Ctrl-C and Ctrl-\ reach only the group in front.
 - `mmap`, `munmap` and `brk` for private memory, `vfork`, position-independent programs, and FP/SIMD registers for programs. The kernel keeps a small memory reserve: a program that uses up all the rest is killed alone.
 
@@ -397,7 +397,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `smptest`: what two programs on two CPUs must not break: pipes and files that they share, moves between CPUs, and signals. With one CPU it does nothing. `smptest measure` prints how long some things take.
 - `timetest`: the time of day, the clock numbers and the CPU time. No time may go back, on whatever CPU a program reads it.
 - `loadtest`: runs the other test programs, many at the same time, for the scenario `load`. `init` does not run it.
-- `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions.
+- `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions, and stopping and continuing a process.
 - `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp` and `tty-load`, because somebody must type.
 - `spin`: two copies (`spin 1`, `spin 2`) run at once; each checks that `x19`-`x28` and `TPIDR_EL0` survive preemption.
 

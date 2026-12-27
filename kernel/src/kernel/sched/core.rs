@@ -203,12 +203,18 @@ impl RunQueue {
     }
 
     /// Wakes `t`, which belonged to this queue a moment ago, if it is
-    /// `Interruptible` (the part of `try_to_wake_up` under a lock).
-    fn try_to_wake_up(&mut self, t: &Arc<Task>) -> WakeUp {
+    /// `Interruptible`, or with `stopped_too` also if it is `Stopped` (the part
+    /// of `try_to_wake_up` under a lock).
+    fn try_to_wake_up(&mut self, t: &Arc<Task>, stopped_too: bool) -> WakeUp {
         if t.cpu() != Some(self.cpu) {
             return WakeUp::Elsewhere;
         }
-        if t.state() != TaskState::Interruptible {
+        let wakes = match t.state() {
+            TaskState::Interruptible => true,
+            TaskState::Stopped => stopped_too,
+            TaskState::Running | TaskState::Dead => false,
+        };
+        if !wakes {
             return WakeUp::Awake;
         }
         t.set_state(TaskState::Running);
@@ -617,8 +623,21 @@ pub fn wake_up_new_task(t: Arc<Task>) {
 /// Wakes `t` if it is `Interruptible` (Linux `wake_up_process` →
 /// `try_to_wake_up`): it becomes `Running` and, unless it never left the
 /// queue, is queued again with its lag, on the CPU that
-/// [`select_cpu_wake`] chooses. Returns whether it was asleep.
+/// [`select_cpu_wake`] chooses. Returns whether it was asleep. A `Stopped`
+/// task stays stopped.
 pub fn wake_up_process(t: &Arc<Task>) -> bool {
+    wake_up(t, false)
+}
+
+/// Wakes `t` if it is `Interruptible` or `Stopped` (Linux `wake_up_state` with
+/// `__TASK_STOPPED`, `kernel/signal.c:910`): `SIGCONT` or `SIGKILL` has come.
+/// The caller holds `TASKLIST`, under which a task stops, so it has either
+/// stopped by now, or sees the signal before it does.
+pub fn wake_up_stopped(t: &Arc<Task>) -> bool {
+    wake_up(t, true)
+}
+
+fn wake_up(t: &Arc<Task>, stopped_too: bool) -> bool {
     // The caller has made a condition true. Before this looks at the task:
     // see `Task::set_state_mb` (`smp_mb__after_spinlock` in Linux). If the
     // sleeper has missed the condition, this now sees its last state, and
@@ -630,7 +649,7 @@ pub fn wake_up_process(t: &Arc<Task>) -> bool {
         if cfg!(feature = "test-smp") {
             smp_selftest::in_wake(t);
         }
-        match with_rq_of(cpu, |rq| rq.try_to_wake_up(t)) {
+        match with_rq_of(cpu, |rq| rq.try_to_wake_up(t, stopped_too)) {
             WakeUp::Elsewhere => {}
             WakeUp::Awake => return false,
             WakeUp::Queued => return true,

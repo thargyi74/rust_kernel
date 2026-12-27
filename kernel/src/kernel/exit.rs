@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Ending a task and waiting for children. Linux counterpart:
 //! `kernel/exit.c` (`do_exit` at `:906-1029`, `check_stack_usage` at
-//! `:853-872`, `kernel_wait`, `do_wait` and `kernel_wait4` at
-//! `:1857-1898`), and `getpid`/`getppid` (`kernel/sys.c:999-1022`).
+//! `:853-872`, `kill_orphaned_pgrp` at `:407-430`, `kernel_wait`, `do_wait`
+//! and `kernel_wait4` at `:1857-1898`), and `getpid`/`getppid` (`kernel/sys.c:999-1022`).
 
 use crate::drivers::tty::tty_jobctrl::disassociate_ctty;
 use crate::fs::file::exit_files;
@@ -11,7 +11,7 @@ use crate::kernel::pid::TASKLIST;
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_process};
 use crate::kernel::sched::gate;
 use crate::kernel::sched::wait::sleep_interruptible;
-use crate::kernel::signal::do_notify_parent;
+use crate::kernel::signal::{do_notify_parent, kill_pgrp_in};
 use crate::kernel::task::{Pid, Task, TaskState};
 use crate::pr_info;
 use alloc::sync::Arc;
@@ -21,9 +21,10 @@ use klib::mm::layout::THREAD_SIZE;
 use foundation::mm::user_pt::activate_kernel_table;
 use foundation::uaccess::{UserPtr, put_user_i32};
 use klib::process::{Also, INIT_PID, WaitError, WaitFor, Waited, exit_status};
-use klib::signal::ERESTARTSYS;
+use klib::signal::{ERESTARTSYS, SigFields, SigInfo};
 use klib::uapi::errno::{ECHILD, EFAULT, EINVAL, ESRCH};
-use klib::uapi::wait::{WNOHANG, WUNTRACED};
+use klib::uapi::signal::{SI_KERNEL, SIGCONT, SIGHUP};
+use klib::uapi::wait::{WCONTINUED, WNOHANG, WUNTRACED};
 
 /// `exit(error_code)` (`kernel/exit.c:1094-1097`): only the low 8 bits of
 /// the code are kept, as `do_exit((error_code & 0xff) << 8)` keeps them.
@@ -106,7 +107,9 @@ pub fn do_exit(status: u32) -> ! {
 
 /// The process-tree part of an exit (`exit_notify`, `exit.c:748-789`): `pid`
 /// becomes a zombie, its children go to `init`, and the new parents hear of
-/// every zombie they have got. Returns the tasks whose parent does not want
+/// every zombie they have got. If the exit orphans a group with a stopped
+/// member, nobody can continue it any more: the group gets `SIGHUP`, and then
+/// `SIGCONT` (`kill_orphaned_pgrp`). Returns the tasks whose parent does not want
 /// to wait for them: they are out of the tree, and the caller drops them
 /// with no lock held.
 ///
@@ -116,6 +119,13 @@ fn exit_notify(pid: Pid, status: u32) -> Vec<Arc<Task>> {
     let mut released = Vec::new();
     let mut tree = TASKLIST.lock();
     let notice = tree.exit(pid, status).unwrap_or_else(|e| panic!("do_exit: PID {pid}: {e:?}"));
+    for &pgrp in &notice.orphaned {
+        if tree.group(pgrp).any(|(_, t)| t.signal.lock().stopped().is_some()) {
+            for signo in [SIGHUP, SIGCONT] {
+                kill_pgrp_in(&mut tree, pgrp, SigInfo { signo, code: SI_KERNEL, fields: SigFields::None });
+            }
+        }
+    }
     // The children that have ended already (`reparent_leader`,
     // `exit.c:685-707`), then the task itself.
     let orphans = notice.adopted.iter().filter_map(|&child| Some((INIT_PID, child, tree.zombie_status(child)?)));
@@ -136,23 +146,24 @@ fn exit_notify(pid: Pid, status: u32) -> Vec<Arc<Task>> {
 /// reaps it, and returns its PID and wait status (Linux `kernel_wait` →
 /// `do_wait`). `-ECHILD` if no child matches.
 pub fn kernel_wait(which: WaitFor) -> Result<(Pid, u32), i64> {
-    match do_wait(which, false)? {
+    match do_wait(which, false, Also::default())? {
         Some(reaped) => Ok(reaped),
         None => panic!("kernel_wait: woke with no child reaped"),
     }
 }
 
-/// `do_wait`: reaps a child that `which` matches once one has exited, and
-/// returns its PID and wait status. With `nohang`, `Ok(None)` at once if
-/// none has exited yet; without, it sleeps until one does. `-ECHILD` if no
-/// child matches; `-ERESTARTSYS` if a signal comes first. The children come
-/// before the signal, so a child that has been reaped is always reported.
-fn do_wait(which: WaitFor, nohang: bool) -> Result<Option<(Pid, u32)>, i64> {
+/// `do_wait`: reaps a child that `which` matches once one has exited, or
+/// takes a report that `also` asks for: a child stopped, or goes on. Returns
+/// the child's PID and wait status. With `nohang`, `Ok(None)` at once if there
+/// is nothing yet; without, it sleeps until there is. `-ECHILD` if no child
+/// matches; `-ERESTARTSYS` if a signal comes first. The children come before
+/// the signal, so a child that has been reaped is always reported.
+fn do_wait(which: WaitFor, nohang: bool, also: Also) -> Result<Option<(Pid, u32)>, i64> {
     let me = current().pid;
     loop {
-        // Before the check, so that an exit after it still wakes us.
+        // Before the check, so that an exit or a stop after it still wakes us.
         set_current_state(TaskState::Interruptible);
-        let waited = TASKLIST.lock().wait(me, which, Also::default());
+        let waited = TASKLIST.lock().wait(me, which, also);
         match waited {
             Ok(Some(waited)) => {
                 set_current_state(TaskState::Running);
@@ -179,13 +190,14 @@ fn do_wait(which: WaitFor, nohang: bool) -> Result<Option<(Pid, u32)>, i64> {
 /// `wait4(pid, wstatus, options, rusage)` (`kernel_wait4`,
 /// `exit.c:1857-1898`): `pid` is -1 (any child), a PID, 0 (a child in the
 /// caller's process group) or minus the number of a group. `options` may hold
-/// `WNOHANG` and `WUNTRACED`, and `rusage` is NULL; anything else is `-EINVAL`
-/// (M4 plan, Decision 15). Returns the reaped child's PID, or 0 with
-/// `WNOHANG` while no child has exited. The status is written after the
-/// reap, outside `TASKLIST`; if that write faults the call gives
-/// `-EFAULT`, and the child stays reaped, as in Linux.
+/// `WNOHANG`, `WUNTRACED` and `WCONTINUED`, and `rusage` is NULL; anything else
+/// is `-EINVAL` (M4 plan, Decision 15). Returns the PID of the child that was
+/// reaped, or that stopped or goes on, if the options ask for that; 0 with
+/// `WNOHANG` while there is none. The status is written after the reap, outside
+/// `TASKLIST`; if that write faults the call gives `-EFAULT`, and the child
+/// stays reaped, as in Linux.
 pub fn sys_wait4(pid: i32, wstatus: u64, options: i32, rusage: u64) -> i64 {
-    if options & !(WNOHANG | WUNTRACED) != 0 {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         return -EINVAL;
     }
     // `-INT_MIN` is not defined.
@@ -205,7 +217,8 @@ pub fn sys_wait4(pid: i32, wstatus: u64, options: i32, rusage: u64) -> i64 {
         1.. => WaitFor::Pid(pid as Pid),
         _ => WaitFor::Group(pid.unsigned_abs()),
     };
-    let (child, status) = match do_wait(which, options & WNOHANG != 0) {
+    let also = Also { stopped: options & WUNTRACED != 0, continued: options & WCONTINUED != 0 };
+    let (child, status) = match do_wait(which, options & WNOHANG != 0, also) {
         Ok(Some(reaped)) => reaped,
         Ok(None) => return 0,
         Err(e) => return e,

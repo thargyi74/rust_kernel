@@ -35,13 +35,16 @@ pub const TASK_COMM_LEN: usize = 16;
 const MOVING: u32 = NR_CPUS as u32;
 
 /// What a task is doing (Linux `__state`: `TASK_RUNNING`,
-/// `TASK_INTERRUPTIBLE`, `TASK_DEAD`).
+/// `TASK_INTERRUPTIBLE`, `TASK_STOPPED`, `TASK_DEAD`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
     /// Running, or ready to run.
     Running,
     /// Asleep until `wake_up_process`.
     Interruptible,
+    /// Stopped by a signal, until `SIGCONT` or `SIGKILL` comes: only
+    /// `wake_up_stopped` ends it. A task gets this state under `TASKLIST`.
+    Stopped,
     /// Exited; never runs again.
     Dead,
 }
@@ -51,7 +54,8 @@ impl TaskState {
         match self {
             TaskState::Running => 0,
             TaskState::Interruptible => 1,
-            TaskState::Dead => 2,
+            TaskState::Stopped => 2,
+            TaskState::Dead => 3,
         }
     }
 
@@ -59,6 +63,7 @@ impl TaskState {
         match v {
             0 => TaskState::Running,
             1 => TaskState::Interruptible,
+            2 => TaskState::Stopped,
             _ => TaskState::Dead,
         }
     }
