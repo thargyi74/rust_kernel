@@ -47,4 +47,11 @@ With patch 02 the report writes over whatever lies below the overflow stacks in 
 - Patch 09: `two threads had the lock at once`; 19,480 turns were counted, not 20,000.
 - Patch 10: `PID 18 moves to CPU 1, but still runs on another one`. The CPU that panicked held the lock of a run queue, so three others waited for it with interrupts masked and could not be stopped. The report came all the same.
 - **Patch 11 was not noticed: `smp` passed 20 of 20 times.** In that form it also waited a little before the lock, to make the race more likely. By chance the race is too rare, and most of the time it does no harm that can be seen. The forced wake-up test has a third race for it since then, and the patch has no wait any more.
-- The pairs that move found 06 and 10, before the forced test had its turn. The forced test comes first now, so it must notice 06, 10 and 11 by itself. **This second round is still open.**
+- The pairs that move found 06 and 10, before the forced test had its turn. The forced test comes first now, so it must notice 06, 10 and 11 by itself. The second round checks that.
+
+**Result for Part 3, second round (2026-12-27, commit `c3b4a62`, on the test PC, each patch once): all three were noticed, in the forced wake-up test.** With the first round, all six patches of Part 3 have now been noticed.
+- Patch 06: `round 0: the CPU of a wake-up during a switch`; it was CPU 1, not 0.
+- Patch 10: `PID 15 moves to CPU 1, but still runs on another one`.
+- Patch 11: `enqueue of PID 15, which is already queued`.
+- With 06 and 10, CPU 0 could not be stopped. That comes from the test: it holds CPU 0 in the middle of the switch, with interrupts masked.
+- Patch 11 gives a compiler warning (`Elsewhere` is never constructed), because it removes the only place that uses it.
