@@ -262,8 +262,8 @@ fn leak_run() {
         (b"/vforksmp", &[b"vforksmp", b"quiet"]),
         (b"/memtest", &[b"memtest", b"quiet"]),
         (b"/sigtest", &[b"sigtest", b"quiet"]),
-        // The last one: its last programs have just ended on other CPUs, so
-        // `settled` must wait for those.
+        // The last one: it ends on another CPU, which may still be busy with
+        // that when PID 1 has reaped it. So `settled` must wait.
         (b"/smptest", &[b"smptest", b"quiet"]),
     ];
     for (path, argv) in PROGRAMS {

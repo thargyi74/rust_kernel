@@ -29,7 +29,7 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 5 | `15-no-pos-lock` | Two tasks that share an open file do not wait for each other's position | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 3` |
 | 5 | `16-reserve-checked-once` | The floor of free pages is not looked at again when a page is taken; only `fork`, `mmap` and `brk` still check the reserve, before they start | `cargo xtask scenario reserve-smp` fails: `BUG: a user page was taken from the kernel's reserve` |
 | 5 | `17-no-wait-for-idle` | The leak self-test counts while other CPUs may still let go of their last task | `cargo xtask scenario boot-smp --times 10`: at least one run fails in the leak self-test. If none does, that is no proof; the next two rows decide |
-| 5 | `17-window-only` | Nothing: from the "before" count on, a task that ends on another CPU than 0 waits 5 ms before its last switch | `cargo xtask scenario boot-smp` passes. This is the control for the next row |
+| 5 | `17-window-only` | Nothing: from the "before" count on, a child of PID 1 that ends on another CPU than 0 waits 50 ms before its last switch | `cargo xtask scenario boot-smp` passes. This is the control for the next row |
 | 5 | `17-window-no-wait-for-idle` | Both of the above | `cargo xtask scenario boot-smp` fails: `leak self-test: before 5 runs`, and the counts after them differ |
 | 5 | `18-pull-once` | An idle CPU asks only the fullest CPU for a task, and no other one | `cargo xtask scenario smp` fails in the pull self-test |
 | 5 | `19-no-file-mutex` | Two writers of one file do not wait for each other | `cargo xtask scenario boot-smp` fails: `smptest: FAIL step 4` |

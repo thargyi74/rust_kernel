@@ -1,13 +1,21 @@
 --- a/kernel/src/kernel/exit.rs
 +++ b/kernel/src/kernel/exit.rs
-@@ -96,6 +96,11 @@
+@@ -87,6 +87,9 @@
+     // The end of a session leader frees its terminal (`exit.c:984`).
+     disassociate_ctty(pid);
+     check_stack_usage();
++    let held = crate::kernel::sched::selftest::WINDOW.load(core::sync::atomic::Ordering::Relaxed)
++        && foundation::smp::this_cpu() != 0
++        && TASKLIST.lock().parent(pid) == Some(INIT_PID);
+     // Dropped here, after the `TASKLIST` guard.
+     drop(exit_notify(pid, status));
+     if cfg!(feature = "test-smp-gate") {
+@@ -96,6 +99,9 @@
      // that has seen an older `Interruptible` has stored its `Running` by now,
      // and none can overwrite `Dead` (Linux: `set_special_state`,
      // `core.c:7297`).
-+    if crate::kernel::sched::selftest::WINDOW.load(core::sync::atomic::Ordering::Relaxed)
-+        && foundation::smp::this_cpu() != 0
-+    {
-+        crate::kernel::smp::Deadline::after_ms(5).wait_until(|| false);
++    if held {
++        crate::kernel::smp::Deadline::after_ms(50).wait_until(|| false);
 +    }
      set_current_state(TaskState::Dead);
      // Nothing of this task is left on its stack. The tree holds its `Task`

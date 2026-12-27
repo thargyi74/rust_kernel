@@ -148,10 +148,12 @@ fn run() -> Result<(), u8> {
     check((0..GROUP_ROUNDS).all(|round| group_signal(cpus, round)), 8)?;
     ok(b"a signal to a group misses no new child");
     if !sys::under_load() {
-        check(blocked_signal(cpus) && sys::sched_setaffinity(usable) == 0, 9)?;
+        check(blocked_signal(cpus), 9)?;
         ok(b"a blocked signal to a group reaches a new child");
     }
-    Ok(())
+    // The leak self-test counts right after this program: then it must have
+    // ended on another CPU than the first one, where PID 1 waits for it.
+    check(pin(cpus[1]), 9)
 }
 
 /// Forks a child that runs `child` and exits with what it returns. The
