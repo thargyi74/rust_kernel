@@ -1,13 +1,15 @@
 --- a/kernel/src/fs/read_write.rs
 +++ b/kernel/src/fs/read_write.rs
-@@ -311,7 +311,10 @@
+@@ -311,7 +311,12 @@
      page: &mut [u8],
  ) -> Result<Step, i64> {
      let _positions = match &offset {
 -        None => lock_two(input, output),
 +        None => {
-+            drop(lock_two(input, output));
-+            (None, None)
++            let mut both = lock_two(input, output);
++            both.0 = None;
++            both.1 = None;
++            both
 +        }
          // The input's own position plays no part.
          Some(_) => (None, output.lock_pos()),
