@@ -9,8 +9,8 @@ use crate::fs::file::dup_fd;
 use crate::kernel::pid::{TASKLIST, alloc_pid};
 use crate::kernel::sched::core::{current, schedule, set_current_state, wake_up_new_task, wake_up_process};
 use crate::kernel::sched::gate;
-use crate::kernel::signal::fatal_signal_pending;
-use crate::kernel::task::{Task, TaskState};
+use crate::kernel::signal::{fatal_signal_pending, signal_pending};
+use crate::kernel::task::{Pid, Task, TaskState};
 use crate::mm::mmap::{SharedMm, current_mm, user_pages_available};
 #[cfg(feature = "test-smp-reserve")]
 use crate::mm::reserve_test;
@@ -18,6 +18,7 @@ use alloc::sync::Arc;
 use foundation::sync::SpinLock;
 use klib::mm::addr::PAGE_SIZE;
 use klib::mm::layout::THREAD_SIZE;
+use klib::signal::ERESTARTNOINTR;
 use klib::uapi::errno::{EINVAL, ENOMEM};
 use klib::uapi::sched::{CLONE_VFORK, CLONE_VM};
 use klib::uapi::signal::SIGCHLD;
@@ -40,7 +41,8 @@ const CHILD_PAGES: usize = (THREAD_SIZE / PAGE_SIZE) as usize + TASK_PAGES + 1;
 /// registers and fd table, and the caller's name and working directory; it
 /// returns 0 from the call, and the caller gets the child's PID. `-ENOMEM` if kernel stacks
 /// run out, or if only the kernel's memory reserve is left; then nothing of
-/// the child is left but its unused PID.
+/// the child is left but its unused PID. The same is true if a signal comes
+/// meanwhile, but then the call starts again after it.
 ///
 /// `fork` copies the address space. `vfork` shares it, puts the child's
 /// stack at `newsp` (if it is not 0), and returns in the parent only once
@@ -83,8 +85,8 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     if vfork {
         *child.vfork_parent.lock() = Some(Arc::downgrade(&me));
     }
-    if let Err(e) = TASKLIST.lock().insert(pid, me.pid, child.clone()) {
-        panic!("clone: PID {pid} under {}: {e:?}", me.pid);
+    if !add_to_tree(pid, &me, &child) {
+        return -ERESTARTNOINTR;
     }
     drop(me);
     if cfg!(feature = "test-smp-gate") && vfork {
@@ -101,6 +103,24 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
         }
     }
     i64::from(pid)
+}
+
+/// Puts `child` into the process tree, under the caller `me`. Not if a signal
+/// waits for the caller: then it gets that first, and calls `fork` again. The
+/// signal may have gone to the whole process group, on another CPU, and it has
+/// not found the child, which would live on after a Ctrl-C. Such a signal goes
+/// out under `TASKLIST` too, so it comes before this look, or finds the child.
+/// (Linux ends only a `fork` whose caller must die, `kernel/fork.c:2505-2509`,
+/// and gives the child all other signals of the group, `:2122-2139`.)
+fn add_to_tree(pid: Pid, me: &Task, child: &Arc<Task>) -> bool {
+    let mut tree = TASKLIST.lock();
+    if signal_pending() {
+        return false;
+    }
+    if let Err(e) = tree.insert(pid, me.pid, child.clone()) {
+        panic!("clone: PID {pid} under {}: {e:?}", me.pid);
+    }
+    true
 }
 
 /// A copy of the caller's address space `mm` (`dup_mm`, `kernel/fork.c:1527`).
