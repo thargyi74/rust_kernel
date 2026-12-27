@@ -95,7 +95,7 @@ pub const NR_GATE: u64 = 0x6761_7465;
 /// (`kernel/src/mm/reserve_test.rs`).
 pub const NR_RESERVE: u64 = 0x7265_7376;
 
-/// Error numbers (`errno-base.h:6-36`, `errno.h:8`, `:80`).
+/// Error numbers (`errno-base.h:6-36`, `errno.h:8`, `:79`).
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;

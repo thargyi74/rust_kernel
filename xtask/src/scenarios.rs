@@ -160,10 +160,11 @@ const JOBS_SCRIPT: &[Step] = &[
     Step { wait: "woken", send: b"\x03" },
     Step { wait: "~ # ", send: b"echo \"f=$?\"\r" },
     wait("f=130"),
-    // The shell tells of a change before its next prompt. The `sleep` gives
-    // `cat` the time to stop, and to die.
-    Step { wait: "~ # ", send: b"cat &\r" },
-    Step { wait: "~ # ", send: b"sleep 1\r" },
+    // The shell tells of a change once, before its next prompt. The `sleep` in
+    // the same line gives `cat` the time to stop before that prompt, and later to
+    // die. At a prompt of its own it could come too late: `cat` may stop so early
+    // that the shell has told of it already.
+    Step { wait: "~ # ", send: b"cat & sleep 1\r" },
     wait("Stopped (tty input)"),
     Step { wait: "~ # ", send: b"kill -9 %1; sleep 1\r" },
     wait("Killed"),

@@ -71,7 +71,7 @@ pub enum Report {
 
 impl Report {
     /// The wait status (`include/uapi/linux/wait.h`, and `wait_task_stopped`
-    /// and `wait_task_continued`, `exit.c:1395`, `:1444`).
+    /// and `wait_task_continued`, `exit.c:1394`, `:1445`).
     pub fn status(self) -> u32 {
         match self {
             Report::Stopped(sig) => (u32::from(sig) << 8) | 0x7f,

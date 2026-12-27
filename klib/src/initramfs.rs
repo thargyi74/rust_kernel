@@ -743,9 +743,14 @@ mod tests {
 
     #[test]
     fn rejects_other_devices() {
-        for (name, major, minor) in
-            [("dev/console", 5, 2), ("dev/console", 5, 0), ("dev/tty", 5, 1), ("dev/tty", 4, 0), ("tty", 5, 0), ("console", 5, 1)]
-        {
+        for (name, major, minor) in [
+            ("dev/console", 5, 2),
+            ("dev/console", 5, 0),
+            ("dev/tty", 5, 1),
+            ("dev/tty", 4, 0),
+            ("tty", 5, 0),
+            ("console", 5, 1),
+        ] {
             refuses(&[dir("dev")], device(name, major, minor), |offset| UnpackError::BadDevice { offset });
         }
     }

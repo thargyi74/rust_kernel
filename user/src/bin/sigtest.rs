@@ -460,11 +460,12 @@ fn change_signals() -> Result<(), u8> {
             let seen = [0, 1, 2].map(|i| CHILD[i].load(Relaxed));
             COUNT.load(Relaxed) == n && seen == [child, code, status]
         };
-        on(SIGCHLD as i32, see_child, SA_SIGINFO, 0);
+        // The signal may come in the middle of `wait4`, which then goes on.
+        on(SIGCHLD as i32, see_child, SA_SIGINFO | SA_RESTART, 0);
         let good = stops(child, SIGTSTP) && saw(1, CLD_STOPPED, SIGTSTP);
         let good = good && continues(child) && saw(2, CLD_CONTINUED, SIGCONT);
         // With this flag only the end is worth a signal.
-        on(SIGCHLD as i32, see_child, SA_SIGINFO | SA_NOCLDSTOP, 0);
+        on(SIGCHLD as i32, see_child, SA_SIGINFO | SA_RESTART | SA_NOCLDSTOP, 0);
         let good = good && stops(child, SIGSTOP) && continues(child) && COUNT.load(Relaxed) == 2;
         ends(child) && good && COUNT.load(Relaxed) == 3
     });
