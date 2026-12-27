@@ -584,7 +584,7 @@ fn signal_ticks(cpus: Cpus) -> Option<u64> {
 /// How often each letter comes in some text, and all other bytes together.
 type Letters = [u32; 27];
 
-fn count(letters: &mut Letters, text: &[u8]) {
+fn add_letters(letters: &mut Letters, text: &[u8]) {
     for &b in text {
         letters[usize::from(b.wrapping_sub(b'a')).min(26)] += 1;
     }
@@ -601,7 +601,7 @@ fn shared_sendfile(cpus: Cpus) -> bool {
     let Some(file) = open_message() else { return false };
     let mut all = [0; 27];
     for i in 0..MESSAGE_LEN {
-        count(&mut all, &[message_byte(i)]);
+        add_letters(&mut all, &[message_byte(i)]);
     }
     let good = rounds(|| {
         let (results, tell) = pipe()?;
@@ -618,7 +618,7 @@ fn shared_sendfile(cpus: Cpus) -> bool {
                 if !read_whole(from, sent) {
                     return false;
                 }
-                count(&mut letters, sent);
+                add_letters(&mut letters, sent);
             }
             let bytes = letters.map(u32::to_le_bytes);
             write(tell, bytes.as_flattened()) == 4 * 27
@@ -632,7 +632,8 @@ fn shared_sendfile(cpus: Cpus) -> bool {
             core::array::from_fn(|i| u32::from_le_bytes(bytes.as_chunks::<4>().0[i]))
         });
         let whole = (0..27).all(|i| a[i] + b[i] == all[i]);
-        (good && whole && close(results) == 0).then(|| a != [0; 27] && b != [0; 27])
+        let both = a != [0; 27] && b != [0; 27];
+        (good && whole && close(results) == 0).then_some(both)
     });
     good && close(file) == 0
 }
