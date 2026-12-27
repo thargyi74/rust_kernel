@@ -6,7 +6,7 @@
 
 use crate::boot::BootFdt;
 use crate::sync::SpinLock;
-use crate::{arch, console, irq};
+use crate::{arch, console, irq, rtc};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
@@ -146,9 +146,10 @@ pub fn mmu_enabled() -> bool {
 /// Builds the kernel page tables in pages from `memblock` and turns the
 /// MMU on (Linux: `paging_init`). Afterwards the image and the device tree
 /// work as before, at the same addresses, and all RAM is also mapped at
-/// `PAGE_OFFSET` (layout B, see `klib::mm::layout`). The console and the
-/// GIC (if `irq::probe` found it) move to their `ioremap` addresses in
-/// `TTBR1`. Nothing is mapped for EL0: each process has its own table.
+/// `PAGE_OFFSET` (layout B, see `klib::mm::layout`). The console, the GIC (if
+/// `irq::probe` found it) and the clock chip (if `rtc::probe` found one) move
+/// to their `ioremap` addresses in `TTBR1`. Nothing is mapped for EL0: each
+/// process has its own table.
 pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     if arch::mmu_enabled() {
         return Err(PagingError::AlreadyOn);
@@ -160,15 +161,13 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     let (base, size) = console::mmio_range().ok_or(PagingError::NoConsole)?;
     let uart = PhysRange::new(PhysAddr::new(base as u64), size as u64).ok_or(PagingError::NoConsole)?;
     let gic = irq::mmio_ranges();
-    let mut devices = [uart; 3];
-    let n_devices = match gic {
-        Some([dist, cpu]) => {
-            devices[1] = dist;
-            devices[2] = cpu;
-            3
-        }
-        None => 1,
-    };
+    let clock = rtc::mmio_range();
+    let mut devices = [uart; 4];
+    let mut n_devices = 1;
+    for device in gic.into_iter().flatten().chain(clock) {
+        devices[n_devices] = device;
+        n_devices += 1;
+    }
     let lowest = memblock.memory().iter().map(|r| r.start()).min();
     let lm = LinearMap::new(lowest.ok_or(PagingError::Map(MapError::ImageOutsideRam))?);
     // `enable_paging` borrows the memblock mutably, so copy the RAM list.
@@ -185,13 +184,15 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
         Some([dist, cpu]) => Some((io(dist)?, io(cpu)?)),
         None => None,
     };
+    let clock_va = clock.map(io).transpose()?;
     let image = arch::image_layout();
     let dtb = memblock.dtb;
     // SAFETY: the MMU is off (checked above) and M2 runs one CPU. The
     // memblock is the boot memblock: only `BootMemblock::new` makes one.
     // The image layout comes from the linker, `dtb` is where the boot
     // device tree really lies, and the devices are the console's live
-    // window and the GIC that `irq::probe` found in the boot device tree.
+    // window, and the GIC and the clock chip that `irq::probe` and
+    // `rtc::probe` found in the boot device tree.
     let roots = unsafe {
         arch::enable_paging(&mut memblock.memblock, &image, dtb, &devices[..n_devices], &ram[..n], &lm)
     };
@@ -201,6 +202,9 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     console::remap(uart_va);
     if let Some((dist, cpu)) = gic_va {
         irq::mark_mapped(dist, cpu);
+    }
+    if let Some(va) = clock_va {
+        rtc::mark_mapped(va);
     }
     *KERNEL_ROOTS.lock() = Some(KernelRoots { low, high, lm });
 

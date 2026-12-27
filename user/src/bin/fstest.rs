@@ -431,7 +431,7 @@ fn has_bin() -> bool {
 }
 
 /// Where `bin` is in `ROOT_NAMES`.
-const BIN: usize = 24;
+const BIN: usize = 25;
 
 /// What `/` holds (`xtask/src/initramfs.rs`), after `.` and `..`. The last one
 /// is there only in the image with busybox.
@@ -456,6 +456,7 @@ const ROOT_NAMES: [&[u8]; BIN + 1] = [
     b"vforktest",
     b"sigtest",
     b"smptest",
+    b"timetest",
     b"ttytest",
     b"vforksmp",
     b"loadtest",

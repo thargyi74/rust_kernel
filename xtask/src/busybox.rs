@@ -18,8 +18,8 @@ pub const SHA256: &str = "ac12e7db314c76699e3d9db229458fe952e7f1292cc5916cbdedab
 /// The names that the program gets in `/bin`, besides `busybox`: it does what
 /// its name says.
 pub const APPLETS: &[&str] = &[
-    "cat", "echo", "env", "false", "grep", "head", "ls", "poweroff", "pwd", "setsid", "sh", "sleep", "sort", "true",
-    "uname", "wc",
+    "cat", "date", "echo", "env", "false", "free", "grep", "head", "ls", "mkdir", "poweroff", "ps", "pwd", "rmdir",
+    "setsid", "sh", "sleep", "sort", "top", "true", "uname", "uptime", "wc",
 ];
 
 /// The program's name in the package.

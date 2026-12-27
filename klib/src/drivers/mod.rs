@@ -5,6 +5,7 @@
 
 pub mod clocksource;
 pub mod irqchip;
+pub mod rtc;
 pub mod serial;
 pub mod tty;
 

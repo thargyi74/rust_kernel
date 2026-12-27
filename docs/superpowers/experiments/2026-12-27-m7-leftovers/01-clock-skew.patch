@@ -1,0 +1,11 @@
+--- a/kernel/src/time/timekeeping.rs
++++ b/kernel/src/time/timekeeping.rs
+@@ -38,7 +38,7 @@
+ /// The time since the boot in nanoseconds (`ktime_get`, `:992`). It never goes
+ /// back, on whatever CPU it is read.
+ pub fn ktime_get() -> u64 {
+-    sched_clock()
++    sched_clock() + 1_000_000 * (7 - foundation::smp::this_cpu() as u64)
+ }
+ 
+ /// The time of day: nanoseconds since 1970 (`ktime_get_real`).

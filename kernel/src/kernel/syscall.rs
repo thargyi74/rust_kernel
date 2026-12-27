@@ -31,6 +31,7 @@ use crate::kernel::sys::{
 use crate::mm::mmap::{sys_brk, sys_mmap, sys_munmap};
 use crate::pr_info;
 use crate::time::hrtimer::sys_nanosleep;
+use crate::time::posix_timers::{sys_clock_getres, sys_clock_gettime, sys_gettimeofday};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::syscall::{Syscall, decode};
 use klib::uapi::errno::ENOSYS;
@@ -110,6 +111,9 @@ fn do_syscall(nr: u64, args: [u64; 6]) -> i64 {
         Syscall::Writev { fd, vec, vlen } => sys_writev(fd, vec, vlen),
         Syscall::Ppoll { ufds, nfds, tsp, sigmask, size } => sys_ppoll(ufds, nfds, tsp, sigmask, size),
         Syscall::Nanosleep { rqtp, rmtp } => sys_nanosleep(rqtp, rmtp),
+        Syscall::ClockGettime { clock, tp } => sys_clock_gettime(clock, tp),
+        Syscall::ClockGetres { clock, tp } => sys_clock_getres(clock, tp),
+        Syscall::Gettimeofday { tv, tz } => sys_gettimeofday(tv, tz),
         Syscall::Setpgid { pid, pgid } => sys_setpgid(pid, pgid),
         Syscall::Getpgid { pid } => sys_getpgid(pid),
         Syscall::Getsid { pid } => sys_getsid(pid),

@@ -25,7 +25,8 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// `:105`, `:123`, `:197`, `:215`; `ioctl`,
 /// `ppoll` and `nanosleep` at `:42`, `:95`, `:130`; `setpgid`, `getpgid`,
 /// `getsid` and `setsid` at `:191-194`; `sched_setaffinity`,
-/// `sched_getaffinity` and `getcpu` at `:157-158`, `:206`).
+/// `sched_getaffinity` and `getcpu` at `:157-158`, `:206`; `clock_gettime`,
+/// `clock_getres` and `gettimeofday` at `:146`, `:148`, `:208`).
 const NR_GETCWD: u64 = 17;
 const NR_DUP3: u64 = 24;
 const NR_FCNTL: u64 = 25;
@@ -48,6 +49,8 @@ const NR_EXIT: u64 = 93;
 const NR_EXIT_GROUP: u64 = 94;
 pub const NR_SET_TID_ADDRESS: u64 = 96;
 const NR_NANOSLEEP: u64 = 101;
+const NR_CLOCK_GETTIME: u64 = 113;
+const NR_CLOCK_GETRES: u64 = 114;
 pub const NR_SCHED_SETAFFINITY: u64 = 122;
 pub const NR_SCHED_GETAFFINITY: u64 = 123;
 const NR_SCHED_YIELD: u64 = 124;
@@ -64,6 +67,7 @@ const NR_GETSID: u64 = 156;
 const NR_SETSID: u64 = 157;
 const NR_UNAME: u64 = 160;
 pub const NR_GETCPU: u64 = 168;
+const NR_GETTIMEOFDAY: u64 = 169;
 pub const NR_GETPID: u64 = 172;
 const NR_GETPPID: u64 = 173;
 /// The first of `getuid`, `geteuid`, `getgid` and `getegid`.
@@ -950,6 +954,51 @@ pub fn ppoll_raw(fds: u64, n: u64, limit: u64, mask: u64) -> i64 {
 pub fn nanosleep(sec: i64, nsec: i64, rem: &mut [i64; 2]) -> i64 {
     let time = [sec, nsec];
     syscall3(NR_NANOSLEEP, time.as_ptr() as u64, rem.as_mut_ptr() as u64, 0)
+}
+
+/// `clock_gettime(clock, &time)`: seconds and nanoseconds, or a negative errno.
+pub fn clock_gettime(clock: i32) -> Result<[i64; 2], i64> {
+    let mut time = [-1; 2];
+    match clock_gettime_raw(clock, time.as_mut_ptr() as u64) {
+        0 => Ok(time),
+        e => Err(e),
+    }
+}
+
+/// `clock_gettime` with any address, so a program can hand the kernel a bad
+/// one. It must not be the address of a Rust object: use [`clock_gettime`] for
+/// those.
+pub fn clock_gettime_raw(clock: i32, addr: u64) -> i64 {
+    syscall3(NR_CLOCK_GETTIME, clock as u64, addr, 0)
+}
+
+/// `clock_getres(clock, &time)`: seconds and nanoseconds, or a negative errno.
+pub fn clock_getres(clock: i32) -> Result<[i64; 2], i64> {
+    let mut time = [-1; 2];
+    match clock_getres_raw(clock, time.as_mut_ptr() as u64) {
+        0 => Ok(time),
+        e => Err(e),
+    }
+}
+
+/// `clock_getres` with any address, as [`clock_gettime_raw`]; also with 0.
+pub fn clock_getres_raw(clock: i32, addr: u64) -> i64 {
+    syscall3(NR_CLOCK_GETRES, clock as u64, addr, 0)
+}
+
+/// `gettimeofday(&time, &zone)`: seconds and microseconds, and the time zone,
+/// or a negative errno.
+pub fn gettimeofday() -> Result<([i64; 2], [i32; 2]), i64> {
+    let (mut time, mut zone) = ([-1; 2], [-1; 2]);
+    match gettimeofday_raw(time.as_mut_ptr() as u64, zone.as_mut_ptr() as u64) {
+        0 => Ok((time, zone)),
+        e => Err(e),
+    }
+}
+
+/// `gettimeofday` with any addresses, as [`clock_gettime_raw`]; also with 0.
+pub fn gettimeofday_raw(time: u64, zone: u64) -> i64 {
+    syscall3(NR_GETTIMEOFDAY, time, zone, 0)
 }
 
 /// `writev(fd, pieces)`: the bytes written, or a negative errno. A piece is

@@ -14,4 +14,6 @@ klib = { path = "../klib" }
 test-hooks = []
 # Watch the pages that go to user programs, for the scenario `reserve-smp`.
 test-smp-reserve = []
+# Find no clock chip, for the scenario `no-rtc`.
+test-no-rtc = []
 measure = []

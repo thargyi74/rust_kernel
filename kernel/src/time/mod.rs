@@ -2,7 +2,9 @@
 //! Time keeping. Linux counterpart: `kernel/time/`.
 
 pub mod hrtimer;
+pub mod posix_timers;
 pub mod tick_common;
+pub mod timekeeping;
 pub mod timer;
 
 pub use tick_common::sched_clock;

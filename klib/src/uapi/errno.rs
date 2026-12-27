@@ -60,3 +60,6 @@ pub const ERANGE: i64 = 34;
 pub const ENAMETOOLONG: i64 = 36;
 /// Invalid system call number (`errno.h:18`).
 pub const ENOSYS: i64 = 38;
+/// Operation not supported on transport endpoint (`errno.h:79`): here a clock
+/// that nobody can sleep on.
+pub const EOPNOTSUPP: i64 = 95;

@@ -59,11 +59,10 @@ const fn wait(wait: &'static str) -> Step {
 }
 
 /// The calls that busybox makes and our kernel does not have (M6 plan,
-/// Decision 15). `cat` tries `sendfile` first, and then reads and writes. `ls`
-/// and `poweroff` ask for the time, which musl does with `clock_gettime` and
-/// then `gettimeofday`; the scripts show no time. `poweroff` wants to tell a
-/// log service about the end, through a `socket`, and goes on without it.
-const BUSYBOX_UNKNOWN: &[&str] = &["sendfile", "clock_gettime", "gettimeofday", "socket"];
+/// Decision 15). `cat` tries `sendfile` first, and then reads and writes.
+/// `poweroff` wants to tell a log service about the end, through a `socket`,
+/// and goes on without it.
+const BUSYBOX_UNKNOWN: &[&str] = &["sendfile", "socket"];
 
 /// The scenario `busybox`. Quotes split a word in each line that is typed, so
 /// its echo is never taken for the answer. The prompt is the directory, then
@@ -91,6 +90,9 @@ const BUSYBOX_SCRIPT: &[Step] = &[
     Step { wait: "~ # ", send: b"echo da''ta > /tmp/f; echo mo''re >> /tmp/f; cat /tmp/f\r" },
     wait("data"),
     wait("more"),
+    // The day at which the machine starts (`RTC_BASE`).
+    Step { wait: "~ # ", send: b"date +%Y/%m/%d\r" },
+    wait("2026/01/02"),
     Step { wait: "~ # ", send: b"cd /e''tc; pwd; /bin/busybox uname -m\r" },
     wait("/etc"),
     wait("aarch64"),
@@ -166,11 +168,12 @@ const fn total<T>(parts: &[&[T]]) -> usize {
 }
 
 /// The scenario `boot`: one CPU.
-const BOOT_PARTS: &[&[&str]] = &[BOOT_START, ONE_CPU, BOOT_PROGRAMS, SMPTEST_ONE_CPU, SPIN_ONE_CPU, POWER_DOWN];
+const BOOT_PARTS: &[&[&str]] =
+    &[BOOT_START, ONE_CPU, BOOT_PROGRAMS, SMPTEST_ONE_CPU, TIMETEST, SPIN_ONE_CPU, POWER_DOWN];
 const BOOT: [&str; total(BOOT_PARTS)] = join(BOOT_PARTS);
 
 /// The scenario `boot-smp`: the same programs on four CPUs.
-const BOOT_SMP_PARTS: &[&[&str]] = &[BOOT_START, FOUR_CPUS, BOOT_PROGRAMS, SMPTEST, SPIN_SMP, POWER_DOWN];
+const BOOT_SMP_PARTS: &[&[&str]] = &[BOOT_START, FOUR_CPUS, BOOT_PROGRAMS, SMPTEST, TIMETEST, SPIN_SMP, POWER_DOWN];
 const BOOT_SMP: [&str; total(BOOT_SMP_PARTS)] = join(BOOT_SMP_PARTS);
 const BOOT_SMP_ANYWHERE_PARTS: &[&[&str]] = &[BOOT_ANYWHERE, SPIN_SMP_ANYWHERE];
 const BOOT_SMP_ANYWHERE: [&str; total(BOOT_SMP_ANYWHERE_PARTS)] = join(BOOT_SMP_ANYWHERE_PARTS);
@@ -199,6 +202,9 @@ const BOOT_START: &[&str] = &[
     // The frequency is not pinned: QEMU picks it.
     "arch_timer: cp15 timer running at ",
     "MHz (virt).",
+    // From the clock chip (M7 leftovers plan, Task 1). The minutes are not
+    // pinned: a slow machine may need some seconds to get here.
+    "rust_kernel: setting system clock to 2026-01-02T03:0",
     "rust_kernel: tick self-test OK (HZ=250, 25 jiffies in ",
     "rust_kernel: context switch self-test OK (4 switches, TLS kept)",
     // `rest_init` prints it before idle first runs.
@@ -216,7 +222,7 @@ const FOUR_CPUS: &[&str] = &["smp: Brought up 1 node, 4 CPUs", "rust_kernel: smp
 /// for each program, and the programs wait for the children that print.
 const BOOT_PROGRAMS: &[&str] = &[
     // Then it unpacks the built-in archive.
-    "rust_kernel: rootfs: 27 entries unpacked from the built-in initramfs",
+    "rust_kernel: rootfs: 28 entries unpacked from the built-in initramfs",
     "rust_kernel: path walk self-test OK",
     // PID 1 is `kernel_init`; its children take PIDs 2-5.
     "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
@@ -418,6 +424,16 @@ const SMPTEST: &[&str] = &[
 const SMPTEST_ONE_CPU: &[&str] =
     &["smptest: skipped, there is only one CPU", "init: smptest[", "] exited with code 0"];
 
+/// The clocks (M7 leftovers plan, Task 1).
+const TIMETEST: &[&str] = &[
+    "timetest: the time of day OK",
+    "timetest: clock numbers, errors and the CPU time OK",
+    "timetest: time does not go back on another CPU OK",
+    "timetest: time does not go back in a message OK",
+    "init: timetest[",
+    "] exited with code 0",
+];
+
 const SPIN_ONE_CPU: &[&str] = &[
     // Two spinning processes interleave under preemption, each
     // keeping x19-x28 and TPIDR_EL0 (Q8 A). Each pin needs the
@@ -470,6 +486,7 @@ const BOOT_FORBIDDEN: &[&str] = &[
     "vforksmp: FAIL",
     "sigtest: FAIL",
     "smptest: FAIL",
+    "timetest: FAIL",
     "user panic",
     "init: FAIL",
     "spin 1: FAIL",
@@ -1196,6 +1213,29 @@ pub const SCENARIOS: &[Scenario] = &[
         timeout: Duration::from_secs(60),
     },
     Scenario {
+        // A machine without a clock chip boots too. `pie` is the shortest
+        // program that powers the machine off.
+        name: "no-rtc",
+        features: &["test-no-rtc"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 1,
+        cmdline: "rdinit=/pie",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "rust_kernel: no clock chip: the time of day starts at 1970-01-01T00:00:00 UTC",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["Kernel panic", "pie: FAIL", "setting system clock"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(60),
+    },
+    Scenario {
         // Somebody types: `ttytest`, as PID 1, asks for each answer.
         name: "tty",
         features: &[],
@@ -1444,7 +1484,7 @@ mod tests {
     /// the echo would match it.
     #[test]
     fn busybox_answers_are_not_in_the_typing() {
-        let first = ["hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "aarch64", "slept", "w=0"];
+        let first = ["hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "2026/01/02", "aarch64", "slept", "w=0"];
         let second = ["linked", "half^C", "st=130", "go", "^\\", "st=131", "p=0"];
         let busy = ["spin-ready", "^C", "st=130"];
         let scripts = [(BUSYBOX_SCRIPT, &first[..]), (CTRL_C_SCRIPT, &second[..]), (CTRL_C_BUSY, &busy[..])];

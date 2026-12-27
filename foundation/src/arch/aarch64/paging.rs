@@ -100,8 +100,8 @@ impl TableMemory for EarlyTables<'_> {
 /// `memblock`, then turns the MMU on. Returns the two roots, `(low, high)`.
 ///
 /// The devices are mapped only at their `ioremap` addresses in `TTBR1`, so
-/// once this returns, the console and the GIC must be used there: nothing
-/// may print through the console's physical address any more.
+/// once this returns, the console, the GIC and the clock chip must be used
+/// there: nothing may print through the console's physical address any more.
 ///
 /// # Safety
 ///
@@ -109,9 +109,9 @@ impl TableMemory for EarlyTables<'_> {
 /// - `memblock` is the boot memblock: its memory is real RAM, and whatever
 ///   it still hands out belongs to nobody (the image and DTB are reserved).
 /// - `image`, `dtb` and `devices` are the real image, the DTB the kernel
-///   still reads and the devices it drives (the console UART, the GIC), so
-///   everything in use stays mapped (the devices at their `ioremap`
-///   addresses).
+///   still reads and the devices it drives (the console UART, the GIC, the
+///   clock chip), so everything in use stays mapped (the devices at their
+///   `ioremap` addresses).
 pub(crate) unsafe fn enable_paging(
     memblock: &mut Memblock,
     image: &ImageLayout,

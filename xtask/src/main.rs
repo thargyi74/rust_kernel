@@ -28,7 +28,7 @@ const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 /// The user programs in the boot archive (`user/src/bin`): `init`, then
 /// the programs in the order `init` runs them, then `ttytest`, `vforksmp` and
 /// `loadtest`, which run alone as PID 1.
-const USER_PROGRAMS: [&str; 18] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest", "pie", "vforktest", "sigtest", "smptest", "ttytest", "vforksmp", "loadtest"];
+const USER_PROGRAMS: [&str; 19] = ["init", "hello", "fault", "undef", "forktest", "spin", "fstest", "cat", "pipetest", "fptest", "memtest", "pie", "vforktest", "sigtest", "smptest", "timetest", "ttytest", "vforksmp", "loadtest"];
 
 /// The environment variable that tells the kernel crate where the boot
 /// archive is (`kernel/src/usr/initramfs_data.rs`).
@@ -265,10 +265,14 @@ fn json_string_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// The date (UTC) at which the machine of every scenario starts, so that a test
+/// knows what the kernel must print. `timetest` has it as `START`.
+const RTC_BASE: &str = "2026-01-02T03:04:05";
+
 /// The QEMU command line from the plan's Global Constraints, for a machine
 /// with `cpus` CPUs, with `cmdline` as the kernel's boot command line if it
-/// is not empty.
-fn qemu_command(image: &Path, machine: &str, cpus: u32, cmdline: &str) -> Command {
+/// is not empty. The machine's clock starts at `rtc`, or shows the real time.
+fn qemu_command(image: &Path, machine: &str, cpus: u32, cmdline: &str, rtc: Option<&str>) -> Command {
     let mut cmd = Command::new("qemu-system-aarch64");
     cmd.current_dir(root())
         .args(["-machine", machine])
@@ -278,6 +282,9 @@ fn qemu_command(image: &Path, machine: &str, cpus: u32, cmdline: &str) -> Comman
         .arg(image);
     if !cmdline.is_empty() {
         cmd.args(["-append", cmdline]);
+    }
+    if let Some(date) = rtc {
+        cmd.arg("-rtc").arg(format!("base={date}"));
     }
     cmd
 }
@@ -294,7 +301,7 @@ fn run_interactive(args: RunArgs) -> Result<(), String> {
         "virt"
     };
     println!("xtask: starting QEMU (quit with Ctrl-A then X)");
-    run(qemu_command(&image, machine, args.cpus, cmdline), "qemu-system-aarch64")
+    run(qemu_command(&image, machine, args.cpus, cmdline, None), "qemu-system-aarch64")
 }
 
 /// The rules about instructions (see `policy`): in the default kernel, atomic
@@ -395,7 +402,7 @@ fn measure(cpus: u32) -> Result<(), String> {
     let image = build_image(&["measure".to_string()], Archive::Default)?;
     for (cmdline, done) in MEASURED {
         println!("xtask: measure: {cpus} CPUs, {cmdline}");
-        let out = qemu::run_with_timeout(qemu_command(&image, "virt", cpus, cmdline), MEASURE_LIMIT)
+        let out = qemu::run_with_timeout(qemu_command(&image, "virt", cpus, cmdline, None), MEASURE_LIMIT)
             .map_err(|e| format!("measure: cannot start QEMU: {e}"))?;
         if out.exit != Exit::Exited(Some(0)) || !out.output.contains(done) {
             return Err(format!("measure: {:?}, and no {done:?}?\n--- log ---\n{}", out.exit, out.output));
@@ -410,7 +417,7 @@ fn measure(cpus: u32) -> Result<(), String> {
 
 /// Boots `image` once and checks what it prints.
 fn boot_scenario(s: &Scenario, image: &Path) -> Result<(), String> {
-    let qemu = qemu_command(image, s.machine, s.cpus, s.cmdline);
+    let qemu = qemu_command(image, s.machine, s.cpus, s.cmdline, Some(RTC_BASE));
     let out = if s.script.is_empty() {
         qemu::run_with_timeout(qemu, s.timeout)
     } else {

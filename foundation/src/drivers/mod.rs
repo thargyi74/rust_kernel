@@ -3,3 +3,4 @@
 
 pub(crate) mod irqchip;
 pub(crate) mod pl011;
+pub(crate) mod pl031;

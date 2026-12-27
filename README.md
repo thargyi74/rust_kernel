@@ -78,6 +78,9 @@ Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 - An address space that two CPUs use after `vfork` is safe: an unmapped page goes from both.
 - A panic stops all other CPUs first and then prints one report.
 
+**What M6 left over (M7)**
+- Clocks: the time of day, from the machine's clock chip, the time since the boot, and the CPU time of a program. No time ever goes back when a program changes its CPU. Without a clock chip, the time of day starts in 1970.
+
 Known limits of the several CPUs:
 - GICv2 has 8 CPU interfaces, so there are 8 CPUs at most.
 - There are no threads: `clone` works only as `fork` and `vfork`.
@@ -106,6 +109,7 @@ Known limits of the several CPUs:
 | 93, 94 | `exit`, `exit_group` | |
 | 96 | `set_tid_address` | |
 | 101 | `nanosleep` | |
+| 113, 114 | `clock_gettime`, `clock_getres` | Clocks 0 to 7; the others give `-EINVAL` |
 | 122, 123 | `sched_setaffinity`, `sched_getaffinity` | A process can choose CPUs only for itself |
 | 124 | `sched_yield` | |
 | 129, 130 | `kill`, `tkill` | |
@@ -114,6 +118,7 @@ Known limits of the several CPUs:
 | 154–157 | `setpgid`, `getpgid`, `getsid`, `setsid` | |
 | 160 | `uname` | |
 | 168 | `getcpu` | |
+| 169 | `gettimeofday` | The time zone is always UTC |
 | 172, 173 | `getpid`, `getppid` | |
 | 174–177 | `getuid`, `geteuid`, `getgid`, `getegid` | Always 0 |
 | 214, 215, 222 | `brk`, `munmap`, `mmap` | Private memory only; no file mappings |
@@ -121,7 +126,7 @@ Known limits of the several CPUs:
 | 221 | `execve` | Programs from the boot archive |
 | 260 | `wait4` | |
 
-Any other number gives `-ENOSYS`, and the kernel prints its name once. Busybox asks for four of them and works without: `sendfile`, `clock_gettime`, `gettimeofday` and `socket`.
+Any other number gives `-ENOSYS`, and the kernel prints its name once. Busybox asks for two of them and works without: `sendfile` and `socket`.
 
 ## What comes next
 
@@ -336,7 +341,7 @@ Use `-sha256` in place of `-sha1` if the name starts with `.SIGN.RSA256.`. The r
 
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
-`cargo xtask test` boots 34 scenarios. All have one CPU, but for `gate`, `load`, `tty-load` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
+`cargo xtask test` boots 35 scenarios. In each one, the machine's clock starts at 2026-01-02 03:04:05 UTC; with `cargo xtask run` it shows the real time. All have one CPU, but for `gate`, `load`, `tty-load` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
 - `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `vforksmp`, `memtest`, `sigtest` and `smptest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
 - `boot-smp`, `tty-smp`, `busybox-smp` and `busybox-ctrl-c-smp`: the same as `boot`, `tty`, `busybox` and `busybox-ctrl-c`, but with 4 CPUs. In `boot-smp`, `smptest` really has several CPUs.
 - `panic`: it must print Linux's panic banner and power off.
@@ -364,6 +369,7 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 - `tty-load`: `ttytest` with six busy programs beside it.
 - `sea`: a bus error before the MMU is on; it must die with `synchronous external abort`, as Linux's `do_sea` does.
 - `rdinit`: the boot command line `rdinit=` chooses the first program and its arguments.
+- `no-rtc`: the kernel finds no clock chip. It must boot all the same, and the time of day starts in 1970.
 - `tty`: `ttytest` runs as PID 1, and the test types its answers: lines and their editing, raw mode, `ppoll`, and Ctrl-C with job control.
 - `busybox`: M6's exit test. The shell of Alpine's busybox is PID 1. The test types commands, among them `echo`, `ls /` and `cat`, and checks what they print.
 - `busybox-ctrl-c`: the same shell in a session of its own. Ctrl-C and Ctrl-\\ must end the program that runs, and not the shell.
@@ -383,6 +389,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `vforktest`: `vfork`, with an exec, a failed exec and a child that dies.
 - `vforksmp`: `vfork` on two CPUs, for the scenario `gate`. The leak self-test runs it with `quiet`. `init` does not run it.
 - `smptest`: what two programs on two CPUs must not break: pipes and files that they share, moves between CPUs, and signals. With one CPU it does nothing. `smptest measure` prints how long some things take.
+- `timetest`: the time of day, the clock numbers and the CPU time. No time may go back, on whatever CPU a program reads it.
 - `loadtest`: runs the other test programs, many at the same time, for the scenario `load`. `init` does not run it.
 - `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions.
 - `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp` and `tty-load`, because somebody must type.

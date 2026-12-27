@@ -29,6 +29,7 @@ use crate::mm::selftest::{
 };
 use crate::{pr_err, pr_info};
 use crate::time::tick_common::{tick_selftest, time_init};
+use crate::time::timekeeping::timekeeping_init;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -116,8 +117,9 @@ pub fn start_kernel(info: BootInfo) -> ! {
 
     let mut memblock = memblock_init(&fdt);
     print_memory_node_ranges(&memblock);
-    // Before `paging_init`, which maps the GIC it finds.
+    // Both before `paging_init`, which maps what they find.
     foundation::irq::probe(&fdt).unwrap_or_else(|e| panic!("no interrupt controller in the device tree: {:?}", e));
+    foundation::rtc::probe(&fdt);
     #[cfg(feature = "test-early-lock")]
     drop(foundation::sync::SpinLock::new(()).lock());
     // Linux calls `paging_init` from `setup_arch`.
@@ -144,6 +146,9 @@ pub fn start_kernel(info: BootInfo) -> ! {
     foundation::irq::init(&mmu).unwrap_or_else(|e| panic!("init_IRQ: {:?}", e));
     irq_selftest();
     time_init(&fdt);
+    // Linux: `timekeeping_init` runs before `time_init`, and the clock chip's
+    // driver sets the time much later (`rtc_hctosys`).
+    timekeeping_init();
     // Linux: `tty_init` and the UART's driver are initcalls, much later. Keys
     // wait in a ring until `kernel_init` starts the terminal's thread.
     tty_init(&fdt, &mmu);

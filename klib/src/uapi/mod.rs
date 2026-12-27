@@ -14,5 +14,6 @@ pub mod signal;
 pub mod stat;
 pub mod syscall_names;
 pub mod termbits;
+pub mod time;
 pub mod unistd;
 pub mod wait;
