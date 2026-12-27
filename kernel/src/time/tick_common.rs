@@ -92,6 +92,11 @@ pub fn sched_clock() -> u64 {
     u64::try_from(u128::from(read_counter()) * 1_000_000_000 / u128::from(rate)).unwrap_or(u64::MAX)
 }
 
+/// How far the counter goes in a second; 0 before `time_init`.
+pub fn counter_rate() -> u64 {
+    RATE.load(Relaxed)
+}
+
 /// Ticks since the tick started (Linux `get_jiffies_64`).
 pub fn jiffies() -> u64 {
     JIFFIES.load(Relaxed)

@@ -47,3 +47,5 @@ test-smp-reserve = ["foundation/test-smp-reserve"]
 test-sea = ["foundation/test-hooks"]
 # PID 1 execs /init with argv[1] = "exit": init exits, and the kernel panics.
 test-init-exit = []
+# `cargo xtask measure`: what a switch, a wake-up and a run-queue lock cost.
+measure = ["foundation/measure"]

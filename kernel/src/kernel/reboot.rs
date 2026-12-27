@@ -4,6 +4,7 @@
 //! `kernel_power_off` at `:715-725`; its messages start with `reboot: `,
 //! the `pr_fmt` at `:8`).
 
+use crate::kernel::sched::measure;
 use crate::pr_emerg;
 use foundation::irq::local_irq_disable;
 use foundation::smp::{claim_panic, stop_other_cpus};
@@ -39,6 +40,9 @@ pub fn sys_reboot(magic1: i32, magic2: i32, cmd: u32, _arg: u64) -> i64 {
 /// devices to shut down yet. The other CPUs stop first: they do nothing more
 /// once the power is about to go.
 pub fn kernel_power_off() -> ! {
+    if cfg!(feature = "measure") {
+        measure::report();
+    }
     pr_emerg!("reboot: Power down");
     local_irq_disable();
     stop_other_cpus();

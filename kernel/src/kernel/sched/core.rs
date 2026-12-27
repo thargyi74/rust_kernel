@@ -39,7 +39,7 @@
 //! (study note 07, question 2, option A): with more tasks than CPUs, one CPU
 //! can have more of them than another one for a long time.
 
-use super::{gate, smp_selftest};
+use super::{gate, measure, smp_selftest};
 use crate::kernel::softirq;
 use crate::kernel::task::{Task, TaskState};
 use crate::time::sched_clock;
@@ -56,6 +56,7 @@ use foundation::per_cpu;
 use foundation::smp::{Ipi, PerCpu, online, send_ipi, this_cpu};
 use foundation::sync::{SpinLock, locks_held};
 use foundation::task::Thread;
+use foundation::time::read_counter;
 use klib::cpumask::CpuMask;
 use klib::sched::balance::{Load, busiest, select_cpu_new, select_cpu_wake};
 use klib::sched::fair::FairQueue;
@@ -191,6 +192,9 @@ impl RunQueue {
             Some((t, _)) => t.clone(),
             None => self.idle.clone(),
         };
+        if cfg!(feature = "measure") {
+            measure::picked(&next);
+        }
         if Arc::ptr_eq(&next, &self.curr) {
             return None;
         }
@@ -221,6 +225,9 @@ impl RunQueue {
         } else {
             select_cpu_wake(self.cpu, t.allowed().and(online()), &loads())
         };
+        if cfg!(feature = "measure") {
+            measure::woken(t, to, loads()[to] == 0);
+        }
         if to != self.cpu {
             return WakeUp::Moves(Transfer::claim(t.clone(), to));
         }
@@ -315,13 +322,22 @@ fn with_rq<R>(f: impl FnOnce(&mut RunQueue) -> R) -> R {
 ///
 /// If that CPU has no run queue.
 fn with_rq_of<R>(cpu: usize, f: impl FnOnce(&mut RunQueue) -> R) -> R {
+    // No interrupt may come between the two looks at the counter.
+    let measured = cfg!(feature = "measure").then(|| (local_irq_save(), read_counter()));
     let mut guard = RQ.of(cpu).lock_irqsave();
+    if let Some((_, start)) = measured {
+        measure::run_queue_locked(start);
+    }
     let Some(rq) = guard.as_mut() else {
         panic!("scheduler used on CPU {cpu} before sched_init");
     };
     let r = f(rq);
     if cfg!(feature = "test-smp") {
         rq.check();
+    }
+    drop(guard);
+    if let Some((flags, _)) = measured {
+        local_irq_restore(flags);
     }
     r
 }
@@ -452,6 +468,9 @@ fn __schedule(new_mask: Option<CpuMask>) {
     }
     let flags = local_irq_save();
     softirq::run_pending();
+    if cfg!(feature = "measure") {
+        measure::switch_starts();
+    }
     let (leaving, empty) = with_rq(|rq| (rq.put_prev(new_mask), rq.fair.is_empty()));
     if empty {
         // The queue is free meanwhile. If the running task is woken now, it
@@ -500,6 +519,9 @@ fn __schedule(new_mask: Option<CpuMask>) {
 /// of the task that runs now, with IRQs masked: the registers of the one
 /// before it are saved. If that one leaves this CPU, it can go on now.
 pub fn finish_switch() {
+    if cfg!(feature = "measure") {
+        measure::switch_ends();
+    }
     let leaving = LEAVING.this().lock().take();
     if let Some(transfer) = leaving {
         let (pid, to) = (transfer.task.pid, transfer.to);

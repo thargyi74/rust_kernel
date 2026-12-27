@@ -5,6 +5,7 @@
 pub mod core;
 pub mod gate;
 pub mod idle;
+pub mod measure;
 pub mod selftest;
 pub mod smp_selftest;
 pub mod syscalls;

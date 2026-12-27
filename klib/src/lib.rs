@@ -15,6 +15,7 @@ pub mod exec;
 pub mod fdt;
 pub mod firmware;
 pub mod fs;
+pub mod histogram;
 pub mod initramfs;
 pub mod mm;
 pub mod params;

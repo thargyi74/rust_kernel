@@ -9,6 +9,7 @@ use crate::kernel::sched::core::{current, finish_switch, sched_init, set_cpus_al
 use crate::kernel::sched::gate;
 use crate::kernel::sched::idle::cpu_startup_entry;
 use crate::kernel::sched::kernel_thread;
+use crate::kernel::sched::measure;
 use crate::kernel::sched::smp_selftest::smp_sched_selftest;
 use crate::kernel::sched::syscalls::USER_CPUS;
 use crate::fs::exec::kernel_execve;
@@ -273,6 +274,9 @@ fn kernel_init(_: usize) {
     // its CPUs itself.
     if !cfg!(feature = "test-smp-gate") {
         set_cpus_allowed_current(USER_CPUS.and(online()));
+    }
+    if cfg!(feature = "measure") {
+        measure::start();
     }
     if let Err(e) = kernel_execve(path, &argv, &ENVP_INIT) {
         if params.rdinit.is_some() {

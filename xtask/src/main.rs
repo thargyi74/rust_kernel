@@ -19,6 +19,7 @@ use qemu::Exit;
 use scenarios::{SCENARIOS, Scenario};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 /// Bare-metal target for the kernel crates (see rust-toolchain.toml). The
 /// user programs use it too.
@@ -50,6 +51,7 @@ fn main() -> ExitCode {
         },
         Some("test") => test(),
         Some("scenario") => scenario_args(&rest).and_then(|(s, times)| run_scenario(s, times)),
+        Some("measure") => cpus_arg(&rest).and_then(measure),
         _ => Err(usage()),
     };
     match result {
@@ -62,7 +64,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test | scenario <name> [--times <n>]"
+    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test | scenario <name> [--times <n>] | measure [--smp <1-8>]"
         .to_string()
 }
 
@@ -92,14 +94,25 @@ fn run_args(rest: &[&str]) -> Result<RunArgs, String> {
         match arg {
             "--el2" => run.el2 = true,
             "--busybox" => run.busybox = true,
-            "--smp" => {
-                let cpus = rest.next().and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=8).contains(n));
-                run.cpus = cpus.ok_or_else(usage)?;
-            }
+            "--smp" => run.cpus = cpus(rest.next())?,
             _ => return Err(usage()),
         }
     }
     Ok(run)
+}
+
+/// The number after `--smp`.
+fn cpus(arg: Option<&&str>) -> Result<u32, String> {
+    arg.and_then(|n| n.parse().ok()).filter(|n| (1..=8).contains(n)).ok_or_else(usage)
+}
+
+/// Parses the options of `measure`: 4 CPUs without `--smp`.
+fn cpus_arg(rest: &[&str]) -> Result<u32, String> {
+    match rest {
+        [] => Ok(4),
+        ["--smp", n] => cpus(Some(n)),
+        _ => Err(usage()),
+    }
 }
 
 /// Parses `<name> [--times <n>]`: which scenario to boot, and how often.
@@ -367,6 +380,34 @@ fn run_scenario(s: &Scenario, times: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// What `measure` boots: the program, as the kernel's command line, and the
+/// line that it prints when it has done its work.
+const MEASURED: [(&str, &str); 2] =
+    [("rdinit=/smptest -- measure", "smptest: measured OK"), ("rdinit=/loadtest", "loadtest: 8 lanes OK")];
+
+/// How long one of them may take: with one CPU `loadtest` needs much longer.
+const MEASURE_LIMIT: Duration = Duration::from_secs(1200);
+
+/// Boots a kernel that takes times (`kernel/src/kernel/sched/measure.rs`), first
+/// with single operations and then with `loadtest`, and prints their numbers. It
+/// is no test: a slow machine gives other numbers, and no error.
+fn measure(cpus: u32) -> Result<(), String> {
+    let image = build_image(&["measure".to_string()], Archive::Default)?;
+    for (cmdline, done) in MEASURED {
+        println!("xtask: measure: {cpus} CPUs, {cmdline}");
+        let out = qemu::run_with_timeout(qemu_command(&image, "virt", cpus, cmdline), MEASURE_LIMIT)
+            .map_err(|e| format!("measure: cannot start QEMU: {e}"))?;
+        if out.exit != Exit::Exited(Some(0)) || !out.output.contains(done) {
+            return Err(format!("measure: {:?}, and no {done:?}?\n--- log ---\n{}", out.exit, out.output));
+        }
+        let numbers = ["measure: ", "smptest: ", "loadtest: "];
+        for line in out.output.lines().filter(|line| numbers.iter().any(|name| line.contains(name))) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
 /// Boots `image` once and checks what it prints.
 fn boot_scenario(s: &Scenario, image: &Path) -> Result<(), String> {
     let qemu = qemu_command(image, s.machine, s.cpus, s.cmdline);
@@ -476,6 +517,15 @@ mod tests {
         assert_eq!(run_args(&["--smp", "1", "--busybox", "--el2"]), Ok(all));
         for wrong in [&["--smp"][..], &["--smp", "0"], &["--smp", "9"], &["--smp", "x"], &["--fast"]] {
             assert!(run_args(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn measure_options() {
+        assert_eq!(cpus_arg(&[]), Ok(4));
+        assert_eq!(cpus_arg(&["--smp", "2"]), Ok(2));
+        for wrong in [&["2"][..], &["--smp"], &["--smp", "0"], &["--smp", "9"], &["--smp", "2", "2"]] {
+            assert!(cpus_arg(wrong).is_err(), "{wrong:?}");
         }
     }
 

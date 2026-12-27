@@ -8,7 +8,9 @@
 //! `argv[1] == "quiet"` it prints only failures, and moves less often; with
 //! `load` it does so too, leaves `/tmp` alone (steps 3 and 4), and says on fd 2
 //! what works, for `loadtest`. With one CPU there is nothing to test: it says
-//! so and returns 0.
+//! so and returns 0. With `argv[1] == "measure"` it tests nothing, and prints
+//! how long some things take (`cargo xtask measure`, M7 plan, Task 14); as
+//! PID 1 it then powers the machine off.
 //!
 //! Children tell this program through a pipe that they are ready, and wait for
 //! its word through another one. So no step needs a sleep to get the timing
@@ -24,8 +26,8 @@ mod sys;
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use sys::{
-    AT_FDCWD, Line, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, POLLIN, PollFd, SA_RESTART, SIG_IGN, SIGKILL,
-    SIGPIPE, SIGUSR1, close, getcpu, read, read_cntvct, write,
+    AT_FDCWD, Line, MAP_ANONYMOUS, MAP_PRIVATE, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, POLLIN, PROT_READ,
+    PROT_WRITE, PollFd, SA_RESTART, SIG_IGN, SIGKILL, SIGPIPE, SIGUSR1, close, getcpu, read, read_cntvct, write,
 };
 
 /// The two CPUs that most steps use: the first two that this program may.
@@ -60,6 +62,14 @@ const BUSY_MS: u64 = 50;
 const GROUP_ROUNDS: u64 = 8;
 const GROUP_CHILDREN: usize = 8;
 
+/// `measure`: how often each thing is timed, and how often if it may have to
+/// wait for a tick or needs a new program.
+const TIMES: usize = 2000;
+const FEW_TIMES: usize = 200;
+/// `measure`: how many pages a program reads after a switch.
+const PAGES: u64 = 64;
+const PAGE: u64 = 4096;
+
 /// How long a program may be stuck in steps 6 to 8.
 const LIMIT_MS: u64 = 20_000;
 
@@ -78,6 +88,14 @@ fn check(cond: bool, step: u8) -> Result<(), u8> {
 }
 
 fn main(args: &sys::Args) -> i32 {
+    if args.arg(1) == Some(b"measure") {
+        let what: &[u8] = if measure().is_some() { b"smptest: measured OK\n" } else { b"smptest: FAIL: measure\n" };
+        write(1, what);
+        if sys::getpid() == 1 {
+            sys::reboot(sys::LINUX_REBOOT_MAGIC1, sys::LINUX_REBOOT_MAGIC2, sys::LINUX_REBOOT_CMD_POWER_OFF, 0);
+        }
+        return 1;
+    }
     sys::set_mode(args.arg(1));
     match run() {
         Ok(()) => 0,
@@ -456,7 +474,19 @@ extern "C" fn arrive(_: i32, _: u64, _: u64) {
 /// Step 7: a signal from the first CPU ends the loop of a program that spins on
 /// the second one, and makes no system call. Prints how long it took.
 fn remote_signal(cpus: Cpus, usable: u64) -> Result<(), u8> {
-    let (from, to) = pipe().ok_or(7)?;
+    let ticks = signal_ticks(cpus).ok_or(7)?;
+    check(sys::sched_setaffinity(usable) == 0, 7)?;
+    let mut line = Line::new();
+    line.push(b"smptest: a signal from CPU ").num(cpus[0]).push(b" to a busy CPU ").num(cpus[1]);
+    line.push(b" OK, after ").num(ticks).push(b" ticks at ").num(sys::read_cntfrq()).push(b" Hz\n");
+    sys::report(line.bytes());
+    Ok(())
+}
+
+/// How many ticks of the counter it takes from `kill` until the handler runs in
+/// a program that is busy on another CPU. This program stays on the first one.
+fn signal_ticks(cpus: Cpus) -> Option<u64> {
+    let (from, to) = pipe()?;
     let receiver = spawn(|| {
         let ready = sys::sigaction(SIGUSR1, sys::handler(arrive), 0, 0) == 0 && pin(cpus[1]);
         let told = write(to, if ready { b"r" } else { b"f" }) == 1;
@@ -467,17 +497,126 @@ fn remote_signal(cpus: Cpus, usable: u64) -> Result<(), u8> {
         let on = ARRIVED_ON.load(Relaxed) == cpus[1] as i64;
         i32::from(!(told && on && write(to, &ARRIVED.load(Relaxed).to_le_bytes()) == 8))
     });
-    check(receiver > 0 && close(to) == 0 && pin(cpus[0]), 7)?;
     let (mut ready, mut arrived) = ([0; 1], [0; 8]);
-    check(read_whole(from, &mut ready) && ready == *b"r", 7)?;
+    let runs = receiver > 0 && close(to) == 0 && pin(cpus[0]) && read_whole(from, &mut ready) && ready == *b"r";
     let sent = read_cntvct();
-    check(sys::kill(receiver, SIGUSR1) == 0 && read_whole(from, &mut arrived), 7)?;
-    check(status_of(receiver) == 0 && close(from) == 0, 7)?;
-    let ticks = u64::from_le_bytes(arrived).checked_sub(sent).ok_or(7)?;
-    check(sys::sched_setaffinity(usable) == 0, 7)?;
+    let came = runs && sys::kill(receiver, SIGUSR1) == 0 && read_whole(from, &mut arrived);
+    let good = came && status_of(receiver) == 0 && close(from) == 0;
+    u64::from_le_bytes(arrived).checked_sub(sent).filter(|_| good)
+}
+
+// `measure`.
+
+/// Prints how long some things take. `None` if one of them fails. The kernel
+/// with the feature `measure` adds its own numbers at the power-off.
+fn measure() -> Option<()> {
+    let all = |ok: bool| ok.then_some(());
+    all(sys::sched_setaffinity(u64::MAX) == 0)?;
+    let usable = sys::sched_getaffinity();
+    let first = u64::from(usable.trailing_zeros());
+    let one = [first, first];
+    round_trips::<TIMES>(b"a round trip on one CPU", one)?;
+    beside_busy_programs(one, || round_trips::<FEW_TIMES>(b"the same, and the CPU is busy", one))?;
+    first_reads(first)?;
+    if usable.count_ones() < 2 {
+        write(1, b"smptest: there is only one CPU, so the rest is skipped\n");
+        return Some(());
+    }
+    let two = [first, u64::from((usable & (usable - 1)).trailing_zeros())];
+    round_trips::<TIMES>(b"a round trip between two CPUs", two)?;
+    beside_busy_programs(two, || round_trips::<FEW_TIMES>(b"the same, and both CPUs are busy", two))?;
+    let mut ticks = [0; FEW_TIMES];
+    for t in &mut ticks {
+        *t = signal_ticks(two)?;
+    }
+    print_times(b"a signal to a busy CPU", &mut ticks);
+    Some(())
+}
+
+/// Prints the median, the 95th percentile and the maximum of `ticks`.
+fn print_times(what: &[u8], ticks: &mut [u64]) {
+    ticks.sort_unstable();
+    let n = ticks.len();
+    let ns = |i: usize| ticks[i] * 1_000_000_000 / sys::read_cntfrq();
     let mut line = Line::new();
-    line.push(b"smptest: a signal from CPU ").num(cpus[0]).push(b" to a busy CPU ").num(cpus[1]);
-    line.push(b" OK, after ").num(ticks).push(b" ticks at ").num(sys::read_cntfrq()).push(b" Hz\n");
-    sys::report(line.bytes());
-    Ok(())
+    line.push(b"smptest: ").push(what).push(b": ").num(n as u64).push(b" times, median ").num(ns(n / 2));
+    line.push(b" ns, 95% ").num(ns(n * 95 / 100)).push(b" ns, max ").num(ns(n - 1)).push(b" ns\n").print();
+}
+
+/// A byte goes to a program on `cpus[1]` and comes back, `N` times: two
+/// wake-ups each. This program is on `cpus[0]`.
+fn round_trips<const N: usize>(what: &[u8], cpus: Cpus) -> Option<()> {
+    let ((there, send), (back, answer)) = (pipe()?, pipe()?);
+    let partner = spawn(|| {
+        // So `there` ends if the other program does.
+        close(send);
+        let pinned = pin(cpus[1]);
+        while pinned && read(there, &mut [0]) == 1 && write(answer, b"b") == 1 {}
+        i32::from(!pinned)
+    });
+    let mut good = partner > 0 && close(there) == 0 && close(answer) == 0 && pin(cpus[0]);
+    let mut ticks = [0; N];
+    let mut trip = || {
+        let start = read_cntvct();
+        good = good && write(send, b"a") == 1 && read(back, &mut [0]) == 1;
+        read_cntvct() - start
+    };
+    // The first one waits until the partner is ready.
+    trip();
+    ticks.fill_with(trip);
+    print_times(what, &mut ticks);
+    let ended = close(send) == 0 && close(back) == 0 && status_of(partner) == 0;
+    (good && ended).then_some(())
+}
+
+/// Runs `f` while another program is always busy on each of `cpus`.
+fn beside_busy_programs(cpus: Cpus, f: impl FnOnce() -> Option<()>) -> Option<()> {
+    let busy = |cpu: u64| {
+        spawn(|| {
+            while pin(cpu) {
+                sys::spin_ms(BUSY_MS);
+            }
+            1
+        })
+    };
+    let others = if cpus[0] == cpus[1] { [busy(cpus[0]), 0] } else { cpus.map(busy) };
+    let done = f();
+    let mut stopped = true;
+    for pid in others.into_iter().filter(|&pid| pid != 0) {
+        stopped &= pid > 0 && sys::kill(pid, SIGKILL) == 0 && status_of(pid) == SIGKILL;
+    }
+    done.filter(|()| stopped)
+}
+
+/// How long it takes to read one byte in each of [`PAGES`] pages: right after
+/// another program had the CPU, so that the TLB is empty, and once more. The
+/// difference is what ASIDs could save, beside the flush itself.
+fn first_reads(cpu: u64) -> Option<()> {
+    let at = sys::mmap(0, PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+    if at <= 0 || !pin(cpu) {
+        return None;
+    }
+    let other = spawn(|| {
+        loop {
+            sys::sched_yield();
+        }
+    });
+    let mut good = other > 0;
+    let mut read_all = || {
+        let start = read_cntvct();
+        good &= sys::filled(at as u64, PAGES * PAGE, PAGE, 0);
+        read_cntvct() - start
+    };
+    // The first time maps the pages.
+    read_all();
+    let (mut after, mut again) = ([0; TIMES], [0; TIMES]);
+    for (after, again) in after.iter_mut().zip(&mut again) {
+        sys::sched_yield();
+        *after = read_all();
+        *again = read_all();
+    }
+    print_times(b"64 pages after a switch", &mut after);
+    print_times(b"64 pages once more", &mut again);
+    good &= sys::kill(other, SIGKILL) == 0 && status_of(other) == SIGKILL;
+    (good && sys::munmap(at as u64, PAGES * PAGE) == 0).then_some(())
 }

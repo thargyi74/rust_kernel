@@ -97,6 +97,9 @@ pub struct Task {
     /// which sleeps until `mm_release` takes this (Linux `vfork_done`). A
     /// leaf lock.
     pub vfork_parent: SpinLock<Option<Weak<Task>>>,
+    /// For the feature `measure` only: when the task was woken, and how
+    /// (`sched::measure::woken`); 0 once it runs.
+    pub woken: AtomicU64,
     /// The signals: what each one does, which are blocked and which wait
     /// (Linux `sighand`, `pending`, `blocked` and `signal`). A leaf lock:
     /// wake the task after the guard is gone, because that takes `RQ`.
@@ -130,6 +133,7 @@ impl Task {
             files: SpinLock::new(FdTable::new()),
             cwd: SpinLock::new(None),
             vfork_parent: SpinLock::new(None),
+            woken: AtomicU64::new(0),
             signal: SpinLock::new(SignalState::new(pid == INIT_PID)),
         }
     }

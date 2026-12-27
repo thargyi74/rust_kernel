@@ -46,6 +46,8 @@ const L2_ENTRY_SIZE: u64 = PAGE_SIZE * ENTRIES as u64;
 /// store is `Release`, after the switch and its TLB flush: a CPU that reads
 /// the new value with `Acquire` knows that the old table is out of use.
 static LOADED: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
+/// For the feature `measure` only: see [`take_table_ticks`].
+static TABLE_TICKS: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserMapError {
@@ -327,12 +329,14 @@ impl UserPageTable {
         // Already loaded: its TLB entries are its own (Linux's
         // `switch_mm_irqs_off` does nothing when `prev == next`).
         if loaded.load(Relaxed) != l0 {
-            // SAFETY: `l0` is a complete table whose `L1[1]` is the kernel's
-            // own slot entry, so the kernel's low mappings are unchanged.
-            // `Drop` loads the kernel table first if this one is still
-            // loaded here, and panics if another CPU has it, so it is never
-            // freed while loaded.
-            unsafe { arch::switch_ttbr0(l0) };
+            timed(|| {
+                // SAFETY: `l0` is a complete table whose `L1[1]` is the kernel's
+                // own slot entry, so the kernel's low mappings are unchanged.
+                // `Drop` loads the kernel table first if this one is still
+                // loaded here, and panics if another CPU has it, so it is never
+                // freed while loaded.
+                unsafe { arch::switch_ttbr0(l0) }
+            });
             loaded.store(l0, Release);
         }
         local_irq_restore(flags);
@@ -367,6 +371,27 @@ pub fn activate_kernel_table() {
     local_irq_restore(flags);
 }
 
+/// Runs `load`, which loads a table; with the feature `measure` it also takes
+/// the time. The caller has masked IRQs.
+fn timed(load: impl FnOnce()) {
+    if !cfg!(feature = "measure") {
+        return load();
+    }
+    let start = arch::read_cntvct();
+    load();
+    // At least 1: 0 means that no table was loaded.
+    TABLE_TICKS.this().store((arch::read_cntvct() - start).max(1), Relaxed);
+}
+
+/// How many ticks of the counter the last load of a table took on this CPU,
+/// with its TLB flush. 0 if there was none since the last call. The caller has
+/// masked IRQs.
+pub fn take_table_ticks() -> u64 {
+    let ticks = TABLE_TICKS.this().load(Relaxed);
+    TABLE_TICKS.this().store(0, Relaxed);
+    ticks
+}
+
 /// Whether this CPU has a program's table loaded. For the self-tests.
 pub fn user_table_loaded() -> bool {
     LOADED.this().load(Relaxed) != 0
@@ -374,9 +399,11 @@ pub fn user_table_loaded() -> bool {
 
 /// The caller has masked IRQs.
 fn load_kernel_table() {
-    // SAFETY: the kernel's own low table, made by `paging_init`, lives as
-    // long as the kernel and maps the kernel slot.
-    unsafe { arch::switch_ttbr0(kernel_roots().low.as_u64()) };
+    timed(|| {
+        // SAFETY: the kernel's own low table, made by `paging_init`, lives as
+        // long as the kernel and maps the kernel slot.
+        unsafe { arch::switch_ttbr0(kernel_roots().low.as_u64()) }
+    });
     LOADED.this().store(0, Release);
 }
 

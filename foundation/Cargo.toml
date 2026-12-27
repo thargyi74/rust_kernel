@@ -14,3 +14,4 @@ klib = { path = "../klib" }
 test-hooks = []
 # Watch the pages that go to user programs, for the scenario `reserve-smp`.
 test-smp-reserve = []
+measure = []
