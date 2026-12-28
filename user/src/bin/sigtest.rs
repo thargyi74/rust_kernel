@@ -429,12 +429,21 @@ fn stopped_in_a_call() -> Result<(), u8> {
             sys::close(to);
             let mut buf = [0; 16];
             let n = sys::read(from, &mut buf);
-            i32::from(!(n == WORD.len() as i64 && buf.starts_with(WORD)))
+            // Until the parent closes its end. `wait4` says of a child that has
+            // ended only that, and no longer that it was continued.
+            let end = sys::read(from, &mut [0; 1]);
+            i32::from(!(n == WORD.len() as i64 && buf.starts_with(WORD) && end == 0))
         });
         pause();
         let stopped = stops(child, SIGSTOP);
         let early = while_stopped && sys::write(to, WORD) == WORD.len() as i64;
-        let continued = continues(child);
+        let continued = send(child, SIGCONT) && {
+            if while_stopped {
+                // The child reads the word meanwhile, and the report stays.
+                pause();
+            }
+            wait_for(child, WCONTINUED | WNOHANG) == CONTINUED
+        };
         let late = !while_stopped && {
             pause();
             sys::write(to, WORD) == WORD.len() as i64
@@ -442,9 +451,9 @@ fn stopped_in_a_call() -> Result<(), u8> {
         if !(stopped && continued) {
             send(child, SIGKILL);
         }
+        sys::close(to);
         check(status_of(child) == 0 && (early || late), 23)?;
         sys::close(from);
-        sys::close(to);
     }
     ok(b"a read goes on after a stop");
     Ok(())
