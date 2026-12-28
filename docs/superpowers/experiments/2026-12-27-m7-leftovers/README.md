@@ -20,8 +20,9 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 3 | `12-old-text` | An open file of `/proc` asks for its process only when it makes a text, and not when it has one | `cargo xtask scenario boot` fails: `proctest: FAIL step 5`, in the leak self-test, which then panics |
 | 3 | `13-open-file-keeps-its-rights` | An open file of `/proc` does not ask whether the reader may see the process | `cargo xtask scenario proc-hidden` fails: `proctest: FAIL hidden step 3`. `boot` passes: there everybody may see all |
 
-One more patch breaks nothing and only watches. It is for commit `4be75ee`, where `busybox-ctrl-c` hung once after a Ctrl-Z; later commits have another script.
+Two more patches break nothing and only watch. They look for the cause of two hangs of `busybox-ctrl-c`: once after a Ctrl-Z (commit `4be75ee`), and once after a Ctrl-\\ (`942862c`, with another script).
 
 | Patch | What it shows | What must happen |
 |---|---|---|
-| `14-say-when-a-vfork-child-stops` | A line `experiment 14` when a program is about to stop before its exec, while its `vfork` parent waits for it | `cargo xtask scenario busybox-ctrl-c --times 40` on `4be75ee`: a run hangs if, and only if, its log has this line. A hang without the line has another cause |
+| `14-say-when-a-vfork-child-stops`, for `4be75ee` | A line `experiment 14` when a program is about to stop before its exec, while its `vfork` parent waits for it | `cargo xtask scenario busybox-ctrl-c --times 40` on `4be75ee`: a run hangs if, and only if, its log has this line. A hang without the line has another cause |
+| `15-say-who-sleeps`, for `942862c` or later | If no program has written anything for 20 seconds after a Ctrl-Z or a Ctrl-\\: what every process does, which signals wait, and which group got the key. Then it panics | `cargo xtask scenario busybox-ctrl-c --times 40`: a run that hangs ends with `experiment 15: the report is complete`. A hang without any report means that the CPU takes no interrupts any more |

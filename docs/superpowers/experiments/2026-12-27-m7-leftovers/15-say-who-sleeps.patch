@@ -1,0 +1,161 @@
+--- a/klib/src/signal.rs
++++ b/klib/src/signal.rs
+@@ -445,6 +445,15 @@
+         self.stopped
+     }
+ 
++    /// Experiment 15: the signals that wait, are blocked, are ignored, and have a
++    /// handler.
++    pub fn brief(&self) -> [u64; 4] {
++        let which = |f: fn(u64) -> bool| {
++            (0..NSIG).filter(|&i| f(self.actions[i].handler)).fold(0u64, |set, i| set | (1u64 << i))
++        };
++        [self.pending.0, self.blocked.0, which(|h| h == SIG_IGN), which(|h| h != SIG_IGN && h != SIG_DFL)]
++    }
++
+     /// The signal that stopped the process, if it is stopped.
+     pub fn stopped(&self) -> Option<u8> {
+         self.stopped
+--- a/kernel/src/drivers/tty/tty_io.rs
++++ b/kernel/src/drivers/tty/tty_io.rs
+@@ -22,6 +22,7 @@
+ use crate::kernel::task::{Pid, Task, TaskState};
+ use alloc::sync::{Arc, Weak};
+ use alloc::vec::Vec;
++use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use foundation::boot::BootFdt;
+ use foundation::console;
+ use foundation::irq::{enable_irq, request_irq};
+@@ -152,11 +153,82 @@
+     });
+     let Ok((signal, pgrp, readers)) = done else { return };
+     if let Some(signo) = signal {
++        if key == 0x1a || key == 0x1c {
++            KEY_GROUP.store(u64::from(pgrp), Relaxed);
++            KEY_WAKES.store(0, Relaxed);
++            KEY_AT.store(crate::time::tick_common::jiffies(), Relaxed);
++        }
+         signal_front_group(pgrp, signo);
+     }
+     wake_all(readers);
+ }
+ 
++/// Experiment 15: the tick of the last Ctrl-Z or Ctrl-\, or 0 once a program has
++/// written something; the group that got its signal; and what each member did
++/// with it, a digit for each: 1 nothing, 2 woken, 3 killed, 4 continued.
++static KEY_AT: AtomicU64 = AtomicU64::new(0);
++static KEY_GROUP: AtomicU64 = AtomicU64::new(0);
++pub static KEY_WAKES: AtomicU64 = AtomicU64::new(0);
++
++/// Experiment 15, from the tick: if no program has written anything for 20 s
++/// after such a key, prints what every process does, and panics.
++pub fn hang_watch() {
++    use crate::kernel::pid::TASKLIST;
++    use crate::kernel::sched::core::{is_idle, need_resched, times_queued};
++    let at = KEY_AT.load(Relaxed);
++    if at == 0 || crate::time::tick_common::jiffies() < at + 20 * klib::time::HZ {
++        return;
++    }
++    KEY_AT.store(0, Relaxed);
++    crate::pr_emerg!(
++        "\nexperiment 15: quiet for 20 s: key for group {}, wakes {}; PID {} runs, idle {}, locks {}, resched {}",
++        KEY_GROUP.load(Relaxed),
++        KEY_WAKES.load(Relaxed),
++        current().pid,
++        is_idle(0),
++        foundation::sync::locks_held(),
++        need_resched()
++    );
++    match TTY.try_lock() {
++        None => crate::pr_emerg!("TTY is locked"),
++        Some(tty) => {
++            if let Some(tty) = tty.as_ref() {
++                let (lflag, readers) = (tty.ldisc.termios().lflag, tty.read_wait.len());
++                crate::pr_emerg!("tty: session {:?}, front {}, lflag {:x}, readers {}", tty.session, tty.pgrp, lflag, readers);
++            };
++        }
++    }
++    let Some(tree) = TASKLIST.try_lock() else { panic!("experiment 15: TASKLIST is locked") };
++    let mut from = 0;
++    while let Some((pid, t)) = tree.next_from(from) {
++        from = pid + 1;
++        let [pending, blocked, ignored, caught] = t.signal.try_lock().map_or([u64::MAX; 4], |s| s.brief());
++        let stopped = t.signal.try_lock().and_then(|s| s.stopped());
++        let borrows = t.vfork_parent.try_lock().is_some_and(|p| p.is_some());
++        crate::pr_emerg!(
++            "PID {} {}: {:?}, queued {}, ended {:x?}, parent {:?}, group {:?}, call {}, vfork child {}",
++            pid,
++            t.comm(),
++            t.state(),
++            times_queued(t),
++            tree.zombie_status(pid),
++            tree.parent(pid),
++            tree.pgid(pid),
++            t.woken.load(Relaxed),
++            borrows
++        );
++        crate::pr_emerg!(
++            "    stopped {:?}, pending {:x}, blocked {:x}, ignored {:x}, caught {:x}",
++            stopped,
++            pending,
++            blocked,
++            ignored,
++            caught
++        );
++    }
++    panic!("experiment 15: the report is complete");
++}
++
+ /// The terminal as an open file: `/dev/console`, device 5:1, or `/dev/tty`.
+ pub struct ConsoleFile;
+ 
+@@ -219,6 +291,7 @@
+     /// be one step: if the front group changes in between, this one chunk comes
+     /// through.
+     fn write(&self, _: &File, from: &Source<'_>, count: usize) -> Result<usize, i64> {
++        KEY_AT.store(0, Relaxed);
+         let mut chunk = [0u8; CHUNK];
+         let mut done = 0;
+         while done < count {
+--- a/kernel/src/kernel/signal.rs
++++ b/kernel/src/kernel/signal.rs
+@@ -104,7 +104,13 @@
+     // the drop of this one frees nothing.
+     let Some(t) = tree.get(pid).cloned() else { return };
+     let send = if to_group { SignalState::send_to_group } else { SignalState::send };
+-    match send_to_task(&t, info, send) {
++    let wake = send_to_task(&t, info, send);
++    if to_group {
++        use core::sync::atomic::Ordering::Relaxed;
++        let wakes = &crate::drivers::tty::tty_io::KEY_WAKES;
++        wakes.store(wakes.load(Relaxed).wrapping_mul(10).wrapping_add(wake as u64 + 1), Relaxed);
++    }
++    match wake {
+         Wake::No => {}
+         Wake::Sleeper => {
+             wake_up_process(&t);
+--- a/kernel/src/kernel/syscall.rs
++++ b/kernel/src/kernel/syscall.rs
+@@ -73,7 +73,11 @@
+         gate::after_syscall(nr, &args, result);
+         return result;
+     }
+-    do_syscall(nr, args)
++    // Experiment 15: the call that a task is in, plus 1000, or its last one.
++    crate::kernel::sched::core::current().woken.store(nr.wrapping_add(1000), Relaxed);
++    let result = do_syscall(nr, args);
++    crate::kernel::sched::core::current().woken.store(nr, Relaxed);
++    result
+ }
+ 
+ fn do_syscall(nr: u64, args: [u64; 6]) -> i64 {
+--- a/kernel/src/time/tick_common.rs
++++ b/kernel/src/time/tick_common.rs
+@@ -130,6 +130,7 @@
+         do_timer(1 + extra);
+         calc_global_load();
+         run_local_timers();
++        crate::drivers::tty::tty_io::hang_watch();
+     }
+     account_process_tick(1 + extra);
+     sched_tick();
