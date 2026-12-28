@@ -69,6 +69,7 @@ Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 - The shell of Alpine Linux's static busybox runs as PID 1, unchanged. `echo`, `ls`, `cat`, `grep`, `wc`, `ps`, `top`, `free`, pipes, background jobs and files in `/tmp` work. Try it with `cargo xtask run --busybox`.
 - Signals: handlers, masks, `SIGCHLD`, `SIGPIPE`, and calls that a signal interrupts and restarts. A process can stop and go on (`SIGSTOP`, `SIGCONT`), and `wait4` reports it.
 - A terminal with line and raw mode, echo and erasing. Sessions and process groups: Ctrl-C, Ctrl-\ and Ctrl-Z reach only the group in front. A program in the background that reads stops until it is in front again. `/dev/tty` is the terminal of a program's own session.
+- A child of `vfork` that is stopped before its exec keeps its parent waiting, as in Linux. So a Ctrl-Z right when a shell starts a program can hang that shell.
 - `mmap`, `munmap` and `brk` for private memory, `vfork`, position-independent programs, and FP/SIMD registers for programs. The kernel keeps a small memory reserve: a program that uses up all the rest is killed alone.
 
 **Several CPUs (M7)**

@@ -156,16 +156,20 @@ const JOBS_SCRIPT: &[Step] = &[
     wait("^Z"),
     Step { wait: "~ # ", send: b"echo \"z=$?\"\r" },
     wait("z=0"),
-    // The jobs of a second shell have a parent that can.
+    // The jobs of a second shell have a parent that can. This job starts no
+    // program: a shell uses `vfork` for that, and a Ctrl-Z between the `vfork`
+    // and the exec stops only the child. The shell then waits for it and never
+    // stops, in Linux too.
     Step { wait: "~ # ", send: b"sh\r" },
-    Step { wait: "~ # ", send: b"sh -c 'trap \"echo wo\"\"ken\" CONT; echo up\"\"2; while :; do sleep 1; done'\r" },
+    Step { wait: "~ # ", send: b"sh -c 'trap \"echo wo\"\"ken\" CONT; echo up\"\"2; while :; do :; done'\r" },
     Step { wait: "up2", send: b"\x1a" },
     wait("Stopped"),
     Step { wait: "~ # ", send: b"jobs\r" },
     wait("Stopped"),
-    Step { wait: "~ # ", send: b"bg\r" },
-    // The program says it up to a second later, after the shell's prompt.
-    Step { wait: "woken", send: b"jobs\r" },
+    // The `sleep` gives the job the time to say it before the next prompt.
+    Step { wait: "~ # ", send: b"bg; sleep 1\r" },
+    wait("woken"),
+    Step { wait: "~ # ", send: b"jobs\r" },
     wait("Running"),
     Step { wait: "~ # ", send: b"fg\r" },
     // Only now it is surely in front.
