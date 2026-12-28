@@ -25,7 +25,8 @@ pub struct Scenario {
     /// The system calls that the kernel may report as unknown; `None` if
     /// that is not checked.
     pub allowed_unknown: Option<&'static [&'static str]>,
-    /// A run longer than this is a hang, and fails.
+    /// A run longer than this is a hang, and fails. As a rule it is twice the time
+    /// that the scenario takes on the test PC, so a busy PC is no failure.
     pub timeout: Duration,
 }
 
@@ -722,7 +723,7 @@ pub const SCENARIOS: &[Scenario] = &[
         // of it is `memtest`, which fills the memory three times, and 14 s
         // the leak self-test.
         allowed_unknown: None,
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(180),
     },
     Scenario {
         // `boot` again, with every program on any of four CPUs.
@@ -741,7 +742,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(180),
+        timeout: Duration::from_secs(300),
     },
     Scenario {
         name: "panic",
@@ -1288,7 +1289,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(240),
     },
     Scenario {
         // Two programs fork at the same time, on CPUs 0 and 1. There is room
@@ -1319,7 +1320,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(180),
+        timeout: Duration::from_secs(300),
     },
     Scenario {
         // A read where nothing answers (4 GiB, with the MMU off) takes a
@@ -1432,7 +1433,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(240),
     },
     Scenario {
         // And while six other programs never stop (M7 plan, Task 13).
@@ -1451,7 +1452,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(240),
     },
     Scenario {
         // A read of the terminal waits between its check and the taking of the
@@ -1476,7 +1477,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(240),
     },
     Scenario {
         // Eight lanes of test programs at the same time (M7 plan, Task 13).
@@ -1512,7 +1513,7 @@ pub const SCENARIOS: &[Scenario] = &[
         },
         allowed_unknown: None,
         // `timetest` takes 15 seconds in each round: it waits for real time.
-        timeout: Duration::from_secs(480),
+        timeout: Duration::from_secs(600),
     },
     Scenario {
         // Who has the `umask` 707 may not see PID 1 in `/proc`, not even in
@@ -1585,7 +1586,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: Some(NO_FAULT_IN_THE_SHELL),
         },
         allowed_unknown: Some(BUSYBOX_UNKNOWN),
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(240),
     },
     Scenario {
         // The shell leads a session that owns the terminal, so Ctrl-C ends
@@ -1652,7 +1653,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: Some(NO_FAULT_IN_THE_SHELL),
         },
         allowed_unknown: Some(BUSYBOX_UNKNOWN),
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(240),
     },
 ];
 

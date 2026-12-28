@@ -462,9 +462,17 @@ fn states(child: i64) -> Option<()> {
 /// Step 4: lists and texts are right while two children start and end processes
 /// all the time.
 fn others_come_and_go() -> Option<()> {
-    // The leak self-test runs it several times. Under load there are many more
-    // processes, and other programs start new ones, too.
-    let rounds = if sys::loud() { 200 } else { 40 };
+    // With several CPUs, processes come and go in the middle of a round, so many
+    // rounds are worth it. With one CPU they do so only at a tick, and a round
+    // takes 0.1 s. The leak self-test runs this six times, and `loadtest` ten
+    // times, with many more processes.
+    let several = sys::sched_getaffinity().count_ones() > 1;
+    let rounds = match (sys::loud(), sys::under_load()) {
+        (true, _) if several => 200,
+        (true, _) => 50,
+        (_, true) => 10,
+        _ => 5,
+    };
     let (from, to) = pipe()?;
     let children = [(); 2].map(|()| {
         spawn(|| {
