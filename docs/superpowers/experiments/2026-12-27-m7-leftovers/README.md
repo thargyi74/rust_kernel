@@ -19,3 +19,9 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 2 | `11-no-second-check` | A read checks this only before its first sleep | `cargo xtask scenario tty` fails: `ttytest: FAIL step 13`. The program that fell behind gets the line, or it never stops |
 | 3 | `12-old-text` | An open file of `/proc` asks for its process only when it makes a text, and not when it has one | `cargo xtask scenario boot` fails: `proctest: FAIL step 5`, in the leak self-test, which then panics |
 | 3 | `13-open-file-keeps-its-rights` | An open file of `/proc` does not ask whether the reader may see the process | `cargo xtask scenario proc-hidden` fails: `proctest: FAIL hidden step 3`. `boot` passes: there everybody may see all |
+
+One more patch breaks nothing and only watches. It is for commit `4be75ee`, where `busybox-ctrl-c` hung once after a Ctrl-Z; later commits have another script.
+
+| Patch | What it shows | What must happen |
+|---|---|---|
+| `14-say-when-a-vfork-child-stops` | A line `experiment 14` when a program is about to stop before its exec, while its `vfork` parent waits for it | `cargo xtask scenario busybox-ctrl-c --times 40` on `4be75ee`: a run hangs if, and only if, its log has this line. A hang without the line has another cause |
