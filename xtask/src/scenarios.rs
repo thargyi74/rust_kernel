@@ -121,6 +121,20 @@ const BUSYBOX_SCRIPT: &[Step] = &[
     Step { wait: "~ # ", send: b"umask; (umask 77; sh -c umask)\r" },
     wait("0022"),
     wait("0077"),
+    // What reads `/proc`. A kernel thread has no arguments, so `ps` shows its
+    // name in brackets.
+    Step { wait: "~ # ", send: b"ps\r" },
+    wait("COMMAND"),
+    wait("[ttyd]"),
+    Step { wait: "~ # ", send: b"top -b -n 1 | head -n 5\r" },
+    wait("Mem:"),
+    wait("CPU:"),
+    wait("Load average:"),
+    Step { wait: "~ # ", send: b"free\r" },
+    wait("Mem:"),
+    wait("Swap:"),
+    Step { wait: "~ # ", send: b"uptime\r" },
+    wait("load average:"),
     Step { wait: "~ # ", send: b"cd /e''tc; pwd; /bin/busybox uname -m\r" },
     wait("/etc"),
     wait("aarch64"),
@@ -1691,7 +1705,7 @@ mod tests {
     fn busybox_answers_are_not_in_the_typing() {
         let first = [
             "hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "2026/01/02", "made", "gone", "0022", "0077",
-            "aarch64", "slept", "w=0",
+            "COMMAND", "[ttyd]", "Mem:", "CPU:", "Load average:", "Swap:", "load average:", "aarch64", "slept", "w=0",
         ];
         let second = ["linked", "half^C", "st=130", "go", "^\\", "st=131", "p=0"];
         let busy = ["spin-ready", "^C", "st=130"];

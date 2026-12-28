@@ -66,7 +66,7 @@ Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 - Pipes hold 8 KiB. They block, or return `-EAGAIN` with `O_NONBLOCK`, and a write of up to 4096 bytes is atomic.
 
 **Busybox (M6)**
-- The shell of Alpine Linux's static busybox runs as PID 1, unchanged. `echo`, `ls`, `cat`, `grep`, `wc`, pipes, background jobs and files in `/tmp` work. Try it with `cargo xtask run --busybox`.
+- The shell of Alpine Linux's static busybox runs as PID 1, unchanged. `echo`, `ls`, `cat`, `grep`, `wc`, `ps`, `top`, `free`, pipes, background jobs and files in `/tmp` work. Try it with `cargo xtask run --busybox`.
 - Signals: handlers, masks, `SIGCHLD`, `SIGPIPE`, and calls that a signal interrupts and restarts. A process can stop and go on (`SIGSTOP`, `SIGCONT`), and `wait4` reports it.
 - A terminal with line and raw mode, echo and erasing. Sessions and process groups: Ctrl-C, Ctrl-\ and Ctrl-Z reach only the group in front. A program in the background that reads stops until it is in front again. `/dev/tty` is the terminal of a program's own session.
 - `mmap`, `munmap` and `brk` for private memory, `vfork`, position-independent programs, and FP/SIMD registers for programs. The kernel keeps a small memory reserve: a program that uses up all the rest is killed alone.
@@ -384,7 +384,7 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 - `rdinit`: the boot command line `rdinit=` chooses the first program and its arguments.
 - `no-rtc`: the kernel finds no clock chip. It must boot all the same, and the time of day starts in 1970.
 - `tty`: `ttytest` runs as PID 1, and the test types its answers: lines and their editing, raw mode, `ppoll`, Ctrl-C and Ctrl-Z, and programs in the background that use the terminal.
-- `busybox`: M6's exit test. The shell of Alpine's busybox is PID 1. The test types commands, among them `echo`, `ls /` and `cat`, and checks what they print.
+- `busybox`: M6's exit test. The shell of Alpine's busybox is PID 1. The test types commands, among them `echo`, `ls /`, `cat`, `ps`, `top` and `free`, and checks what they print.
 - `busybox-ctrl-c`: the same shell in a session of its own. Ctrl-C and Ctrl-\\ must end the program that runs, and not the shell. Ctrl-Z must stop it, and `jobs`, `bg` and `fg` must work.
 
 The user programs are ELF files built into the kernel (`user/src/bin`):
