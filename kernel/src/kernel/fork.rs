@@ -38,12 +38,12 @@ const CHILD_PAGES: usize = (THREAD_SIZE / PAGE_SIZE) as usize + TASK_PAGES + 1;
 /// `clone(flags, newsp, ...)`, which is only `fork` (`flags` is `SIGCHLD`,
 /// and `newsp` 0) or `vfork` (`flags` is [`VFORK`]); anything else is
 /// `-EINVAL`. The child gets a new PID, a copy of the caller's user
-/// registers and fd table, and the caller's name, working directory and
-/// `umask`; it returns 0 from the call, and the caller gets the child's PID.
-/// `-ENOMEM` if kernel stacks run out, or if only the kernel's memory reserve is left; then nothing of
-/// the child is left but its unused PID. The same is true if a signal comes
-/// meanwhile that the caller does not block, but then the call starts again
-/// after it.
+/// registers and fd table, and the caller's name, arguments, working
+/// directory and `umask`; it returns 0 from the call, and the caller gets the
+/// child's PID. `-ENOMEM` if kernel stacks run out, or if only the kernel's
+/// memory reserve is left; then nothing of the child is left but its unused PID.
+/// The same is true if a signal comes meanwhile that the caller does not block,
+/// but then the call starts again after it.
 ///
 /// `fork` copies the address space. `vfork` shares it, puts the child's
 /// stack at `newsp` (if it is not 0), and returns in the parent only once
@@ -74,6 +74,8 @@ pub fn sys_clone(flags: u64, newsp: u64) -> i64 {
     let Some(thread) = foundation::task::fork_thread(newsp) else { return -ENOMEM };
     let child = Arc::new(Task::new(pid, thread, "", me.allowed()));
     child.set_comm(me.comm().as_bytes());
+    let cmdline = me.cmdline.lock().clone();
+    *child.cmdline.lock() = cmdline;
     *child.mm.lock() = mm;
     // `copy_files` (`fork.c:1669`).
     let files = dup_fd(&me);

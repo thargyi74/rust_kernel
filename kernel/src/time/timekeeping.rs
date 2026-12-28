@@ -41,6 +41,11 @@ pub fn ktime_get() -> u64 {
     sched_clock()
 }
 
+/// The time of day at the boot, in seconds since 1970 (`getboottime64`).
+pub fn boot_time() -> u64 {
+    REALTIME_OFFSET.load(Relaxed) / NSEC_PER_SEC as u64
+}
+
 /// The time since the boot at which the time of day is `ns`; 0 if that was
 /// before the boot.
 pub fn real_to_monotonic(ns: u64) -> u64 {

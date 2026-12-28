@@ -1,0 +1,13 @@
+--- a/kernel/src/fs/proc/files.rs
++++ b/kernel/src/fs/proc/files.rs
+@@ -165,7 +165,9 @@
+         let InodeKind::Proc(ProcNode::File(file)) = &self.inode.kind else { return Err(-EINVAL) };
+         // In every read, also if there is a text already: it tells about a process
+         // that may be gone, or that this reader may not see.
+-        file.check()?;
++        if self.text.lock().is_none() {
++            file.check()?;
++        }
+         if count == 0 {
+             return Ok(0);
+         }

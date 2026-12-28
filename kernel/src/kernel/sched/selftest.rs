@@ -223,9 +223,9 @@ impl Live {
 }
 
 /// From PID 1 (M4 plan, Review Focus 4; M5 plan, Decision 12; M6 plan,
-/// Task 23): runs the
-/// test programs once to warm up (some lists keep the size they once had),
-/// records the live counts, runs them `LEAK_RUNS` more times, and checks that
+/// Task 23): runs the test programs once to warm up (some lists keep the size
+/// they once had), records the live counts, runs them `LEAK_RUNS` more times,
+/// and checks that
 /// nothing changed: fork, exec, exit and wait give back every kernel stack,
 /// page table, user page, `Task` and smaller object, and the file calls every
 /// open file, pipe, scratch file and directory. So do `vfork`, `munmap`,
@@ -241,7 +241,7 @@ pub fn leak_selftest() {
         panic!("leak self-test: before {LEAK_RUNS} runs {before:?}, after them {after:?}");
     }
     pr_info!(
-        "rust_kernel: leak self-test OK ({} runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest, sigtest and smptest; pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged): {} pages free",
+        "rust_kernel: leak self-test OK ({} runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest, sigtest, proctest and smptest; pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged): {} pages free",
         LEAK_RUNS,
         nr_free_pages()
     );
@@ -251,7 +251,7 @@ pub fn leak_selftest() {
 /// that `forktest`, `vforksmp` and `sigtest` leave to `init` until none is
 /// left.
 fn leak_run() {
-    const PROGRAMS: [(&[u8], &[&[u8]]); 8] = [
+    const PROGRAMS: [(&[u8], &[&[u8]]); 9] = [
         (b"/forktest", &[b"forktest", b"quiet"]),
         (b"/fstest", &[b"fstest", b"quiet"]),
         (b"/pipetest", &[b"pipetest", b"quiet"]),
@@ -259,6 +259,7 @@ fn leak_run() {
         (b"/vforksmp", &[b"vforksmp", b"quiet"]),
         (b"/memtest", &[b"memtest", b"quiet"]),
         (b"/sigtest", &[b"sigtest", b"quiet"]),
+        (b"/proctest", &[b"proctest", b"quiet"]),
         // The last one: it ends on another CPU, which may still be busy with
         // that when PID 1 has reaped it. So `settled` must wait.
         (b"/smptest", &[b"smptest", b"quiet"]),

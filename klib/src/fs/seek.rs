@@ -14,7 +14,8 @@ pub enum Seek {
     No,
     /// Nothing either, but the call works: `/dev/null`.
     Null,
-    /// A place in a list, which has no size: a directory.
+    /// A place in something that has no size yet: a directory, or a text of
+    /// `/proc`.
     Listing,
     /// A byte of a file that has `size` of them.
     Bytes { size: u64 },

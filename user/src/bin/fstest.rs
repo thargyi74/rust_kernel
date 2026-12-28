@@ -407,8 +407,9 @@ fn file_information() -> Result<(), u8> {
     check(console.mode == 0o020_600 && console.rdev == 0x501, 18)?;
     let tmp = stat(b"/tmp\0").map_err(|_| 18)?;
     check(tmp.mode == 0o041_777 && tmp.nlink == 2, 18)?;
-    // `/`, its `.`, and the `..` of `/dev`, `/etc` and `/tmp`; and of `/bin`.
-    let links = 5 + u32::from(has_bin());
+    // `/`, its `.`, and the `..` of `/dev`, `/etc`, `/tmp` and `/proc`; and of
+    // `/bin`.
+    let links = 6 + u32::from(has_bin());
     check(stat(b"/\0").is_ok_and(|root| root.mode == 0o040_755 && root.nlink == links), 18)?;
     let flags = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
     check(sys::fstatat(AT_FDCWD, MESSAGE, flags) == Ok(message), 18)?;
@@ -444,16 +445,17 @@ fn has_bin() -> bool {
 }
 
 /// Where `bin` is in `ROOT_NAMES`.
-const BIN: usize = 26;
+const BIN: usize = 27;
 
-/// What `/` holds (`xtask/src/initramfs.rs`), after `.` and `..`. The last one
-/// is there only in the image with busybox.
+/// What `/` holds (`xtask/src/initramfs.rs`), after `.` and `..`. The kernel adds
+/// `proc`. The last one is there only in the image with busybox.
 const ROOT_NAMES: [&[u8]; BIN + 1] = [
     b".",
     b"..",
     b"dev",
     b"etc",
     b"tmp",
+    b"proc",
     b"init",
     b"hello",
     b"fault",
@@ -478,38 +480,14 @@ const ROOT_NAMES: [&[u8]; BIN + 1] = [
     b"bin",
 ];
 
-/// One record of `getdents64`.
-struct Entry<'a> {
-    ino: u64,
-    kind: u8,
-    name: &'a [u8],
-}
-
-/// The record at the front of `buf`, and the bytes after it. `None` if it is
-/// not a well-formed one.
-fn split_entry(buf: &[u8]) -> Option<(Entry<'_>, &[u8])> {
-    let (ino, _) = buf.split_first_chunk::<8>()?;
-    let len = usize::from(u16::from_le_bytes([*buf.get(16)?, *buf.get(17)?]));
-    if len % 8 != 0 || len < 24 || len > buf.len() {
-        return None;
-    }
-    let name = &buf[19..len];
-    let end = name.iter().position(|&b| b == 0)?;
-    // Zeros up to the end: no kernel bytes in the padding.
-    if name[end..].iter().any(|&b| b != 0) {
-        return None;
-    }
-    Some((Entry { ino: u64::from_le_bytes(*ino), kind: buf[18], name: &name[..end] }, &buf[len..]))
-}
-
 /// Reads the next entry of the directory `fd` into `buf`, which has room for
 /// just one short name; `None` at the end, or if something is wrong.
-fn next_entry(fd: u32, buf: &mut [u8; 24]) -> Option<Entry<'_>> {
+fn next_entry(fd: u32, buf: &mut [u8; 24]) -> Option<sys::Entry<'_>> {
     let n = sys::getdents64(fd, buf);
     if n <= 0 {
         return None;
     }
-    split_entry(&buf[..n as usize]).map(|(entry, _)| entry)
+    sys::split_entry(&buf[..n as usize]).map(|(entry, _)| entry)
 }
 
 /// Steps 20 and 21. They end with only fds 0-2 open and nothing in `/tmp`.
@@ -526,14 +504,14 @@ fn directory_lists() -> Result<(), u8> {
         }
         let mut rest = &buf[..n as usize];
         while !rest.is_empty() {
-            let (entry, after) = split_entry(rest).ok_or(20)?;
+            let (entry, after) = sys::split_entry(rest).ok_or(20)?;
             rest = after;
             let i = ROOT_NAMES.iter().position(|&name| name == entry.name).ok_or(20)?;
             check(!seen[i], 20)?;
             seen[i] = true;
-            // The first five and `bin` are directories (`DT_DIR`), the others
+            // The first six and `bin` are directories (`DT_DIR`), the others
             // files (`DT_REG`). The root is its own parent.
-            check(entry.kind == if i < 5 || i == BIN { 4 } else { 8 }, 20)?;
+            check(entry.kind == if i < 6 || i == BIN { 4 } else { 8 }, 20)?;
             check((entry.ino == root.ino) == (i < 2), 20)?;
         }
     }
@@ -695,7 +673,7 @@ fn links_and_null() -> Result<(), u8> {
     let mut rest = &buf[..n as usize];
     let mut names = 0;
     while !rest.is_empty() {
-        let (entry, after) = split_entry(rest).ok_or(26)?;
+        let (entry, after) = sys::split_entry(rest).ok_or(26)?;
         rest = after;
         let linked = entry.name == b"link-a" || entry.name == b"link-b";
         check(linked == (entry.ino == link.ino), 26)?;

@@ -22,6 +22,7 @@ use core::ops::Range;
 use foundation::sync::SpinLock;
 use foundation::task::start_thread;
 use foundation::uaccess::{UserPtr, get_user_u64, strncpy_from_user};
+use klib::fs::proc::cmdline;
 use klib::uapi::errno::{E2BIG, EACCES, EFAULT};
 use klib::uapi::fcntl::AT_FDCWD;
 
@@ -68,10 +69,11 @@ pub fn kernel_execve(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), 
 /// whole: an error leaves the task as it was. Then the point of no return
 /// (`begin_new_exec`): the new space is loaded and replaces the old one,
 /// which is freed; the close-on-exec fds are closed; the task takes the
-/// file's name; and its user frame is set to start the program
-/// (`start_thread`).
+/// file's name and the arguments; and its user frame is set to start the
+/// program (`start_thread`).
 fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<(), i64> {
     let (mm, entry, sp) = load_elf_binary(file, path, argv, envp)?;
+    let args: Arc<[u8]> = cmdline(argv).into();
     let mm = Arc::new(SpinLock::new(mm));
     let me = current();
     let old = {
@@ -103,6 +105,8 @@ fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -
     me.signal.lock().exec();
     *me.restart.lock() = RestartBlock::Nothing;
     me.set_comm(kbasename(path));
+    let old = core::mem::replace(&mut *me.cmdline.lock(), args);
+    drop(old);
     drop(me);
     start_thread(entry, sp);
     Ok(())

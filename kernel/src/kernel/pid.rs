@@ -28,3 +28,9 @@ pub fn alloc_pid() -> Pid {
     *next = pid.checked_add(1).unwrap_or_else(|| panic!("alloc_pid: out of PIDs"));
     pid
 }
+
+/// The PID that was handed out last, 0 before the first one (Linux
+/// `idr_get_cursor` in `loadavg_proc_show`). So many processes there have been.
+pub fn last_pid() -> Pid {
+    *NEXT_PID.lock() - 1
+}

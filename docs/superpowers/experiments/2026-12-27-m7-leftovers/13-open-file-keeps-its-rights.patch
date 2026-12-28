@@ -1,0 +1,13 @@
+--- a/kernel/src/fs/proc/mod.rs
++++ b/kernel/src/fs/proc/mod.rs
+@@ -135,9 +135,8 @@
+ fn still(task: &Weak<Task>, pid: Pid) -> Result<Arc<Task>, i64> {
+     // Perhaps the last share of it, so it goes after the guard.
+     let t = task.upgrade().ok_or(-ESRCH)?;
+-    let me = current();
+     let same = TASKLIST.lock().holds(pid, |other| Arc::ptr_eq(other, &t));
+-    if same && may_see(&me, &t) { Ok(t) } else { Err(-ESRCH) }
++    if same { Ok(t) } else { Err(-ESRCH) }
+ }
+ 
+ /// The first process with the PID `from` or a higher one that the running task

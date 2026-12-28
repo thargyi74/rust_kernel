@@ -360,6 +360,24 @@ impl Args {
         Some(c_str(self.word(1 + i)))
     }
 
+    /// Writes `byte`, which is not 0, over each byte of `argv[i]`; nothing past
+    /// the end. Do not use a slice from [`arg`](Self::arg) for the same `i`.
+    pub fn overwrite(&self, i: usize, byte: u8) {
+        if i >= self.argc() {
+            return;
+        }
+        let mut p = self.word(1 + i) as *mut u8;
+        // SAFETY: as in `c_str`, the pointer leads to a NUL-terminated string on
+        // the stack, which is writable, and the loop ends at the NUL. Callers
+        // hold no slice of this string, so nothing aliases it.
+        unsafe {
+            while p.read_volatile() != 0 {
+                p.write_volatile(byte);
+                p = p.add(1);
+            }
+        }
+    }
+
     /// `envp[i]` without its NUL, or `None` past the end.
     pub fn env(&self, i: usize) -> Option<&'static [u8]> {
         let first = 1 + self.argc() + 1;
@@ -395,8 +413,9 @@ fn c_str(addr: u64) -> &'static [u8] {
     let mut len = 0;
     // SAFETY: `addr` is an `argv` or `envp` pointer the kernel wrote; it
     // points at a NUL-terminated string on the stack, which stays mapped
-    // and unchanged for the life of the program, so the bytes up to the NUL
-    // can be read and borrowed for `'static`.
+    // for the life of the program. Nothing changes it but `overwrite`, whose
+    // callers hold no slice of it. So the bytes up to the NUL can be read and
+    // borrowed for `'static`.
     unsafe {
         while p.add(len).read() != 0 {
             len += 1;
@@ -887,6 +906,30 @@ pub fn fstat(fd: u32) -> Result<Stat, i64> {
 /// negative errno.
 pub fn getdents64(fd: u32, buf: &mut [u8]) -> i64 {
     syscall3(NR_GETDENTS64, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// One record of `getdents64`.
+pub struct Entry<'a> {
+    pub ino: u64,
+    pub kind: u8,
+    pub name: &'a [u8],
+}
+
+/// The record at the front of `buf`, and the bytes after it. `None` if it is
+/// not a well-formed one.
+pub fn split_entry(buf: &[u8]) -> Option<(Entry<'_>, &[u8])> {
+    let (ino, _) = buf.split_first_chunk::<8>()?;
+    let len = usize::from(u16::from_le_bytes([*buf.get(16)?, *buf.get(17)?]));
+    if len % 8 != 0 || len < 24 || len > buf.len() {
+        return None;
+    }
+    let name = &buf[19..len];
+    let end = name.iter().position(|&b| b == 0)?;
+    // Zeros up to the end: no kernel bytes in the padding.
+    if name[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some((Entry { ino: u64::from_le_bytes(*ino), kind: buf[18], name: &name[..end] }, &buf[len..]))
 }
 
 /// `chdir(path)`: 0, or a negative errno. `path` ends in a NUL.

@@ -89,6 +89,7 @@ Known limits of the several CPUs:
 - Clocks: the time of day, from the machine's clock chip, the time since the boot, and the CPU time of a program. No time ever goes back when a program changes its CPU. Without a clock chip, the time of day starts in 1970.
 - `sysinfo`: the time since the boot, the load average, the memory and the number of processes. The kernel counts how long each CPU and each program runs in user mode and in the kernel.
 - Files: `lseek`, `readv`, and `sendfile`, which copies inside the kernel. A `sendfile` that waits for a full pipe never keeps another program from the file.
+- `/proc`: `stat`, `meminfo` and `loadavg`, and for each process a directory with `stat` and `cmdline`. `ps`, `top` and `free` read them. All of it is read-only. An open file there belongs to one process: when that is gone, it tells nothing more. One function decides who may see which process; until there are users, everybody may see all.
 - Directories: `mkdir` and `rmdir` in `/tmp`, at most 64 at once, and `umask`. A program can stay in a directory that is removed, but there it finds and makes nothing.
 
 **System calls**
@@ -136,7 +137,7 @@ Known limits of the several CPUs:
 | 221 | `execve` | Programs from the boot archive |
 | 260 | `wait4` | `WNOHANG`, `WUNTRACED` and `WCONTINUED` |
 
-Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `poweroff` asks for one of them, `socket`, and works without. `free`, `ps` and `top` do not work yet: they need `/proc`.
+Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `poweroff` asks for one of them, `socket`, and works without.
 
 ## What comes next
 
@@ -351,8 +352,8 @@ Use `-sha256` in place of `-sha1` if the name starts with `.SIGN.RSA256.`. The r
 
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
-`cargo xtask test` boots 36 scenarios. In each one, the machine's clock starts at 2026-01-02 03:04:05 UTC; with `cargo xtask run` it shows the real time. All have one CPU, but for `gate`, `load`, `tty-load`, `tty-race` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
-- `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `vforksmp`, `memtest`, `sigtest` and `smptest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
+`cargo xtask test` boots 37 scenarios. In each one, the machine's clock starts at 2026-01-02 03:04:05 UTC; with `cargo xtask run` it shows the real time. All have one CPU, but for `gate`, `load`, `tty-load`, `tty-race` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
+- `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `vforksmp`, `memtest`, `sigtest`, `proctest` and `smptest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
 - `boot-smp`, `tty-smp`, `busybox-smp` and `busybox-ctrl-c-smp`: the same as `boot`, `tty`, `busybox` and `busybox-ctrl-c`, but with 4 CPUs. In `boot-smp`, `smptest` really has several CPUs.
 - `panic`: it must print Linux's panic banner and power off.
 - `el2`: QEMU started at EL2; the kernel must refuse with a clear panic message.
@@ -375,9 +376,10 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 - `smp-panic-off`: CPU 1 panics while CPU 0 powers the machine off. The report must still come.
 - `gate`: `vforksmp` runs as PID 1 on two of four CPUs. After `vfork`, parent and child share their memory, and each one runs on its own CPU. A page that one of them unmaps must be gone on both CPUs (100 and 50 rounds), and a parent that is killed must not keep the old page tables in use (20 rounds). The kernel holds the processes at the right places, and counts only rounds in which every step had its place and its order.
 - `reserve-smp`: two programs with much memory `fork` at the same time on two CPUs, and there is not enough for both. The kernel must keep its memory reserve, both parents must live on, and all pages must come back.
-- `load`: `loadtest` runs as PID 1. Eight lanes run the test programs of M4 to M6 and `smptest` at the same time, ten rounds each.
+- `load`: `loadtest` runs as PID 1. Eight lanes run the test programs of M4 to M7 at the same time, ten rounds each.
 - `tty-load`: `ttytest` with six busy programs beside it.
 - `tty-race`: in this kernel, a read of the terminal waits 50 ms between its check and the taking of the line. In this time another program puts the reader into the background. The reader must not get a line that is typed afterwards.
+- `proc-hidden`: in this kernel, a program with the `umask` 707 may not see PID 1 in `/proc`. It must find nothing about it, also in the files that it opened before, when it still could see it.
 - `sea`: a bus error before the MMU is on; it must die with `synchronous external abort`, as Linux's `do_sea` does.
 - `rdinit`: the boot command line `rdinit=` chooses the first program and its arguments.
 - `no-rtc`: the kernel finds no clock chip. It must boot all the same, and the time of day starts in 1970.
@@ -401,7 +403,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `vforksmp`: `vfork` on two CPUs, for the scenario `gate`. The leak self-test runs it with `quiet`. `init` does not run it.
 - `smptest`: what two programs on two CPUs must not break: pipes and files that they share, moves between CPUs, and signals. With one CPU it does nothing. `smptest measure` prints how long some things take.
 - `timetest`: the time of day, the clock numbers and the CPU time. No time may go back, on whatever CPU a program reads it. Then sleeps, also with a stop in the middle.
-- `proctest`: `sysinfo`.
+- `proctest`: `sysinfo` and `/proc`: its list, the states and times of a process, its arguments, and what an open file says when the process is gone. No file may hold an address of the kernel.
 - `loadtest`: runs the other test programs, many at the same time, for the scenario `load`. `init` does not run it.
 - `sigtest`: `kill`, signal handlers, interrupted calls, `SIGCHLD`, `SIGPIPE`, process groups and sessions, and stopping and continuing a process.
 - `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp`, `tty-load` and `tty-race`, because somebody must type.

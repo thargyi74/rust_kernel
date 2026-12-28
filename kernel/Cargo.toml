@@ -46,6 +46,8 @@ test-smp-gate = []
 test-smp-reserve = ["foundation/test-smp-reserve"]
 # A read of the terminal waits between its check and the taking of the line.
 test-tty-race = []
+# Who has the umask 707 may not see PID 1 in `/proc`.
+test-proc-hidden = []
 # The machine seems to have no clock chip.
 test-no-rtc = ["foundation/test-no-rtc"]
 test-sea = ["foundation/test-hooks"]

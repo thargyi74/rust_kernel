@@ -7,6 +7,8 @@ use crate::fs::file::{close_fd, get_unused_fd};
 use crate::fs::file_table::{File, FileOps};
 use crate::fs::inode::{FileData, Inode, InodeKind};
 use crate::fs::namei::{getname, lookup, lookup_parent, start_dir};
+use crate::fs::proc::ProcNode;
+use crate::fs::proc::files::TextFile;
 use crate::fs::ramfs::{self, DirFile, RegularFile, root};
 use crate::kernel::sched::core::current;
 use alloc::boxed::Box;
@@ -18,13 +20,20 @@ use klib::uapi::fcntl::AT_FDCWD;
 
 /// Opens `inode` (`may_open` and `do_dentry_open`, `namei.c:4231-4271`,
 /// `open.c:934-1012`). To write to a directory gives `-EISDIR`, and to a
-/// file of the archive `-EACCES`; `O_TRUNC` counts as a write.
+/// file of the archive or of `/proc` `-EACCES`; `O_TRUNC` counts as a write.
 pub fn vfs_open(inode: &Arc<Inode>, flags: &OpenFlags) -> Result<Arc<File>, i64> {
     let ops: Box<dyn FileOps> = match &inode.kind {
-        InodeKind::Dir(_) if flags.may_write() => return Err(-EISDIR),
-        InodeKind::Dir(_) => Box::new(DirFile),
-        InodeKind::File(FileData::Archive(_)) if flags.may_write() => return Err(-EACCES),
+        InodeKind::Dir(_) | InodeKind::Proc(ProcNode::Root | ProcNode::Process(..)) => {
+            if flags.may_write() {
+                return Err(-EISDIR);
+            }
+            Box::new(DirFile)
+        }
+        InodeKind::File(FileData::Archive(_)) | InodeKind::Proc(ProcNode::File(_)) if flags.may_write() => {
+            return Err(-EACCES);
+        }
         InodeKind::File(_) => Box::new(RegularFile { inode: inode.clone() }),
+        InodeKind::Proc(ProcNode::File(_)) => Box::new(TextFile::new(inode.clone())),
         // `O_TRUNC` means nothing to a device (`namei.c:4259`).
         InodeKind::CharDev { major, minor } => chrdev_open(*major, *minor)?,
     };

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The one file system: a tree in memory. Linux counterpart:
+//! The root file system: a tree in memory. Linux counterpart:
 //! `fs/ramfs/inode.c` and `fs/libfs.c`. Linux keeps the names in the dentry
 //! cache; here each directory has a map of its entries.
 //!
 //! Files come from the archive and never change, or programs create them in
 //! a writable directory (`/tmp`, and what they make below it): scratch files
 //! and directories, whose number and size are bounded.
+//!
+//! [`Ramfs`] is the whole tree, as the path walk sees it. In the directories of
+//! `/proc` it asks `fs::proc`.
 
 use crate::fs::file_table::{File, FileOps};
 use crate::fs::inode::{FileData, Inode, InodeKind};
+use crate::fs::proc;
 use crate::kernel::locking::mutex::Mutex;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -165,12 +169,16 @@ impl Tree for Ramfs {
     fn lookup(&self, dir: &Arc<Inode>, name: &[u8]) -> Option<Arc<Inode>> {
         match &dir.kind {
             InodeKind::Dir(d) => d.lookup(name),
+            InodeKind::Proc(d) => proc::lookup(d, name),
             _ => None,
         }
     }
 
     fn parent(&self, dir: &Arc<Inode>) -> Result<Option<Arc<Inode>>, i64> {
-        directory(dir)?.parent()
+        match &dir.kind {
+            InodeKind::Proc(d) => proc::parent(d),
+            _ => directory(dir)?.parent(),
+        }
     }
 }
 
@@ -308,7 +316,8 @@ impl Drop for ScratchData {
     }
 }
 
-/// The directory in `dir`; `-ENOTDIR` for any other file.
+/// The directory in `dir`; `-ENOTDIR` for any other file. For a directory of
+/// `/proc` too, so the calls that change a directory look at those first.
 fn directory(dir: &Inode) -> Result<&Directory, i64> {
     match &dir.kind {
         InodeKind::Dir(d) => Ok(d),
@@ -325,14 +334,18 @@ fn directory(dir: &Inode) -> Result<&Directory, i64> {
 /// there. Of `perm` only the read and write bits
 /// count, so a scratch file can never be executed.
 pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(Arc<Inode>, bool), i64> {
+    let existing = |inode: &Arc<Inode>| match inode {
+        _ if excl => Err(-EEXIST),
+        inode if inode.is_dir() => Err(-EISDIR),
+        inode => Ok((inode.clone(), false)),
+    };
+    if let InodeKind::Proc(d) = &dir.kind {
+        return existing(&proc::lookup(d, name).ok_or(-EACCES)?);
+    }
     let d = directory(dir)?;
     let mut children = d.children.lock();
     if let Some(d) = children.map.get(name) {
-        return match &d.inode {
-            _ if excl => Err(-EEXIST),
-            inode if inode.is_dir() => Err(-EISDIR),
-            inode => Ok((inode.clone(), false)),
-        };
+        return existing(&d.inode);
     }
     if children.dead {
         return Err(-ENOENT);
@@ -351,6 +364,9 @@ pub fn create(dir: &Arc<Inode>, name: &[u8], perm: u32, excl: bool) -> Result<(A
 /// `dir` was removed, `-EACCES` if it is not writable, and `-ENOSPC` with
 /// `SCRATCH_MAX_DIRS` already there.
 pub fn mkdir(dir: &Arc<Inode>, name: &[u8], perm: u32) -> Result<(), i64> {
+    if let InodeKind::Proc(d) = &dir.kind {
+        return Err(if proc::lookup(d, name).is_some() { -EEXIST } else { -EACCES });
+    }
     let d = directory(dir)?;
     let mut children = d.children.lock();
     if children.map.contains_key(name) {
@@ -367,11 +383,23 @@ pub fn mkdir(dir: &Arc<Inode>, name: &[u8], perm: u32) -> Result<(), i64> {
     Ok(())
 }
 
+/// For a call that would remove `name` from `dir`: nobody can in `/proc`. As in
+/// any directory that is not writable, a missing name gives `-ENOENT` and any
+/// other `-EACCES`.
+fn refuse_in_proc(dir: &Inode, name: &[u8]) -> Result<(), i64> {
+    match &dir.kind {
+        InodeKind::Proc(d) if proc::lookup(d, name).is_some() => Err(-EACCES),
+        InodeKind::Proc(_) => Err(-ENOENT),
+        _ => Ok(()),
+    }
+}
+
 /// Removes the empty directory `name` from `dir` (`vfs_rmdir` and
 /// `simple_rmdir`). A program may still be in it, but nothing can be made there
 /// any more. `-ENOENT` for a missing name, `-EACCES` in a directory that is not
 /// writable, `-ENOTDIR` for a file, and `-ENOTEMPTY` if it has entries.
 pub fn rmdir(dir: &Arc<Inode>, name: &[u8]) -> Result<(), i64> {
+    refuse_in_proc(dir, name)?;
     let d = directory(dir)?;
     let removed = {
         let mut children = d.children.lock();
@@ -400,6 +428,7 @@ pub fn rmdir(dir: &Arc<Inode>, name: &[u8]) -> Result<(), i64> {
 /// The file itself lives on while it is open. `-ENOENT` for a missing name,
 /// `-EACCES` in a directory that is not writable, `-EISDIR` for a directory.
 pub fn unlink(dir: &Arc<Inode>, name: &[u8]) -> Result<(), i64> {
+    refuse_in_proc(dir, name)?;
     let d = directory(dir)?;
     let removed = {
         let mut children = d.children.lock();

@@ -194,7 +194,7 @@ impl File {
     /// pipe may take for ever, and must not keep a writer out.
     pub fn lock_pos(&self) -> Option<MutexGuard<'_>> {
         match &self.inode.as_ref()?.kind {
-            InodeKind::File(_) | InodeKind::Dir(_) => Some(self.pos_lock.lock()),
+            InodeKind::File(_) | InodeKind::Dir(_) | InodeKind::Proc(_) => Some(self.pos_lock.lock()),
             InodeKind::CharDev { .. } => None,
         }
     }

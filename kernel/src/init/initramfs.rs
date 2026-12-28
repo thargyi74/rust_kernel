@@ -4,6 +4,7 @@
 //! borrows its bytes from the archive in the kernel image.
 
 use crate::fs::inode::{FileData, Inode, InodeKind};
+use crate::fs::proc::{self, ProcNode};
 use crate::fs::ramfs::{Directory, Ramfs, set_root};
 use crate::pr_info;
 use crate::usr::initramfs_data::INITRAMFS;
@@ -17,12 +18,14 @@ use klib::uapi::stat::{S_IFCHR, S_IFDIR, S_IFREG};
 /// files.
 const SCRATCH_DIR: &[u8] = b"tmp";
 
-/// Checks the archive, builds the tree and makes it the root file system
-/// (`do_populate_rootfs`, `initramfs.c:744-757`).
+/// Checks the archive, builds the tree with `/proc` in it, and makes it the root
+/// file system (`do_populate_rootfs`, `initramfs.c:744-757`). In Linux the first
+/// program mounts `/proc`; we have no `mount`.
 ///
 /// # Panics
 ///
-/// If the archive is bad: it is part of the kernel (`initramfs.c:723-725`).
+/// If the archive is bad: it is part of the kernel (`initramfs.c:723-725`). Also
+/// if it has a `/proc` of its own.
 pub fn populate_rootfs() {
     let nodes = validate(INITRAMFS).unwrap_or_else(|e| panic!("initramfs: {e}"));
     let dir = |parent, perm, writable| {
@@ -55,6 +58,9 @@ pub fn populate_rootfs() {
         let InodeKind::Dir(d) = &parent.kind else { panic!("initramfs: the parent is not a directory") };
         d.add(name, inode.clone());
         made.push(inode);
+    }
+    if let InodeKind::Dir(d) = &root.kind {
+        d.add(proc::NAME, ProcNode::Root.into_inode());
     }
     set_root(root);
     pr_info!("rust_kernel: rootfs: {} entries unpacked from the built-in initramfs", nodes.len());

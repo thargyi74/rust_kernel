@@ -39,7 +39,7 @@ const LANES: [&[&[u8]]; 8] = [
     &[b"/pipetest\0", b"/fptest\0", b"/smptest\0"],
     &[b"/sigtest\0"],
     &[b"/sigtest\0"],
-    &[b"/memtest\0", b"/pie\0"],
+    &[b"/memtest\0", b"/pie\0", b"/timetest\0", b"/proctest\0"],
 ];
 const CAT: &[u8] = b"/cat\0";
 

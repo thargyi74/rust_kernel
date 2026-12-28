@@ -17,3 +17,5 @@ Rules: apply a patch only in a throwaway copy on the test PC (`patch -p1 < NN-na
 | 2 | `09-sleep-starts-again` | A sleep that a stop has interrupted starts again with its whole time | `cargo xtask scenario boot` fails: `timetest: FAIL step 6` |
 | 2 | `10-check-before-the-locks` | A read checks whether the program is in front, frees both locks, and only then takes them again for the line | `cargo xtask scenario tty-race` fails: `ttytest: FAIL step 1`, because the reader gets a line that is not for it |
 | 2 | `11-no-second-check` | A read checks this only before its first sleep | `cargo xtask scenario tty` fails: `ttytest: FAIL step 13`. The program that fell behind gets the line, or it never stops |
+| 3 | `12-old-text` | An open file of `/proc` asks for its process only when it makes a text, and not when it has one | `cargo xtask scenario boot` fails: `proctest: FAIL step 5`, in the leak self-test, which then panics |
+| 3 | `13-open-file-keeps-its-rights` | An open file of `/proc` does not ask whether the reader may see the process | `cargo xtask scenario proc-hidden` fails: `proctest: FAIL hidden step 3`. `boot` passes: there everybody may see all |

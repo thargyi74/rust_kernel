@@ -112,6 +112,10 @@ pub struct Task {
     pub start_ns: u64,
     /// The name, NUL-padded (Linux `comm`).
     comm: SpinLock<[u8; TASK_COMM_LEN]>,
+    /// The arguments of the last `execve`, for `/proc/PID/cmdline`
+    /// (`klib::fs::proc::cmdline`): empty for a kernel thread and after the exit.
+    /// A `fork` shares them. A leaf lock; the old ones are dropped after the guard.
+    pub cmdline: SpinLock<Arc<[u8]>>,
     /// The user address space; `None` for a kernel thread, which runs on
     /// the kernel's own low table (Linux `mm`). Clone the `Arc` out of the
     /// slot, then lock the space. Neither lock is held across a user copy,
@@ -169,6 +173,7 @@ impl Task {
             cputime: SpinLock::new(CpuTime::default()),
             start_ns: ktime_get(),
             comm: SpinLock::new(comm_bytes(comm.as_bytes())),
+            cmdline: SpinLock::new(Arc::default()),
             mm: SpinLock::new(None),
             files: SpinLock::new(FdTable::new()),
             cwd: SpinLock::new(None),

@@ -305,7 +305,7 @@ const BOOT_PROGRAMS: &[&str] = &[
     "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
     // Five runs of each after a warm-up leave every live count as
     // it was.
-    "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest, sigtest and smptest; \
+    "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest, sigtest, proctest and smptest; \
      pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged)",
     "rust_kernel: scheduler self-test OK (sched-a ",
     // PID 1 execs /init, which runs each program as its child.
@@ -537,8 +537,20 @@ const TIMETEST: &[&str] = &[
     "] exited with code 0",
 ];
 
-/// What the kernel tells about itself (M7 leftovers plan, Task 8).
-const PROCTEST: &[&str] = &["proctest: sysinfo OK", "init: proctest[", "] exited with code 0"];
+/// What the kernel tells about itself and the programs (M7 leftovers plan,
+/// Tasks 8 and 10).
+const PROCTEST: &[&str] = &[
+    "proctest: sysinfo OK",
+    "proctest: the list of /proc, and nobody can change it OK",
+    "proctest: the times of a program, and the states R, S, T and Z OK",
+    "proctest: every file, while processes come and go OK",
+    "proctest: an open file belongs to its process OK",
+    "proctest: the arguments OK",
+    "proctest: no kernel address OK",
+    "proctest: small pieces, and the working directory OK",
+    "init: proctest[",
+    "] exited with code 0",
+];
 
 const SPIN_ONE_CPU: &[&str] = &[
     // Two spinning processes interleave under preemption, each
@@ -1467,7 +1479,7 @@ pub const SCENARIOS: &[Scenario] = &[
                 "Kernel command line: rdinit=/loadtest",
                 "smp: Brought up 1 node, 4 CPUs",
                 // No program was skipped.
-                "loadtest: 8 lanes OK (180 programs, 0 skipped, ",
+                "loadtest: 8 lanes OK (200 programs, 0 skipped, ",
                 "reboot: Power down",
             ],
             must_contain_anywhere: &[
@@ -1485,7 +1497,32 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(300),
+        // `timetest` takes 15 seconds in each round: it waits for real time.
+        timeout: Duration::from_secs(480),
+    },
+    Scenario {
+        // Who has the `umask` 707 may not see PID 1 in `/proc`, not even in
+        // files that it has opened before.
+        name: "proc-hidden",
+        features: &["test-proc-hidden"],
+        archive: Archive::Default,
+        machine: "virt",
+        cpus: 1,
+        cmdline: "rdinit=/proctest -- hidden",
+        script: &[],
+        expect: Expect {
+            must_contain: &[
+                "Kernel command line: rdinit=/proctest -- hidden",
+                "proctest: PID 1 is hidden, open files too OK",
+                "reboot: Power down",
+            ],
+            must_contain_anywhere: &[],
+            once: &[],
+            must_not_contain: &["Kernel panic", "proctest: FAIL"],
+            must_not_contain_after: None,
+        },
+        allowed_unknown: None,
+        timeout: Duration::from_secs(120),
     },
     Scenario {
         // The M6 exit test: PID 1 is the shell of a real Linux program.

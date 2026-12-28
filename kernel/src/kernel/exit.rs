@@ -74,6 +74,9 @@ pub fn do_exit(status: u32) -> ! {
         gate::exit_unloaded();
     }
     drop(mm);
+    // In Linux the arguments go with the memory.
+    let cmdline = core::mem::take(&mut *current().cmdline.lock());
+    drop(cmdline);
     // A `vfork` parent has its memory for itself again.
     mm_release(&current());
     if cfg!(feature = "test-smp-gate") {

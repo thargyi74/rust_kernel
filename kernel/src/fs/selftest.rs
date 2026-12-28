@@ -5,6 +5,7 @@
 use crate::fs::exec::open_exec;
 use crate::fs::inode::{FileData, Inode, InodeKind};
 use crate::fs::namei::lookup;
+use crate::fs::proc::ProcNode;
 use crate::fs::ramfs::root;
 use crate::pr_info;
 use alloc::sync::Arc;
@@ -60,6 +61,10 @@ pub fn path_walk_selftest() {
             _ => panic!("path walk self-test: {path} is not a directory"),
         }
     }
+    assert!(
+        matches!(find("/proc/../proc").kind, InodeKind::Proc(ProcNode::Root)),
+        "path walk self-test: /proc is not there"
+    );
     for (path, want) in [("/missing/../init", -ENOENT), ("/init/", -ENOTDIR), ("/init/../etc", -ENOTDIR)] {
         let got = lookup(&root, path.as_bytes()).err();
         assert_eq!(got, Some(want), "path walk self-test: {path}");

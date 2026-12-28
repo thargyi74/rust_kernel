@@ -163,6 +163,18 @@ pub fn loadavg(load: [u64; 3], running: u64, all: u64, last_pid: Pid) -> Vec<u8>
     format!("{one} {five} {fifteen} {running}/{all} {last_pid}\n").into_bytes()
 }
 
+/// The most bytes that `/proc/PID/cmdline` keeps.
+pub const CMDLINE_MAX: usize = 4096;
+
+/// The text of `/proc/PID/cmdline`: the arguments, each with a NUL after it, cut
+/// after [`CMDLINE_MAX`] bytes. Linux reads them from the memory of the process,
+/// which can change them (`get_mm_cmdline`, `base.c:283`). Our kernel keeps this
+/// copy from the `execve`.
+pub fn cmdline(argv: &[&[u8]]) -> Vec<u8> {
+    let bytes = argv.iter().flat_map(|arg| arg.iter().chain(b"\0"));
+    bytes.take(CMDLINE_MAX).copied().collect()
+}
+
 /// A name in `/proc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcName {
@@ -288,6 +300,18 @@ mod tests {
     fn loadavg_text() {
         assert_eq!(text(loadavg([1299, 378, 132], 1, 12, 40)), "0.63 0.18 0.06 1/12 40\n");
         assert_eq!(text(loadavg([2048, 4096, 0], 0, 3, 7)), "1.00 2.00 0.00 0/3 7\n");
+    }
+
+    #[test]
+    fn cmdline_text() {
+        assert_eq!(cmdline(&[b"ps", b"", b"-o x"]), b"ps\0\0-o x\0");
+        assert_eq!(cmdline(&[]), b"");
+        let long = [b'a'; 5000];
+        let cut = cmdline(&[b"x", &long, b"y"]);
+        assert_eq!((cut.len(), &cut[..3], cut[CMDLINE_MAX - 1]), (CMDLINE_MAX, &b"x\0a"[..], b'a'));
+        // The last NUL still fits, or just does not.
+        assert_eq!(cmdline(&[&long[..CMDLINE_MAX - 1]]).last(), Some(&0));
+        assert_eq!(cmdline(&[&long[..CMDLINE_MAX]]).last(), Some(&b'a'));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! counterpart: `struct inode` (`include/linux/fs.h:762-858`) and
 //! `fs/inode.c`, cut down: a number, a mode, a link count and the contents.
 
+use crate::fs::proc::ProcNode;
 use crate::fs::ramfs::{Directory, ScratchFile};
 use foundation::sync::SpinLock;
 use klib::uapi::stat::{S_IFDIR, S_IFMT, Stat, encode_dev};
@@ -12,13 +13,14 @@ use klib::uapi::stat::{S_IFDIR, S_IFMT, Stat, encode_dev};
 /// Decision 17). A leaf lock.
 static NEXT_INO: SpinLock<u64> = SpinLock::new(1);
 
-/// `st_dev`: the number of the one file system. Pipes have 0.
+/// `st_dev`: the numbers of the file systems. Pipes have 0.
 const RAMFS_DEV: u64 = 1;
+const PROC_DEV: u64 = 2;
 
 /// A file of any type. An `Arc<Inode>` keeps it alive: a directory entry
 /// holds one, and so does each open file.
 pub struct Inode {
-    /// The inode number: never 0, and never used twice. The root is 1.
+    /// The inode number: never 0, and never used for two files. The root is 1.
     pub ino: u64,
     /// The type bits (`S_IFMT`) and the permission bits.
     pub mode: u32,
@@ -33,6 +35,8 @@ pub enum InodeKind {
     Dir(Directory),
     File(FileData),
     CharDev { major: u32, minor: u32 },
+    /// Something in `/proc`.
+    Proc(ProcNode),
 }
 
 /// Where a regular file's bytes are.
@@ -52,6 +56,11 @@ impl Inode {
             *next += 1;
             ino
         };
+        Inode::with_ino(ino, mode, kind)
+    }
+
+    /// The same with the number `ino`, for `/proc`, which has numbers of its own.
+    pub fn with_ino(ino: u64, mode: u32, kind: InodeKind) -> Inode {
         Inode { ino, mode, links: SpinLock::new(1), kind }
     }
 
@@ -60,6 +69,7 @@ impl Inode {
     pub fn nlink(&self) -> u32 {
         match &self.kind {
             InodeKind::Dir(d) => d.nlink(),
+            InodeKind::Proc(node) => node.nlink(),
             _ => *self.links.lock(),
         }
     }
@@ -81,11 +91,13 @@ impl Inode {
             InodeKind::CharDev { major, minor } => encode_dev(*major, *minor),
             _ => 0,
         };
+        let dev = if let InodeKind::Proc(_) = self.kind { PROC_DEV } else { RAMFS_DEV };
         let (nlink, size) = (self.nlink(), self.size() as i64);
-        Stat { dev: RAMFS_DEV, ino: self.ino, mode: self.mode, nlink, rdev, size }
+        Stat { dev, ino: self.ino, mode: self.mode, nlink, rdev, size }
     }
 
-    /// How many bytes a regular file has; 0 for all others (`i_size_read`).
+    /// How many bytes a regular file has; 0 for all others (`i_size_read`), and
+    /// also in `/proc`, where nobody knows it before a read.
     pub fn size(&self) -> u64 {
         match &self.kind {
             InodeKind::File(FileData::Archive(bytes)) => bytes.len() as u64,

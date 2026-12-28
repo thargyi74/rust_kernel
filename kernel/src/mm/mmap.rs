@@ -223,6 +223,12 @@ impl AddressSpace {
         self.pt.write(va, bytes).map_err(map_errno)
     }
 
+    /// How many bytes the areas cover, and how many pages of them are in memory
+    /// (Linux `total_vm`, `get_mm_rss`). It counts the pages one by one.
+    pub fn size(&self) -> (u64, u64) {
+        (self.vmas.iter().map(|v| v.end - v.start).sum(), self.pt.mapped_pages() as u64)
+    }
+
     /// How many pages [`duplicate`](Self::duplicate) takes.
     pub fn copy_pages(&self) -> usize {
         self.pt.owned_pages()
