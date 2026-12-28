@@ -137,7 +137,7 @@ Known limits of the several CPUs:
 | 221 | `execve` | Programs from the boot archive |
 | 260 | `wait4` | `WNOHANG`, `WUNTRACED` and `WCONTINUED` |
 
-Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `poweroff` asks for one of them, `socket`, and works without.
+Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `uptime` and `poweroff` ask for one of them, `socket`, and both work without.
 
 ## What comes next
 

@@ -81,8 +81,8 @@ const fn wait(wait: &'static str) -> Step {
 }
 
 /// The calls that busybox makes and our kernel does not have (M6 plan,
-/// Decision 15): `poweroff` wants to tell a log service about the end, through
-/// a `socket`, and goes on without it.
+/// Decision 15): `uptime` and `poweroff` ask for a `socket`, and go on without
+/// it. The kernel names a call only the first time.
 const BUSYBOX_UNKNOWN: &[&str] = &["socket"];
 
 /// The scenario `busybox`. Quotes split a word in each line that is typed, so
