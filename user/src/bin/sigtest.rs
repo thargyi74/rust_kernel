@@ -200,6 +200,28 @@ fn pause() {
     }
 }
 
+/// Waits until process `pid` sleeps in a call (`S` in `/proc/PID/stat`), but not
+/// for ever. For a step that fails if the other one is late: the host may stop
+/// one of our CPUs for longer than any [`pause`].
+fn wait_until_asleep(pid: i32) {
+    let mut path = Line::new();
+    path.push(b"/proc/").num(pid as u64).push(b"/stat\0");
+    let start = sys::read_cntvct();
+    loop {
+        let mut stat = [0u8; 64];
+        let fd = sys::openat(sys::AT_FDCWD, path.bytes(), sys::O_RDONLY, 0);
+        if fd >= 0 {
+            sys::read(fd as u32, &mut stat);
+            sys::close(fd as u32);
+        }
+        // The state comes after the name, which is `sigtest`.
+        if stat.windows(3).any(|w| w == b") S") || sys::ms_since(start) > sys::patience(LONG_MS) {
+            return;
+        }
+        sys::nanosleep(0, 1_000_000, &mut [0; 2]);
+    }
+}
+
 /// Counts this handler, and returns the new count.
 fn count() -> u32 {
     let n = COUNT.load(Relaxed) + 1;
@@ -728,10 +750,10 @@ fn interrupt_me(then: impl FnOnce() -> i32) -> i32 {
         // So `handled` ends if the target does.
         sys::close(told);
         read_byte(ready);
-        pause();
+        wait_until_asleep(target);
         kill(target, SIGUSR1);
         read_byte(handled);
-        pause();
+        wait_until_asleep(target);
         then()
     });
     TOLD.store(told, Relaxed);
