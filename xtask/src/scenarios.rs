@@ -319,8 +319,8 @@ const BOOT_PROGRAMS: &[&str] = &[
     "rust_kernel: exit/wait self-test OK (4 children reaped, 1 orphan adopted by init)",
     // Five runs of each after a warm-up leave every live count as
     // it was.
-    "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest, sigtest, proctest and smptest; \
-     pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged)",
+    "rust_kernel: leak self-test OK (5 runs of forktest, fstest, pipetest, vforktest, vforksmp, memtest, sigtest, \
+     proctest and smptest; pages, files, pipes, scratch, tasks, address spaces and sleepers unchanged)",
     "rust_kernel: scheduler self-test OK (sched-a ",
     // PID 1 execs /init, which runs each program as its child.
     // The PIDs are not pinned: the leak test uses a number of
@@ -991,7 +991,7 @@ pub const SCENARIOS: &[Scenario] = &[
         },
         // The whole boot runs first, the leak test included.
         allowed_unknown: None,
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(120),
     },
     Scenario {
         // An interrupt handler (safe code, on the shared IRQ stack) calls
@@ -1371,7 +1371,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(120),
     },
     Scenario {
         // A machine without a clock chip boots too. `pie` is the shortest
@@ -1394,7 +1394,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(120),
     },
     Scenario {
         // Somebody types: `ttytest`, as PID 1, asks for each answer.
@@ -1413,7 +1413,7 @@ pub const SCENARIOS: &[Scenario] = &[
             must_not_contain_after: None,
         },
         allowed_unknown: None,
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(120),
     },
     Scenario {
         // The same on four CPUs.

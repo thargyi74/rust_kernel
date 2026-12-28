@@ -96,7 +96,7 @@ pub struct Stat<'a> {
     pub switches: u64,
     /// The time of day at the boot, in seconds since 1970.
     pub boot_time: u64,
-    /// How many processes there have been.
+    /// How many processes there have been, or a few more.
     pub forks: u64,
     /// How many tasks run or are ready to run.
     pub running: u64,

@@ -103,7 +103,8 @@ fn stat() -> Vec<u8> {
         cpus: &cpus,
         switches: nr_switches(),
         boot_time: boot_time(),
-        // Every PID was for a new process, and none is used twice.
+        // No PID is used twice. A `fork` that fails uses one up too, so this can
+        // be a little more than Linux would count.
         forks: u64::from(last_pid()),
         running: nr_running(),
     })

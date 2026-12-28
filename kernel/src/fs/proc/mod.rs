@@ -110,7 +110,7 @@ impl ProcNode {
 }
 
 /// Whether `viewer` may see `target` in `/proc`. This is the only place that
-/// decides it (Linux `has_pid_permissions`, `base.c:726-745`). Everybody may see
+/// decides it (Linux `has_pid_permissions`, `base.c:726-743`). Everybody may see
 /// everybody, until there are users (M11).
 ///
 /// In the scenario `proc-hidden`, who has the `umask` 707 may not see PID 1.

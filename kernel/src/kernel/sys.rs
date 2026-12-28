@@ -36,7 +36,7 @@ pub fn sys_uname(name: u64) -> i64 {
     if copy_to_user(UserPtr(name), &b).is_ok() { 0 } else { -EFAULT }
 }
 
-/// `sysinfo(info)` (`do_sysinfo`, `sys.c:2934-3008`): the time since the boot,
+/// `sysinfo(info)` (`do_sysinfo`, `sys.c:2934-3007`): the time since the boot,
 /// the load, the memory and the number of processes. `-EFAULT` for a bad
 /// pointer.
 pub fn sys_sysinfo(info: u64) -> i64 {

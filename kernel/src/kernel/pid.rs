@@ -30,7 +30,8 @@ pub fn alloc_pid() -> Pid {
 }
 
 /// The PID that was handed out last, 0 before the first one (Linux
-/// `idr_get_cursor` in `loadavg_proc_show`). So many processes there have been.
+/// `idr_get_cursor` in `loadavg_proc_show`). There have been at most so many
+/// processes: a `fork` that fails uses up a PID.
 pub fn last_pid() -> Pid {
     *NEXT_PID.lock() - 1
 }
