@@ -193,16 +193,17 @@ const JOBS_SCRIPT: &[Step] = &[
 ];
 
 /// The end of the scenario `busybox-ctrl-c`. A program that a signal must end has
-/// printed something before the key is typed: a key that comes earlier reaches
-/// the shell, which is still in raw mode.
+/// printed something itself before the key is typed. A key that comes earlier
+/// reaches the shell, which is still in raw mode. And busybox's shell, also one
+/// that runs a script, ignores Ctrl-\ until it starts the program.
 const CTRL_C_SCRIPT: &[Step] = &[
     Step { wait: "~ # ", send: b"cat /etc/link-a -\r" },
     Step { wait: "linked", send: b"half\x03" },
     wait("half^C"),
     Step { wait: "~ # ", send: b"echo \"st=$?\"\r" },
     wait("st=130"),
-    Step { wait: "~ # ", send: b"sh -c 'echo g\"\"o; exec sleep 100'\r" },
-    Step { wait: "go", send: b"\x1c" },
+    Step { wait: "~ # ", send: b"cat /etc/link-a -\r" },
+    Step { wait: "linked", send: b"\x1c" },
     wait("^\\"),
     Step { wait: "~ # ", send: b"echo \"st=$?\"\r" },
     wait("st=131"),
@@ -1712,7 +1713,7 @@ mod tests {
             "hello", "ls=0", "linked", "st=1", "n=1", "data", "more", "2026/01/02", "made", "gone", "0022", "0077",
             "COMMAND", "[ttyd]", "Mem:", "CPU:", "Load average:", "Swap:", "load average:", "aarch64", "slept", "w=0",
         ];
-        let second = ["linked", "half^C", "st=130", "go", "^\\", "st=131", "p=0"];
+        let second = ["linked", "half^C", "st=130", "^\\", "st=131", "p=0"];
         let busy = ["spin-ready", "^C", "st=130"];
         let jobs = [
             "up1", "^Z", "z=0", "up2", "Stopped", "woken", "Running", "f=130", "Stopped (tty input)", "Killed",
