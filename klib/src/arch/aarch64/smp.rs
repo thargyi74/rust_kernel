@@ -2,21 +2,12 @@
 //! Which CPUs the machine has, from the device tree. Linux counterpart:
 //! `of_parse_and_init_cpus` (`arch/arm64/kernel/smp.c:682-733`).
 
-use crate::cpumask::NR_CPUS;
+use crate::cpumask::{CpuList, NR_CPUS};
 use crate::fdt::{Fdt, Node};
 
 /// The bits of `MPIDR_EL1` that name a CPU (`MPIDR_HWID_BITMASK`,
 /// `asm/cputype.h:12`).
 pub const MPIDR_HWID_BITMASK: u64 = 0xff_00ff_ffff;
-
-/// The CPUs that this kernel may start, by CPU number.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct CpuList {
-    /// The hardware's name of each CPU (Linux `cpu_logical_map`). Entry 0
-    /// is the boot CPU. Entries from `len` on are 0 and mean nothing.
-    pub hwid: [u64; NR_CPUS],
-    pub len: usize,
-}
 
 /// The boot CPU as number 0, then the other usable CPUs in the order of
 /// the tree. A tree that does not list the boot CPU is not to be trusted

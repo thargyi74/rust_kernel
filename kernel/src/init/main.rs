@@ -35,10 +35,11 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use foundation::boot::{BootFdt, BootInfo};
 use foundation::mm::{boot_stack_unused, paging_init};
-use foundation::smp::{boot_cpu_init, boot_mpidr, online};
+use foundation::smp::{boot_cpu_init, hw_cpu_id, online};
 use foundation::sync::SpinLock;
 use foundation::user::{KernelHooks, set_kernel_hooks};
-use klib::arch::aarch64::smp::{CpuList, possible_cpus};
+use klib::arch::aarch64::smp::possible_cpus;
+use klib::cpumask::CpuList;
 use klib::fs::open::OpenFlags;
 use klib::mm::layout::THREAD_SIZE;
 use klib::params::{self, BootParams};
@@ -184,7 +185,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
         pr_info!("rust_kernel: ignored boot option: {}", String::from_utf8_lossy(word));
     }
     *BOOT_PARAMS.lock() = Some(params);
-    *POSSIBLE_CPUS.lock() = Some(possible_cpus(&fdt, boot_mpidr()));
+    *POSSIBLE_CPUS.lock() = Some(possible_cpus(&fdt, hw_cpu_id()));
     sched_init();
     set_kernel_hooks(&KERNEL_HOOKS);
     rest_init()

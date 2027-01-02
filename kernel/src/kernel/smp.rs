@@ -13,7 +13,7 @@ use foundation::smp::{
     CpuStart, Ipi, cancel_start, cpu_id, cpu_up, online, park_this_cpu, reschedules, send_ipi, start_state, this_cpu,
     try_set_online,
 };
-use klib::arch::aarch64::smp::CpuList;
+use klib::cpumask::CpuList;
 
 /// How long a CPU may take to come (`msecs_to_jiffies(5000)` in `__cpu_up`).
 const START_LIMIT_MS: u64 = 5000;
@@ -82,8 +82,8 @@ fn bring_up(cpu: usize, hwid: u64) -> bool {
         pr_err!("CPU{}: failed to come online", cpu);
         return false;
     }
-    let (mpidr, midr) = cpu_id(cpu);
-    pr_info!("CPU{}: Booted secondary processor {:#012x} [{:#010x}]", cpu, mpidr, midr);
+    let (hwid, model) = cpu_id(cpu);
+    pr_info!("CPU{}: Booted secondary processor {:#012x} [{:#010x}]", cpu, hwid, model);
     true
 }
 

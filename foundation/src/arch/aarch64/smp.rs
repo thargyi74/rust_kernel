@@ -5,10 +5,10 @@
 //! (`arch/arm64/kernel/head.S:361-406`). The CPU's first instructions are in
 //! `head.rs`.
 
-use super::mmu;
-use super::power::Conduit;
+use super::{mmu, power};
+use crate::mm::kernel_roots;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use klib::firmware::psci::PsciCallError;
+pub use klib::firmware::psci::PsciCallError as StartError;
 
 /// What a new CPU needs before it can use the page tables and a stack.
 /// `secondary_entry` reads it with the MMU off, straight from memory. The
@@ -44,31 +44,29 @@ unsafe extern "C" {
 
 /// Asks the firmware to start the CPU that the hardware calls `hwid`, as
 /// number `cpu`. It gets this CPU's memory settings, so both see memory in
-/// the same way, but the low page table `ttbr0`, because this CPU may have a
-/// program's. It runs `entry` on the stack that ends at `stack_top`. Returns
+/// the same way, but the kernel's own low page table, because this CPU may
+/// have a program's. It runs `entry` on the stack that ends at `stack_top`. Returns
 /// before the CPU has arrived.
 ///
 /// # Safety
 ///
 /// - No other CPU is between this call and `entry`, or may still get there.
 /// - `cpu` is a CPU number that no CPU has, and its IRQ stack is made.
-/// - `ttbr0` is the kernel's own low table.
 /// - `stack_top` is the top of a kernel stack that nothing else uses, and
 ///   that is never freed.
 pub(crate) unsafe fn start_secondary(
-    conduit: Conduit,
     cpu: usize,
     hwid: u64,
-    ttbr0: u64,
     stack_top: u64,
     entry: fn() -> !,
-) -> Result<(), PsciCallError> {
+) -> Result<(), StartError> {
+    let conduit = power::conduit().ok_or(StartError::NotSupported)?;
     let regs = mmu::registers();
     let data = &SECONDARY_DATA;
     data.sctlr.store(regs.sctlr, Relaxed);
     data.tcr.store(regs.tcr, Relaxed);
     data.mair.store(regs.mair, Relaxed);
-    data.ttbr0.store(ttbr0, Relaxed);
+    data.ttbr0.store(kernel_roots().low.as_u64(), Relaxed);
     data.ttbr1.store(regs.ttbr1, Relaxed);
     data.stack_top.store(stack_top, Relaxed);
     data.entry.store(entry as usize as u64, Relaxed);

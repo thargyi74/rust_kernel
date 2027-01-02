@@ -10,7 +10,6 @@
 
 use crate::arch::{self, irqchip};
 use crate::irq::{IrqError, enable_irq, make_irq_stack, request_irq};
-use crate::mm::kernel_roots;
 use crate::task::{Thread, set_idle};
 use crate::time;
 use alloc::sync::Arc;
@@ -19,10 +18,10 @@ use core::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
-use klib::arch::aarch64::smp::MPIDR_HWID_BITMASK;
 use klib::cpumask::CpuMask;
 pub use klib::cpumask::NR_CPUS;
-use klib::firmware::psci::PsciCallError;
+
+pub use crate::arch::StartError;
 
 /// The number of the CPU that runs this code (`smp_processor_id`): 0 is
 /// the boot CPU.
@@ -77,7 +76,7 @@ static START: PerCpu<AtomicU32> = crate::per_cpu!(AtomicU32::new(CpuStart::Offli
 /// Each CPU's name in the hardware and its kind, from the CPU itself. Written
 /// before it goes `Online`.
 static HWID: PerCpu<AtomicU64> = crate::per_cpu!(AtomicU64::new(0));
-static MIDR: PerCpu<AtomicU32> = crate::per_cpu!(AtomicU32::new(0));
+static MODEL: PerCpu<AtomicU64> = crate::per_cpu!(AtomicU64::new(0));
 
 /// Marks the boot CPU as running (Linux `boot_cpu_init`,
 /// `kernel/cpu.c:3156`). Call it first of all: a new task is put only on a
@@ -101,14 +100,14 @@ pub fn online() -> CpuMask {
 
 /// The hardware's name of the CPU that calls this. The boot CPU looks for
 /// itself in the device tree with it.
-pub fn boot_mpidr() -> u64 {
-    arch::read_mpidr() & MPIDR_HWID_BITMASK
+pub fn hw_cpu_id() -> u64 {
+    arch::hw_cpu_id()
 }
 
 /// What an online CPU has said about itself: its name in the hardware, and
-/// its `MIDR_EL1`.
-pub fn cpu_id(cpu: usize) -> (u64, u32) {
-    (HWID.of(cpu).load(Relaxed), MIDR.of(cpu).load(Relaxed))
+/// its model (`MIDR_EL1` on ARM64).
+pub fn cpu_id(cpu: usize) -> (u64, u64) {
+    (HWID.of(cpu).load(Relaxed), MODEL.of(cpu).load(Relaxed))
 }
 
 /// Why [`cpu_up`] could not start a CPU.
@@ -117,7 +116,7 @@ pub enum CpuUpError {
     /// No kernel stack was left for its IRQ stack.
     NoIrqStack,
     /// The firmware refused.
-    Psci(PsciCallError),
+    Firmware(StartError),
 }
 
 /// Starts `cpu`, which the hardware calls `hwid` (`__cpu_up` up to
@@ -148,23 +147,18 @@ pub fn cpu_up(cpu: usize, hwid: u64, idle: Arc<Thread>, entry: fn() -> !) -> Res
     // The CPU looks at this only with its MMU on. `start_secondary` has a
     // full barrier between this store and the firmware call.
     START.of(cpu).store(CpuStart::Starting.to_u32(), Release);
-    let ttbr0 = kernel_roots().low.as_u64();
-    let started = match arch::power::conduit() {
-        // SAFETY:
-        // - All other CPUs are `Offline` or `Online`: none is on its way
-        //   (checked above).
-        // - `cpu` was `Offline`, so no CPU has this number, and its IRQ
-        //   stack is there.
-        // - `ttbr0` is the kernel's own low table.
-        // - `set_idle` checked that `idle` is a fresh idle thread; nothing
-        //   else uses its stack, and `CURRENT` keeps it for good.
-        Some(conduit) => unsafe { arch::start_secondary(conduit, cpu, hwid, ttbr0, stack_top, entry) },
-        None => Err(PsciCallError::NotSupported),
-    };
+    // SAFETY:
+    // - All other CPUs are `Offline` or `Online`: none is on its way (checked
+    //   above).
+    // - `cpu` was `Offline`, so no CPU has this number, and its IRQ stack is
+    //   there.
+    // - `set_idle` checked that `idle` is a fresh idle thread; nothing else
+    //   uses its stack, and `CURRENT` keeps it for good.
+    let started = unsafe { arch::start_secondary(cpu, hwid, stack_top, entry) };
     started.map_err(|e| {
         // It should not come now. If it does, it stays out.
         cancel_start(cpu);
-        CpuUpError::Psci(e)
+        CpuUpError::Firmware(e)
     })
 }
 
@@ -172,8 +166,8 @@ pub fn cpu_up(cpu: usize, hwid: u64, idle: Arc<Thread>, entry: fn() -> !) -> Res
 /// whether it may go on. If not, the boot CPU has given it up, and the CPU
 /// must call [`park_this_cpu`].
 pub fn try_set_online() -> bool {
-    HWID.this().store(arch::read_mpidr() & MPIDR_HWID_BITMASK, Relaxed);
-    MIDR.this().store(arch::read_midr(), Relaxed);
+    HWID.this().store(arch::hw_cpu_id(), Relaxed);
+    MODEL.this().store(arch::cpu_model(), Relaxed);
     // Release: whoever sees `Online` sees all that this CPU has set up.
     // Acquire, also on failure: the decision of the boot CPU comes with what
     // it did before.

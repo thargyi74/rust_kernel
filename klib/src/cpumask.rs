@@ -9,6 +9,15 @@ use core::fmt;
 /// The most CPUs this kernel runs on.
 pub const NR_CPUS: usize = 8;
 
+/// The CPUs that this kernel may start, by CPU number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CpuList {
+    /// The hardware's name of each CPU (Linux `cpu_logical_map`). Entry 0
+    /// is the boot CPU. Entries from `len` on are 0 and mean nothing.
+    pub hwid: [u64; NR_CPUS],
+    pub len: usize,
+}
+
 /// A set of CPU numbers below [`NR_CPUS`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CpuMask(u64);

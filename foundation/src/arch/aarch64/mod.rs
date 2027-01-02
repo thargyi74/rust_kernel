@@ -23,6 +23,7 @@ mod uaccess;
 pub(crate) mod uart;
 
 use core::arch::asm;
+use klib::arch::aarch64::smp::MPIDR_HWID_BITMASK;
 
 pub(crate) use entry::{call_on_irq_stack, current_sp};
 pub(crate) use fpsimd::{fpsimd_load_state, fpsimd_save_state};
@@ -37,6 +38,7 @@ pub(crate) use paging::{
 pub(crate) use entry::{NO_SYSCALL, PtRegs};
 pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
 pub(crate) use process::{fork_thread_context, start_thread, task_pt_regs};
+pub use smp::StartError;
 pub(crate) use smp::start_secondary;
 pub(crate) use timer::{counter_rate, read_counter};
 pub(crate) use uaccess::{copy_from_user, copy_to_user};
@@ -60,21 +62,21 @@ pub fn read_id_aa64mmfr1() -> u64 {
     v
 }
 
-/// This CPU's name in the hardware, with other bits around it (Linux
-/// `read_cpuid_mpidr`, `asm/cputype.h`).
-pub(crate) fn read_mpidr() -> u64 {
+/// This CPU's name in the hardware: `MPIDR_EL1` without the other bits
+/// (Linux `read_cpuid_mpidr`, `asm/cputype.h`).
+pub(crate) fn hw_cpu_id() -> u64 {
     let v: u64;
     // SAFETY: reading an ID register has no side effects and touches no memory.
     unsafe { asm!("mrs {}, mpidr_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
+    v & MPIDR_HWID_BITMASK
 }
 
-/// What kind of CPU this is (Linux `read_cpuid_id`).
-pub(crate) fn read_midr() -> u32 {
+/// What kind of CPU this is: `MIDR_EL1` (Linux `read_cpuid_id`).
+pub(crate) fn cpu_model() -> u64 {
     let v: u64;
     // SAFETY: reading an ID register has no side effects and touches no memory.
     unsafe { asm!("mrs {}, midr_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v as u32
+    v & 0xffff_ffff
 }
 
 /// This CPU's number, from `TPIDR_EL1`: `primary_entry` put 0 there, and
