@@ -9,11 +9,16 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+// Much of what the generic code offers is used only by parts that x86-64 does
+// not have yet (M8 plan; to remove in Task 15).
+#![cfg_attr(target_arch = "x86_64", allow(dead_code))]
+
 extern crate alloc;
 
 pub mod arch;
 pub mod boot;
 pub mod console;
+mod drivers;
 pub mod irq;
 pub mod mm;
 pub mod platform;
