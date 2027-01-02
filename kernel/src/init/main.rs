@@ -170,11 +170,12 @@ pub fn start_kernel(info: BootInfo) -> ! {
     // threads, since all handlers of a CPU share its IRQ stack.
     #[cfg(feature = "test-switch-in-irq")]
     {
-        use foundation::irq::{enable_irq, raise_sgi_self, request_irq, wait_for_interrupt};
-        request_irq(14, || foundation::task::switch_to(foundation::task::current()))
+        use foundation::irq::{TEST_IRQS, enable_irq, raise_self, request_irq, wait_for_interrupt};
+        let irq = TEST_IRQS[1];
+        request_irq(irq, || foundation::task::switch_to(foundation::task::current()))
             .unwrap_or_else(|e| panic!("switch-in-irq: {e:?}"));
-        enable_irq(14).unwrap_or_else(|e| panic!("switch-in-irq: {e:?}"));
-        raise_sgi_self(14).unwrap_or_else(|e| panic!("switch-in-irq: {e:?}"));
+        enable_irq(irq).unwrap_or_else(|e| panic!("switch-in-irq: {e:?}"));
+        raise_self(irq).unwrap_or_else(|e| panic!("switch-in-irq: {e:?}"));
         wait_for_interrupt();
     }
     let params = boot_params(&fdt);

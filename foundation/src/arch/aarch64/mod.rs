@@ -4,7 +4,9 @@
 mod boot;
 mod entry;
 mod fpsimd;
+mod gic;
 mod head;
+pub(crate) mod irqchip;
 mod irqflags;
 mod mmu;
 mod paging;
@@ -20,7 +22,7 @@ use core::arch::asm;
 pub(crate) use entry::{call_on_irq_stack, current_sp};
 pub(crate) use fpsimd::{fpsimd_load_state, fpsimd_save_state};
 pub(crate) use irqflags::{
-    irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wfi,
+    irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wait_for_interrupt,
 };
 pub(crate) use mmu::{mmu_enabled, switch_ttbr0};
 pub(crate) use paging::{enable_paging, image_layout};

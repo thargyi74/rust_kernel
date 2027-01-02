@@ -8,8 +8,8 @@
 //! CPU's number there, and [`PerCpu`] is an ordinary array: no `unsafe`,
 //! and a wrong number is a panic, not a wild pointer.
 
-use crate::arch;
-use crate::irq::{IrqError, enable_irq, make_irq_stack, request_irq, send_sgi};
+use crate::arch::{self, irqchip};
+use crate::irq::{IrqError, enable_irq, make_irq_stack, request_irq};
 use crate::mm::{kernel_roots, mmu_enabled};
 use crate::power;
 use crate::task::{Thread, set_idle};
@@ -249,13 +249,14 @@ pub(crate) fn panic_on_other_cpu() -> bool {
 }
 
 /// What one CPU can tell another with an interrupt (Linux `enum
-/// ipi_msg_type`, `arch/arm64/include/asm/smp.h`). The value is the SGI.
+/// ipi_msg_type`, `arch/arm64/include/asm/smp.h`). `irqchip::ipi_irq` has the
+/// numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipi {
     /// Look at what there is to do: it wakes an idle CPU.
-    Reschedule = 0,
+    Reschedule,
     /// Stop for good.
-    Stop = 1,
+    Stop,
 }
 
 /// How many `Reschedule` interrupts each CPU has taken. Only that CPU's
@@ -270,15 +271,15 @@ pub fn reschedules(cpu: usize) -> u64 {
 /// Installs the handlers, for all CPUs, and lets the boot CPU take these
 /// interrupts (Linux `set_smp_ipi_range_percpu`, `smp.c:1161-1180`).
 pub(crate) fn init_ipis() -> Result<(), IrqError> {
-    request_irq(Ipi::Reschedule as u32, ipi_reschedule)?;
-    request_irq(Ipi::Stop as u32, ipi_stop)?;
+    request_irq(irqchip::ipi_irq(Ipi::Reschedule), ipi_reschedule)?;
+    request_irq(irqchip::ipi_irq(Ipi::Stop), ipi_stop)?;
     enable_ipis()
 }
 
 /// Lets this CPU take the interrupts of other CPUs (Linux `ipi_setup`).
 pub(crate) fn enable_ipis() -> Result<(), IrqError> {
-    enable_irq(Ipi::Reschedule as u32)?;
-    enable_irq(Ipi::Stop as u32)
+    enable_irq(irqchip::ipi_irq(Ipi::Reschedule))?;
+    enable_irq(irqchip::ipi_irq(Ipi::Stop))
 }
 
 /// Nothing to do but count: the idle loop and the way back to user mode look
@@ -299,7 +300,7 @@ fn ipi_stop() {
 /// takes no lock.
 pub fn send_ipi(cpu: usize, ipi: Ipi) {
     if start_state(cpu) == CpuStart::Online {
-        send_sgi(cpu, ipi as u8);
+        irqchip::send_ipi(cpu, ipi);
     }
 }
 

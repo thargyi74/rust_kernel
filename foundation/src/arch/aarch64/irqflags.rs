@@ -53,7 +53,7 @@ pub(crate) fn irqs_disabled() -> bool {
 }
 
 /// Waits for an interrupt (`wfi`, Linux `cpu_do_idle`).
-pub(crate) fn wfi() {
+pub(crate) fn wait_for_interrupt() {
     // SAFETY: `wfi` only waits; any interrupt it waits for is taken by the
     // vectors and returns here.
     unsafe { asm!("wfi", options(nostack, preserves_flags)) };

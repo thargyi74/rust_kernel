@@ -34,7 +34,7 @@ const fn repeat_byte(b: u8) -> u32 {
     u32::from_ne_bytes([b; 4])
 }
 
-/// A GICv2 that `irq` probed from the boot device tree and that
+/// A GICv2 that `irqchip` probed from the boot device tree and that
 /// `paging_init` mapped as Device memory at its `ioremap` addresses in
 /// `TTBR1`.
 #[derive(Clone, Copy)]
@@ -55,7 +55,7 @@ impl Gic {
 
     fn dist_read(self, off: usize) -> u32 {
         // SAFETY: `dist` is a GICv2 distributor from the boot device tree,
-        // mapped Device by `paging_init` (`irq::init` checked both), and
+        // mapped Device by `paging_init` (`irqchip::init` checked both), and
         // `reg` checked `off`. A 32-bit aligned volatile load is how the
         // GIC's registers are read; reading GICD_TYPER or GICD_ITARGETSR has
         // no side effects.
@@ -69,7 +69,7 @@ impl Gic {
 
     fn cpu_read(self, off: usize) -> u32 {
         // SAFETY: as in `dist_read`, for the CPU interface. The one read,
-        // GICC_IAR, acknowledges an interrupt; `irq::handle_irq` then ends
+        // GICC_IAR, acknowledges an interrupt; `irqchip::handle` then ends
         // it with `eoi`.
         unsafe { Self::reg(self.cpu, CPU_SIZE, off).read_volatile() }
     }
@@ -135,7 +135,7 @@ impl Gic {
     }
 
     /// Sets the enable bit of `intid` (`gic_unmask_irq`, `irq-gic.c:213-216`). The caller keeps
-    /// `intid` below `NR_IRQS`.
+    /// `intid` below `irqchip::NR_IRQS`.
     pub(crate) fn enable(self, intid: u32) {
         let (word, bit) = ((intid / 32) as usize, intid % 32);
         self.dist_write(GIC_DIST_ENABLE_SET + word * 4, 1 << bit);
@@ -144,9 +144,9 @@ impl Gic {
     /// Writes `sgir` to `GICD_SGIR`, which sends a software-generated
     /// interrupt (`gic_ipi_send_mask`, `irq-gic.c:820-848`). A CPU that takes
     /// it sees all that this one wrote before (`:842`); its half is in
-    /// `irq::handle_irq`.
+    /// `irqchip::handle`.
     pub(crate) fn send_sgi(self, sgir: u32) {
-        crate::arch::smp_wmb();
+        super::smp_wmb();
         self.dist_write(GIC_DIST_SOFTINT, sgir)
     }
 }

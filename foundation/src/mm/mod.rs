@@ -6,7 +6,8 @@
 
 use crate::boot::BootFdt;
 use crate::sync::SpinLock;
-use crate::{arch, console, irq, rtc};
+use crate::arch::{self, irqchip};
+use crate::{console, rtc};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
@@ -160,7 +161,7 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     }
     let (base, size) = console::mmio_range().ok_or(PagingError::NoConsole)?;
     let uart = PhysRange::new(PhysAddr::new(base as u64), size as u64).ok_or(PagingError::NoConsole)?;
-    let gic = irq::mmio_ranges();
+    let gic = irqchip::mmio_ranges();
     let clock = rtc::mmio_range();
     let mut devices = [uart; 4];
     let mut n_devices = 1;
@@ -201,7 +202,7 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     // before anything prints.
     console::remap(uart_va);
     if let Some((dist, cpu)) = gic_va {
-        irq::mark_mapped(dist, cpu);
+        irqchip::mark_mapped(dist, cpu);
     }
     if let Some(va) = clock_va {
         rtc::mark_mapped(va);
