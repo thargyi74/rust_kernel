@@ -4,10 +4,10 @@
 //! (`arch/arm64/mm/mmu.c`). The algorithms are in `klib::mm` and
 //! `klib::arch`.
 
-use crate::boot::BootFdt;
-use crate::sync::SpinLock;
 use crate::arch::{self, MAX_DEVICES};
 use crate::console;
+use crate::platform::Platform;
+use crate::sync::SpinLock;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
@@ -31,9 +31,9 @@ pub use kernel_pt::{kernel_translate, nr_kernel_tables};
 /// The other CPUs start much later, and only ever find it set.
 static BOOT_MEMBLOCK_MADE: AtomicBool = AtomicBool::new(false);
 
-/// The boot memblock: RAM from the boot device tree, with the kernel image,
-/// the device tree and every `/memreserve/` entry reserved (Linux: the
-/// global `memblock` after `arm64_memblock_init`).
+/// The boot memblock: the machine's RAM, with the kernel image and all that
+/// the bootloader has reserved or left there (Linux: the global `memblock`
+/// after `arm64_memblock_init`).
 ///
 /// Only `foundation` makes it, and only once. So the RAM it lists is real,
 /// and the pages it hands out belong to nobody else. That is why
@@ -45,18 +45,18 @@ static BOOT_MEMBLOCK_MADE: AtomicBool = AtomicBool::new(false);
 /// none). On a machine that has them, firmware memory would be handed out.
 pub struct BootMemblock {
     memblock: Memblock,
-    dtb: PhysRange,
+    /// See [`Platform::boot_data`].
+    boot_data: PhysRange,
 }
 
 impl BootMemblock {
-    /// Fills the memblock from the boot device tree's memory nodes and
-    /// reserves the image (from the linker), the device tree (where `fdt`
-    /// really lies) and the `/memreserve/` entries.
+    /// Fills the memblock with the RAM that `platform` knows, and reserves the
+    /// image (from the linker) and what else the platform says.
     ///
     /// # Panics
     ///
     /// On a second call: two boot memblocks would hand out the same pages.
-    pub fn new(fdt: &BootFdt) -> Result<BootMemblock, MemblockError> {
+    pub fn new(platform: &Platform) -> Result<BootMemblock, MemblockError> {
         if BOOT_MEMBLOCK_MADE.load(Relaxed) {
             panic!("BootMemblock::new called twice");
         }
@@ -65,13 +65,9 @@ impl BootMemblock {
         let Some(image) = PhysRange::from_bounds(layout.text.start(), layout.stack.end()) else {
             panic!("BootMemblock: bad image layout {:?}", layout);
         };
-        let bytes = fdt.bytes();
-        let Some(dtb) = PhysRange::new(PhysAddr::new(bytes.as_ptr() as u64), bytes.len() as u64) else {
-            panic!("BootMemblock: bad device tree range");
-        };
-        let memblock = Memblock::from_device_tree(fdt, &[image, dtb])?;
+        let memblock = platform.memblock(image)?;
         BOOT_MEMBLOCK_MADE.store(true, Relaxed);
-        Ok(BootMemblock { memblock, dtb })
+        Ok(BootMemblock { memblock, boot_data: platform.boot_data() })
     }
 }
 
@@ -141,7 +137,7 @@ pub(crate) fn kernel_roots() -> KernelRoots {
 }
 
 /// Builds the kernel page tables in pages from `memblock` and turns the
-/// MMU on (Linux: `paging_init`). Afterwards the image and the device tree
+/// MMU on (Linux: `paging_init`). Afterwards the image and the boot data
 /// work as before, at the same addresses, and all RAM is also mapped at
 /// `PAGE_OFFSET` (see `klib::mm::layout`). The console, the interrupt
 /// controller (if `irq::probe` found it) and the clock chip (if `rtc::probe`
@@ -182,14 +178,14 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
         }
     }
     let image = arch::image_layout();
-    let dtb = memblock.dtb;
+    let boot_data = memblock.boot_data;
     // SAFETY: the MMU is off (checked above) and M2 runs one CPU. The
     // memblock is the boot memblock: only `BootMemblock::new` makes one.
-    // The image layout comes from the linker, `dtb` is where the boot
-    // device tree really lies, and the devices are those that
-    // `console::init`, `irq::probe` and `rtc::probe` found in it.
+    // The image layout comes from the linker, `boot_data` is what the
+    // platform still needs, and the devices are those that `console::init`,
+    // `irq::probe` and `rtc::probe` found on it.
     let roots = unsafe {
-        arch::enable_paging(&mut memblock.memblock, &image, dtb, &devices[..n_devices], &ram[..n], &lm)
+        arch::enable_paging(&mut memblock.memblock, &image, boot_data, &devices[..n_devices], &ram[..n], &lm)
     };
     let (low, high) = roots.map_err(PagingError::Map)?;
     // The MMU is on, and the devices are only at their `ioremap` addresses:

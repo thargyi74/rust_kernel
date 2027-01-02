@@ -3,9 +3,23 @@
 //! Linux counterpart: `__primary_switched` (`arch/arm64/kernel/head.S:220`),
 //! which stores the FDT pointer and calls `start_kernel`.
 
-use crate::boot::BootInfo;
 use crate::{console, power};
+use core::ops::Range;
 use klib::fdt::{FDT_MAGIC, FDT_V17_HEADER_SIZE, MAX_FDT_SIZE};
+
+/// Facts collected here before the kernel runs. Only this file makes one, and
+/// its fields are private, so it always describes the real machine.
+#[derive(Debug)]
+pub struct BootInfo {
+    /// Physical address of the device tree, as passed by the bootloader.
+    pub(super) dtb_addr: usize,
+    /// The device tree bytes, or empty if the pointer did not look valid.
+    pub(super) dtb: &'static [u8],
+    /// Physical address range of the kernel image, including .bss and stack.
+    pub(super) image: Range<usize>,
+    /// Exception level the kernel was entered at.
+    pub(super) current_el: u8,
+}
 
 unsafe extern "C" {
     /// First byte of the image (kernel.ld).

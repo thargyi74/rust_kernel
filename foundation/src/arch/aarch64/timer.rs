@@ -13,7 +13,7 @@
 //! The asm leaves out `nomem`, so the compiler moves no load or store
 //! across a timer register access.
 
-use crate::boot::BootFdt;
+use crate::platform::Platform;
 use core::arch::asm;
 pub use klib::drivers::clocksource::arm_arch_timer::TimerError;
 use klib::drivers::clocksource::arm_arch_timer::{
@@ -23,8 +23,8 @@ use klib::drivers::clocksource::arm_arch_timer::{
 /// Finds the virtual timer's INTID in the boot device tree, checks the
 /// counter rate in `CNTFRQ_EL0` (Linux `arch_timer_of_init`), and prepares
 /// this CPU's timer as [`init_secondary`] does. Returns the INTID.
-pub(crate) fn init(fdt: &BootFdt) -> Result<u32, TimerError> {
-    let intid = virt_timer_intid(fdt)?;
+pub(crate) fn init(platform: &Platform) -> Result<u32, TimerError> {
+    let intid = virt_timer_intid(platform.fdt())?;
     if counter_rate() == 0 {
         return Err(TimerError::ZeroRate);
     }

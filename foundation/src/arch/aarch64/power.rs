@@ -4,9 +4,9 @@
 //! `get_set_conduit_method` (`drivers/firmware/psci/psci.c:287`).
 
 use super::{halt, psci};
+use crate::platform::Platform;
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-use klib::fdt::Fdt;
 
 /// How PSCI calls reach the firmware (Linux: `enum arm_smccc_conduit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub enum PowerError {
     InvalidMethod,
 }
 
-/// Messages as at psci.c:291 and :294, with pr_fmt "psci: " (:7).
+/// Messages as at psci.c:294 and :303, with pr_fmt "psci: " (:7).
 impl fmt::Display for PowerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -46,8 +46,8 @@ const SMC: u8 = 2;
 static CONDUIT: AtomicU8 = AtomicU8::new(NO_CONDUIT);
 
 /// Reads `/psci` `method` and remembers the conduit for [`power_off`].
-pub(crate) fn init(fdt: &Fdt<'_>) -> Result<(), PowerError> {
-    let psci = fdt.find_node("/psci").ok_or(PowerError::NoPsciNode)?;
+pub(crate) fn init(platform: &Platform) -> Result<(), PowerError> {
+    let psci = platform.fdt().find_node("/psci").ok_or(PowerError::NoPsciNode)?;
     psci.property("method").ok_or(PowerError::MissingMethod)?;
     let conduit = match psci.property_str("method") {
         Some("hvc") => Conduit::Hvc,

@@ -6,12 +6,12 @@
 //! (`kernel/irq/`). The interrupt controller is in `arch/<arch>/irqchip.rs`.
 
 use crate::arch::{self, irqchip};
-use crate::boot::BootFdt;
 use crate::console::Console;
 use crate::mm::MmuOn;
 use crate::mm::kstack::KernelStack;
 use crate::per_cpu;
 use crate::smp::{self, PerCpu, this_cpu};
+use crate::platform::Platform;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -88,14 +88,14 @@ static IRQ_STACK_BOTTOM: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 static IRQ_STACK_TOP: PerCpu<AtomicU64> = per_cpu!(AtomicU64::new(0));
 
 /// Finds the interrupt controller and remembers where it is, for
-/// `paging_init` to map. It takes a [`BootFdt`] because what it finds becomes
-/// raw device accesses: a made-up device tree could aim them at any memory.
+/// `paging_init` to map. It takes the [`Platform`] because what it finds becomes
+/// raw device accesses: made-up facts could aim them at any memory.
 ///
 /// # Panics
 ///
 /// After `paging_init`: then the controller would never be mapped.
-pub fn probe(fdt: &BootFdt) -> Result<(), IrqError> {
-    irqchip::probe(fdt)
+pub fn probe(platform: &Platform) -> Result<(), IrqError> {
+    irqchip::probe(platform)
 }
 
 /// Allocates the IRQ stack of `cpu` (Linux `init_irq_stacks`). It is never

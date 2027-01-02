@@ -10,6 +10,7 @@ pub(crate) mod irqchip;
 mod irqflags;
 mod mmu;
 mod paging;
+pub(crate) mod platform;
 pub(crate) mod power;
 mod process;
 mod psci;
@@ -25,6 +26,7 @@ pub(crate) mod uart;
 use core::arch::asm;
 use klib::arch::aarch64::smp::MPIDR_HWID_BITMASK;
 
+pub use boot::BootInfo;
 pub(crate) use entry::{call_on_irq_stack, current_sp};
 pub(crate) use fpsimd::{fpsimd_load_state, fpsimd_save_state};
 pub(crate) use irqflags::{
@@ -55,7 +57,7 @@ pub(crate) fn current_el() -> u8 {
 
 /// `ID_AA64MMFR1_EL1`: PAN in bits 23:20, HAFDBS (hardware access and
 /// dirty flags) in bits 3:0 (`arch/arm64/tools/sysreg`).
-pub fn read_id_aa64mmfr1() -> u64 {
+fn read_id_aa64mmfr1() -> u64 {
     let v: u64;
     // SAFETY: reading an ID register has no side effects and touches no memory.
     unsafe { asm!("mrs {}, id_aa64mmfr1_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };

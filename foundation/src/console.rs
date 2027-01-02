@@ -18,10 +18,10 @@
 //! discipline.
 
 use crate::arch::{self, uart};
-use crate::boot::BootFdt;
 use crate::irq::{irqs_disabled, local_irq_restore, local_irq_save};
 use crate::mm::MmuOn;
 use crate::smp::{has_panic_claim, panic_on_other_cpu, stop_this_cpu, this_cpu};
+use crate::platform::Platform;
 use core::fmt;
 use core::hint::spin_loop;
 use core::sync::atomic::{
@@ -148,11 +148,11 @@ fn end_line() {
     }
 }
 
-/// Finds the console's serial port and starts using it. It takes a
-/// [`BootFdt`] because what it finds becomes raw device writes: a made-up
-/// device tree could aim them at any memory.
-pub fn init(fdt: &BootFdt) -> Result<(), ConsoleError> {
-    UART_BASE.store(uart::probe(fdt)?, Relaxed);
+/// Finds the console's serial port and starts using it. It takes the
+/// [`Platform`] because what it finds becomes raw device writes: made-up
+/// facts could aim them at any memory.
+pub fn init(platform: &Platform) -> Result<(), ConsoleError> {
+    UART_BASE.store(uart::probe(platform)?, Relaxed);
     Ok(())
 }
 
@@ -187,12 +187,12 @@ pub enum RxError {
 /// Turns on the console's input, and returns the number of its interrupt. The
 /// caller installs a handler for it that calls [`rx_interrupt`]. `_mmu` shows
 /// that the UART is mapped.
-pub fn init_rx(fdt: &BootFdt, _mmu: &MmuOn) -> Result<u32, RxError> {
+pub fn init_rx(platform: &Platform, _mmu: &MmuOn) -> Result<u32, RxError> {
     let base = UART_BASE.load(Relaxed);
     if base == 0 {
         return Err(RxError::NoConsole);
     }
-    let irq = uart::rx_irq(fdt).ok_or(RxError::NoInterrupt)?;
+    let irq = uart::rx_irq(platform).ok_or(RxError::NoInterrupt)?;
     uart::enable_rx(base);
     Ok(irq)
 }

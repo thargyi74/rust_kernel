@@ -16,6 +16,7 @@ pub mod boot;
 pub mod console;
 pub mod irq;
 pub mod mm;
+pub mod platform;
 pub mod power;
 pub mod rtc;
 pub mod smp;

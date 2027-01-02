@@ -98,14 +98,8 @@ pub fn online() -> CpuMask {
     (0..NR_CPUS).filter(|&cpu| start_state(cpu) == CpuStart::Online).fold(CpuMask::EMPTY, CpuMask::with)
 }
 
-/// The hardware's name of the CPU that calls this. The boot CPU looks for
-/// itself in the device tree with it.
-pub fn hw_cpu_id() -> u64 {
-    arch::hw_cpu_id()
-}
-
 /// What an online CPU has said about itself: its name in the hardware, and
-/// its model (`MIDR_EL1` on ARM64).
+/// its model (on ARM64, `MPIDR_EL1` and `MIDR_EL1`).
 pub fn cpu_id(cpu: usize) -> (u64, u64) {
     (HWID.of(cpu).load(Relaxed), MODEL.of(cpu).load(Relaxed))
 }

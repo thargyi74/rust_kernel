@@ -22,9 +22,9 @@ use crate::kernel::softirq::{Softirq, raise};
 use crate::kernel::task::{Pid, Task, TaskState};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use foundation::boot::BootFdt;
 use foundation::console;
 use foundation::irq::{enable_irq, request_irq};
+use foundation::platform::Platform;
 use foundation::mm::MmuOn;
 use foundation::sync::SpinLock;
 use foundation::uaccess::{Dest, Source};
@@ -85,10 +85,10 @@ pub fn nr_tty_waiters() -> usize {
 /// # Panics
 ///
 /// If there is no memory, or the UART's interrupt cannot be set up.
-pub fn tty_init(fdt: &BootFdt, mmu: &MmuOn) {
+pub fn tty_init(platform: &Platform, mmu: &MmuOn) {
     let ldisc = NTty::new().unwrap_or_else(|e| panic!("tty_init: {e}"));
     *TTY.lock() = Some(Tty { ldisc, read_wait: WaitQueue::new(), session: None, pgrp: 0 });
-    let irq = console::init_rx(fdt, mmu).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
+    let irq = console::init_rx(platform, mmu).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
     request_irq(irq, uart_interrupt).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
     enable_irq(irq).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
 }

@@ -4,11 +4,11 @@
 //! (`drivers/of/fdt.c`) do. The algorithm itself is `klib::mm::memblock`;
 //! `foundation::mm::BootMemblock` fills it and seals it.
 
-use foundation::boot::BootFdt;
 use foundation::mm::BootMemblock;
+use foundation::platform::Platform;
 
-/// Builds the memblock from the boot device tree, with the kernel image and
-/// the device tree itself reserved before anything can be allocated.
-pub fn memblock_init(fdt: &BootFdt) -> BootMemblock {
-    BootMemblock::new(fdt).unwrap_or_else(|e| panic!("memblock: {:?} (no usable memory in the device tree?)", e))
+/// Builds the memblock from what the platform knows, with the kernel image and
+/// the boot data reserved before anything can be allocated.
+pub fn memblock_init(platform: &Platform) -> BootMemblock {
+    BootMemblock::new(platform).unwrap_or_else(|e| panic!("memblock: {:?} (no usable memory?)", e))
 }

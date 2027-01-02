@@ -8,19 +8,18 @@
 //! Linux's `of_console_check` / earlycon `stdout-path` handling.
 //!
 //! In every function here `base` comes from `console`, which got it from
-//! [`probe`]. `probe` took it from the boot device tree (a `BootFdt`), from a
-//! node compatible with `arm,pl011`, and checked that it is 4-byte aligned and
-//! its `reg` covers [`REGS_SIZE`] bytes; or it is where `paging_init` mapped
-//! that UART.
+//! [`probe`]. `probe` took it from the boot device tree (through a
+//! `Platform`), from a node compatible with `arm,pl011`, and checked that it is
+//! 4-byte aligned and its `reg` covers [`REGS_SIZE`] bytes; or it is where
+//! `paging_init` mapped that UART.
 
-use crate::boot::BootFdt;
+use crate::platform::Platform;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use klib::drivers::serial::pl011::{
-    UART01X_CR_UARTEN, UART01X_DR, UART01X_FR, UART01X_FR_BUSY, UART01X_FR_RXFE, UART01X_FR_TXFF, UART01X_LCRH_FEN,
+    REGS_SIZE, UART01X_CR_UARTEN, UART01X_DR, UART01X_FR, UART01X_FR_BUSY, UART01X_FR_RXFE, UART01X_FR_TXFF, UART01X_LCRH_FEN,
     UART011_CR, UART011_CR_DTR, UART011_CR_RTS, UART011_CR_RXE, UART011_CR_TXE, UART011_DR_BE, UART011_DR_FE,
-    UART011_DR_PE, UART011_ICR, UART011_IMSC, UART011_LCRH, UART011_MIS, UART011_RTIM, UART011_RXIM,
+    UART011_DR_PE, UART011_ICR, UART011_IMSC, UART011_LCRH, UART011_MIS, UART011_RTIM, UART011_RXIM, uart_intid,
 };
-use klib::drivers::serial::pl011::{REGS_SIZE, uart_intid};
 use klib::mm::addr::{PhysAddr, PhysRange};
 
 /// The UART's physical base and the size of its `reg` window, from the
@@ -44,10 +43,10 @@ pub enum ConsoleError {
 }
 
 /// Finds the console UART in the boot device tree. Returns the `base` for the
-/// other functions. It takes a [`BootFdt`] because the base becomes raw MMIO
+/// other functions. It takes the [`Platform`] because the base becomes raw MMIO
 /// writes: a made-up device tree could aim them at any memory.
-pub(crate) fn probe(fdt: &BootFdt) -> Result<usize, ConsoleError> {
-    let node = fdt.chosen_stdout().ok_or(ConsoleError::NoStdoutPath)?;
+pub(crate) fn probe(platform: &Platform) -> Result<usize, ConsoleError> {
+    let node = platform.fdt().chosen_stdout().ok_or(ConsoleError::NoStdoutPath)?;
     if !node.is_compatible("arm,pl011") {
         return Err(ConsoleError::NotPl011);
     }
@@ -71,8 +70,8 @@ pub(crate) fn mmio_range() -> Option<PhysRange> {
 }
 
 /// The INTID of the UART's interrupt, or `None` if its node names none.
-pub(crate) fn rx_irq(fdt: &BootFdt) -> Option<u32> {
-    uart_intid(&fdt.chosen_stdout()?)
+pub(crate) fn rx_irq(platform: &Platform) -> Option<u32> {
+    uart_intid(&platform.fdt().chosen_stdout()?)
 }
 
 /// The register at `base + off`, after checking that `off` is one of the

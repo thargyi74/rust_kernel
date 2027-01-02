@@ -12,7 +12,7 @@
 //! and only then used.
 
 use super::mmu_enabled;
-use crate::boot::BootFdt;
+use crate::platform::Platform;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use klib::drivers::rtc::pl031::{REGS_SIZE, RTC_DR, find_pl031};
 use klib::mm::addr::{PhysAddr, PhysRange, VirtAddr};
@@ -26,7 +26,7 @@ static PHYS: AtomicUsize = AtomicUsize::new(0);
 static VIRT: AtomicUsize = AtomicUsize::new(0);
 
 /// Finds the clock chip in the boot device tree and remembers where it is, for
-/// `paging_init` to map. It takes a [`BootFdt`] because the address becomes raw
+/// `paging_init` to map. It takes the [`Platform`] because the address becomes raw
 /// MMIO: a made-up device tree could aim it at any memory. The feature
 /// `test-no-rtc` finds nothing.
 ///
@@ -34,7 +34,7 @@ static VIRT: AtomicUsize = AtomicUsize::new(0);
 ///
 /// If the MMU is already on: `paging_init` has run, so the chip would never be
 /// mapped.
-pub(crate) fn probe(fdt: &BootFdt) {
+pub(crate) fn probe(platform: &Platform) {
     if mmu_enabled() {
         panic!("rtc::probe after paging_init: the clock chip would not be mapped");
     }
@@ -43,7 +43,7 @@ pub(crate) fn probe(fdt: &BootFdt) {
     }
     // One that `paging_init` could not map counts as none: a machine without
     // the date is better than one that does not boot.
-    if let Some(base) = find_pl031(fdt).filter(|&base| ioremap_va(PhysAddr::new(base)).is_some()) {
+    if let Some(base) = find_pl031(platform.fdt()).filter(|&base| ioremap_va(PhysAddr::new(base)).is_some()) {
         PHYS.store(base as usize, Relaxed);
     }
 }

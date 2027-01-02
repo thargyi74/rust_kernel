@@ -6,7 +6,7 @@
 //! `arch/<arch>/timer.rs`.
 
 use crate::arch;
-use crate::boot::BootFdt;
+use crate::platform::Platform;
 
 pub use crate::arch::timer::TimerError;
 
@@ -20,8 +20,8 @@ pub struct Timer {
 
 /// Finds the counter and the timer, and prepares this CPU's timer as
 /// [`init_secondary`] does.
-pub fn init(fdt: &BootFdt) -> Result<Timer, TimerError> {
-    let irq = arch::timer::init(fdt)?;
+pub fn init(platform: &Platform) -> Result<Timer, TimerError> {
+    let irq = arch::timer::init(platform)?;
     Ok(Timer { rate: arch::counter_rate(), irq })
 }
 

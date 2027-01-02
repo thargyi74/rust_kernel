@@ -4,18 +4,18 @@
 //! `arch/<arch>/rtc.rs`. A machine without one still works.
 
 use crate::arch;
-use crate::boot::BootFdt;
+use crate::platform::Platform;
 
 /// Finds the clock chip and remembers where it is, for `paging_init` to map.
-/// It takes a [`BootFdt`] because the address becomes raw MMIO: a made-up
-/// device tree could aim it at any memory. The feature `test-no-rtc` finds
+/// It takes the [`Platform`] because the address becomes raw MMIO: made-up
+/// facts could aim it at any memory. The feature `test-no-rtc` finds
 /// nothing.
 ///
 /// # Panics
 ///
 /// After `paging_init`: then the chip would never be mapped.
-pub fn probe(fdt: &BootFdt) {
-    arch::rtc::probe(fdt)
+pub fn probe(platform: &Platform) {
+    arch::rtc::probe(platform)
 }
 
 /// The time of day: the seconds since 1970. `None` if the machine has no clock

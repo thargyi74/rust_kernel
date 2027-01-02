@@ -4,13 +4,13 @@
 //! `arch/<arch>/power.rs`.
 
 use crate::arch;
-use klib::fdt::Fdt;
+use crate::platform::Platform;
 
 pub use crate::arch::power::PowerError;
 
 /// Finds out how the machine is turned off, for [`power_off`].
-pub fn init(fdt: &Fdt<'_>) -> Result<(), PowerError> {
-    arch::power::init(fdt)
+pub fn init(platform: &Platform) -> Result<(), PowerError> {
+    arch::power::init(platform)
 }
 
 /// Powers the machine off. Never returns. If [`init`] has found no way, it

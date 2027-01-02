@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Linux counterpart: `init/main.c`.
 
-use crate::drivers::firmware::psci::psci_dt_init;
 use crate::drivers::tty::tty_io::{start_ttyd, tty_init};
 use crate::kernel::entry::exit_to_user_mode_loop;
 use crate::kernel::irq::irq_selftest;
@@ -32,13 +31,12 @@ use crate::time::tick_common::{tick_selftest, time_init};
 use crate::time::timekeeping::timekeeping_init;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ops::Range;
-use foundation::boot::{BootFdt, BootInfo};
+use foundation::boot::BootInfo;
 use foundation::mm::{boot_stack_unused, paging_init};
-use foundation::smp::{boot_cpu_init, hw_cpu_id, online};
+use foundation::platform::Platform;
+use foundation::smp::{boot_cpu_init, online};
 use foundation::sync::SpinLock;
 use foundation::user::{KernelHooks, set_kernel_hooks};
-use klib::arch::aarch64::smp::possible_cpus;
 use klib::cpumask::CpuList;
 use klib::fs::open::OpenFlags;
 use klib::mm::layout::THREAD_SIZE;
@@ -68,29 +66,23 @@ static KERNEL_HOOKS: KernelHooks = KernelHooks {
 
 /// The first generic kernel function, called once by the architecture's boot
 /// code (Linux: `start_kernel()`, reached from `__primary_switched`).
-pub fn start_kernel(info: BootInfo) -> ! {
+pub fn start_kernel(boot: &BootInfo) -> ! {
     boot_cpu_init();
-    // Like Linux's `setup_machine_fdt`, a bad device tree stops the boot.
+    // Like Linux's `setup_machine_fdt`, bad boot information stops the boot.
     // There is no console yet, so these two panics are silent halts.
-    let fdt = info
-        .device_tree()
-        .unwrap_or_else(|e| panic!("no valid device tree at {:#x}: {:?}", info.dtb_addr, e));
-    foundation::console::init(&fdt).unwrap_or_else(|e| panic!("no console in the device tree: {:?}", e));
+    let platform = Platform::probe(boot).unwrap_or_else(|e| panic!("no valid boot information: {:?}", e));
+    foundation::console::init(&platform).unwrap_or_else(|e| panic!("no console: {:?}", e));
 
     pr_info!("rust_kernel: booting on {}", foundation::arch::NAME);
-    pr_info!("rust_kernel: CurrentEL = EL{}", info.current_el);
-    let header = fdt.header();
-    pr_info!(
-        "rust_kernel: dtb at {:#x}, totalsize {} bytes, version {}",
-        info.dtb_addr,
-        header.totalsize,
-        header.version
-    );
-    psci_dt_init(&fdt);
+    platform.describe(&mut |line| pr_info!("{}", line));
+    // On failure, power-off halts the CPU instead; the boot goes on.
+    if let Err(e) = foundation::power::init(&platform) {
+        pr_info!("{}", e);
+    }
     // Before the heap exists, so the allocation fails.
     #[cfg(feature = "test-oom")]
     core::hint::black_box(alloc::boxed::Box::new(7u64));
-    // After PSCI, so the guard's power-off works.
+    // After `power::init`, so the guard's power-off works.
     if cfg!(feature = "test-recursive-panic") {
         panic!("{}", PanicsWhenShown);
     }
@@ -104,11 +96,7 @@ pub fn start_kernel(info: BootInfo) -> ! {
         foundation::testing::breakpoint();
     }
 
-    // Linux drops from EL2 to EL1 in `init_kernel_el` (head.S); we do not yet.
-    if info.current_el != 1 {
-        panic!("rust_kernel requires EL1, booted at EL{}", info.current_el);
-    }
-    check_dtb_placement(&info);
+    platform.check().unwrap_or_else(|e| panic!("{}", e));
 
     // `cfg!` (not `#[cfg]`) keeps the code after it reachable, so the
     // test-panic build has no "unreachable statement" warning.
@@ -116,20 +104,17 @@ pub fn start_kernel(info: BootInfo) -> ! {
         panic!("test-panic feature enabled");
     }
 
-    let mut memblock = memblock_init(&fdt);
+    let mut memblock = memblock_init(&platform);
     print_memory_node_ranges(&memblock);
     // Both before `paging_init`, which maps what they find.
-    foundation::irq::probe(&fdt).unwrap_or_else(|e| panic!("no interrupt controller in the device tree: {:?}", e));
-    foundation::rtc::probe(&fdt);
+    foundation::irq::probe(&platform).unwrap_or_else(|e| panic!("no interrupt controller: {:?}", e));
+    foundation::rtc::probe(&platform);
     #[cfg(feature = "test-early-lock")]
     drop(foundation::sync::SpinLock::new(()).lock());
     // Linux calls `paging_init` from `setup_arch`.
     let mmu = paging_init(&mut memblock).unwrap_or_else(|e| panic!("paging_init: {:?}", e));
     pr_info!("rust_kernel: MMU on");
-    // ARMv8.1's PAN and hardware dirty flags: our cortex-a72 has neither
-    // (M4 study note, "Facts about our machine").
-    let mmfr1 = foundation::arch::read_id_aa64mmfr1();
-    pr_info!("rust_kernel: ID_AA64MMFR1_EL1: PAN={} HAFDBS={}", (mmfr1 >> 20) & 0xf, mmfr1 & 0xf);
+    platform.describe_cpu(&mut |line| pr_info!("{}", line));
     // With the MMU on, the guard page below the boot stack is enforced.
     #[cfg(feature = "test-stack-overflow")]
     core::hint::black_box(recurse(0));
@@ -146,13 +131,13 @@ pub fn start_kernel(info: BootInfo) -> ! {
     // Linux: `init_IRQ`, after `mm_core_init` (`init/main.c:1049`, `:1094`).
     foundation::irq::init(&mmu).unwrap_or_else(|e| panic!("init_IRQ: {:?}", e));
     irq_selftest();
-    time_init(&fdt);
+    time_init(&platform);
     // Linux: `timekeeping_init` runs before `time_init`, and the clock chip's
     // driver sets the time much later (`rtc_hctosys`).
     timekeeping_init();
     // Linux: `tty_init` and the UART's driver are initcalls, much later. Keys
     // wait in a ring until `kernel_init` starts the terminal's thread.
-    tty_init(&fdt, &mmu);
+    tty_init(&platform, &mmu);
     // As in Linux (`init/main.c:1117-1118`), interrupts stay on from here.
     foundation::irq::local_irq_enable();
     tick_selftest();
@@ -179,28 +164,25 @@ pub fn start_kernel(info: BootInfo) -> ! {
         raise_self(irq).unwrap_or_else(|e| panic!("switch-in-irq: {e:?}"));
         wait_for_interrupt();
     }
-    let params = boot_params(&fdt);
+    let params = boot_params(&platform);
     init_user_reserve(params.user_reserve_pages);
     for word in &params.ignored {
         pr_info!("rust_kernel: ignored boot option: {}", String::from_utf8_lossy(word));
     }
     *BOOT_PARAMS.lock() = Some(params);
-    *POSSIBLE_CPUS.lock() = Some(possible_cpus(&fdt, hw_cpu_id()));
+    *POSSIBLE_CPUS.lock() = Some(platform.possible_cpus());
     sched_init();
     set_kernel_hooks(&KERNEL_HOOKS);
     rest_init()
 }
 
-/// Reads the boot command line from the device tree (`/chosen`, `bootargs`,
-/// as `early_init_dt_scan_chosen` does), and prints it. None is an empty
-/// one.
+/// Reads the boot command line and prints it. None is an empty one.
 ///
 /// # Panics
 ///
 /// Panics if the command line breaks a rule of `klib::params`.
-fn boot_params(fdt: &BootFdt) -> BootParams {
-    let bootargs = fdt.find_node("/chosen").and_then(|node| node.property("bootargs")).unwrap_or(&[]);
-    let text = bootargs.split(|&b| b == 0).next().unwrap_or(&[]);
+fn boot_params(platform: &Platform) -> BootParams {
+    let text = platform.command_line();
     pr_info!("Kernel command line: {}", String::from_utf8_lossy(text));
     params::parse(text).unwrap_or_else(|e| panic!("bad kernel command line: {e:?}"))
 }
@@ -310,19 +292,6 @@ pub fn console_on_rootfs() {
     };
     if open().is_err() {
         pr_err!("Warning: unable to open an initial console.");
-    }
-}
-
-/// Zeroing .bss or growing the stack would corrupt a device tree that lies
-/// inside the kernel image, so refuse to continue if they overlap. An empty
-/// `dtb` still has its address checked.
-fn check_dtb_placement(info: &BootInfo) {
-    let dtb: Range<usize> = info.dtb_addr..info.dtb_addr.saturating_add(info.dtb().len().max(1));
-    if dtb.start < info.image.end && info.image.start < dtb.end {
-        panic!(
-            "device tree at {:#x} overlaps kernel image {:#x}..{:#x}",
-            info.dtb_addr, info.image.start, info.image.end
-        );
     }
 }
 

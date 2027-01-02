@@ -9,10 +9,10 @@
 
 use super::gic::Gic;
 use super::{mmu_enabled, smp_rmb};
-use crate::boot::BootFdt;
 use crate::irq::IrqError;
 use crate::per_cpu;
 use crate::smp::{Ipi, PerCpu, this_cpu};
+use crate::platform::Platform;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 pub use klib::drivers::irqchip::gic::GicError as ControllerError;
 use klib::drivers::irqchip::gic::{find_gicv2, intid, sgi_to_mask, sgi_to_self};
@@ -54,18 +54,18 @@ static GICC_VIRT: AtomicUsize = AtomicUsize::new(0);
 static GIC_MASK: PerCpu<AtomicU8> = per_cpu!(AtomicU8::new(0));
 
 /// Finds the GICv2 in the boot device tree and remembers its ranges, for
-/// `paging_init` to map. It takes a [`BootFdt`] because the ranges become
+/// `paging_init` to map. It takes the [`Platform`] because the ranges become
 /// raw MMIO: a made-up device tree could aim them at any memory.
 ///
 /// # Panics
 ///
 /// If the MMU is already on: `paging_init` has run, so the GIC would never
 /// be mapped.
-pub(crate) fn probe(fdt: &BootFdt) -> Result<(), IrqError> {
+pub(crate) fn probe(platform: &Platform) -> Result<(), IrqError> {
     if mmu_enabled() {
         panic!("irq::probe after paging_init: the GIC would not be mapped");
     }
-    let g = find_gicv2(fdt).map_err(IrqError::NoController)?;
+    let g = find_gicv2(platform.fdt()).map_err(IrqError::NoController)?;
     let usize_of = |x: u64| usize::try_from(x).map_err(|_| IrqError::NoController(ControllerError::BadReg));
     let (dist, cpu) = (usize_of(g.dist.start().as_u64())?, usize_of(g.cpu.start().as_u64())?);
     if !dist.is_multiple_of(4) || !cpu.is_multiple_of(4) {

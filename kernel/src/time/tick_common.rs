@@ -19,9 +19,9 @@ use crate::kernel::sched::loadavg::calc_global_load;
 use crate::pr_info;
 use crate::time::timer::run_local_timers;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use foundation::boot::BootFdt;
 use foundation::irq::{enable_irq, request_irq, wait_for_interrupt};
 use foundation::per_cpu;
+use foundation::platform::Platform;
 use foundation::smp::{PerCpu, this_cpu};
 use foundation::time::{ack, read_counter, set_next_event};
 use klib::drivers::clocksource::arm_arch_timer::Rate;
@@ -49,10 +49,10 @@ const SELFTEST_JIFFIES: u64 = 25;
 ///
 /// # Panics
 ///
-/// If the device tree has no usable timer, the counter is slower than
+/// If the machine has no usable timer, the counter is slower than
 /// `HZ`, or the timer's interrupt cannot be set up.
-pub fn time_init(fdt: &BootFdt) {
-    let timer = foundation::time::init(fdt).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
+pub fn time_init(platform: &Platform) {
+    let timer = foundation::time::init(platform).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
     pr_info!("arch_timer: cp15 timer running at {} (virt).", Rate(timer.rate));
     let Some(period) = tick_period(timer.rate) else {
         panic!("arch_timer: rate {} Hz is below HZ={}", timer.rate, HZ);
