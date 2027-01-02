@@ -12,8 +12,9 @@
 
 use crate::cpumask::{CpuList, NR_CPUS};
 
-/// Reads physical memory. It answers only for RAM and the ranges that the
-/// memory map gives to ACPI.
+/// Reads physical memory. It answers only for the ranges that the memory map
+/// names. That is not only those for ACPI: some firmware keeps its tables in
+/// "reserved" ranges.
 pub trait PhysRead {
     /// Fills `out` from `pa`, or gives `None` if a byte of it is outside.
     fn read(&self, pa: u64, out: &mut [u8]) -> Option<()>;
