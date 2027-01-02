@@ -329,9 +329,9 @@ impl UserPageTable {
         if loaded.load(Relaxed) != l0 {
             timed(|| {
                 // SAFETY: `l0` is a complete table, and `new` gave it the
-                // kernel's part with `init_user_root`. `Drop` loads the kernel table first if this one is still
-                // loaded here, and panics if another CPU has it, so it is never
-                // freed while loaded.
+                // kernel's part with `init_user_root`. `Drop` loads the kernel
+                // table first if this one is still loaded here, and panics if
+                // another CPU has it, so it is never freed while loaded.
                 unsafe { arch::load_user_table(self.l0) }
             });
             loaded.store(l0, Release);

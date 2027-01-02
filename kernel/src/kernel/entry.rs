@@ -8,13 +8,14 @@ use foundation::irq::{local_irq_disable, local_irq_enable};
 
 /// Switches tasks and handles signals until nothing is left to do. The
 /// exception code calls it before every return to user mode, with all
-/// interrupts masked. So neither a tick nor an interrupt's wake-up can come between
-/// the last check and the return: the masks are on again each time the loop
-/// looks. (On ARM64 all of DAIF is masked, but `local_irq_enable` opens only I
-/// and F, so `local_irq_disable` masks all that it opened.)
+/// interrupts masked. So neither a tick nor an interrupt's wake-up can come
+/// between the last check and the return: the masks are on again each time the
+/// loop looks. (On ARM64 all of DAIF is masked, but `local_irq_enable` opens
+/// only I and F, so `local_irq_disable` masks all that it opened.)
 ///
-/// A restart code as the result of a call counts as work even without a signal: the signal
-/// that woke the call may be gone, and no program may see the code.
+/// A restart code as the result of a call counts as work even without a
+/// signal: the signal that woke the call may be gone, and no program may see
+/// the code.
 pub fn exit_to_user_mode_loop() {
     loop {
         if need_resched() {

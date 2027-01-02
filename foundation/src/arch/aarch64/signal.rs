@@ -2,7 +2,7 @@
 //! A program's registers, and what signals do to them: start a handler, go
 //! back to where the signal came, and run an interrupted system call again.
 //! Linux counterpart: `setup_rt_frame`, `setup_return`, `sys_rt_sigreturn` and
-//! `do_signal` in `arch/arm64/kernel/signal.c:1132-1701`. The bytes of the
+//! `arch_do_signal_or_restart` in `arch/arm64/kernel/signal.c:1132-1701`. The bytes of the
 //! frame are in `klib::arch::aarch64::signal`.
 
 use super::entry::{NO_SYSCALL, PtRegs};
@@ -86,7 +86,7 @@ impl UserRegs {
     }
 
     /// Makes the program start a signal handler (`setup_rt_frame`,
-    /// `arch/arm64/kernel/signal.c:1481-1587`): these registers and the live FP
+    /// `arch/arm64/kernel/signal.c:1481-1581`): these registers and the live FP
     /// state go into a frame on the program's own stack, and the handler
     /// returns to `h.act.restorer`, which calls `rt_sigreturn`. If the frame
     /// cannot be written, the registers stay as they are.

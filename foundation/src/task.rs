@@ -214,9 +214,9 @@ pub fn kernel_thread(f: fn(usize), arg: usize) -> Option<Arc<Thread>> {
 /// `process.c:413-521`): a new stack whose user frame is a copy of the
 /// running thread's, with `x0 = 0`, so the child returns 0 from the
 /// system call; it starts in `ret_from_fork` and goes straight back to
-/// user mode, with its user stack at `newsp` if there is one. Its user thread pointer is the live `TPIDR_EL0`, and its
-/// FP/SIMD registers are the live ones (`arch_dup_task_struct`). `None` if
-/// no kernel stack is left.
+/// user mode, with its user stack at `newsp` if there is one. Its user thread
+/// pointer is the live `TPIDR_EL0`, and its FP/SIMD registers are the live
+/// ones (`arch_dup_task_struct`). `None` if no kernel stack is left.
 ///
 /// # Panics
 ///
