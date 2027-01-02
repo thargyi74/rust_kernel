@@ -106,12 +106,12 @@ impl Turn {
                 // after the last one's.
                 return Turn { owned: true };
             } else if has_panic_claim() {
-                let now = arch::read_cntvct();
+                let now = arch::read_counter();
                 let start = *since.get_or_insert(now);
                 if EMERGENCY.load(Relaxed) {
                     return Turn { owned: false };
                 }
-                if now.wrapping_sub(start) >= arch::read_cntfrq() / 10 {
+                if now.wrapping_sub(start) >= arch::counter_rate() / 10 {
                     EMERGENCY.store(true, Relaxed);
                     end_line();
                     return Turn { owned: false };

@@ -375,10 +375,10 @@ fn timed(load: impl FnOnce()) {
     if !cfg!(feature = "measure") {
         return load();
     }
-    let start = arch::read_cntvct();
+    let start = arch::read_counter();
     load();
     // At least 1: 0 means that no table was loaded.
-    TABLE_TICKS.this().store((arch::read_cntvct() - start).max(1), Relaxed);
+    TABLE_TICKS.this().store((arch::read_counter() - start).max(1), Relaxed);
 }
 
 /// How many ticks of the counter the last load of a table took on this CPU,

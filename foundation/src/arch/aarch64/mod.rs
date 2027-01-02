@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! ARM64 (AArch64). Linux counterpart: `arch/arm64/`.
 
-mod arch_timer;
 mod boot;
 mod entry;
 mod fpsimd;
@@ -12,14 +11,12 @@ mod paging;
 mod process;
 mod psci;
 mod smp;
+pub(crate) mod timer;
 mod traps;
 mod uaccess;
 
 use core::arch::asm;
 
-pub(crate) use arch_timer::{
-    read_cntfrq, read_cntkctl, read_cntv_ctl, read_cntvct, write_cntkctl, write_cntv_ctl, write_cntv_cval,
-};
 pub(crate) use entry::{call_on_irq_stack, current_sp};
 pub(crate) use fpsimd::{fpsimd_load_state, fpsimd_save_state};
 pub(crate) use irqflags::{
@@ -32,6 +29,7 @@ pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_
 pub(crate) use process::{fork_thread_context, start_thread, task_pt_regs};
 pub(crate) use psci::system_off;
 pub(crate) use smp::start_secondary;
+pub(crate) use timer::{counter_rate, read_counter};
 pub(crate) use uaccess::{copy_from_user, copy_to_user};
 
 pub const NAME: &str = "aarch64";

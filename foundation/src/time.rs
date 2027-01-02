@@ -1,70 +1,54 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The ARM architected timer as the kernel sees it: the virtual timer, its
-//! counter and its deadline. Linux counterpart:
-//! `drivers/clocksource/arm_arch_timer.c`. The device-tree facts and the
-//! control bits are in `klib::drivers::clocksource::arm_arch_timer`.
+//! The counter and the tick's timer as the kernel sees them. They are two
+//! things, and each may have a rate of its own: only the counter's rate turns
+//! counts into time. Linux counterpart: `include/linux/clocksource.h` (the
+//! counter) and `include/linux/clockchips.h` (the timer). The hardware is in
+//! `arch/<arch>/timer.rs`.
 
 use crate::arch;
 use crate::boot::BootFdt;
-use klib::drivers::clocksource::arm_arch_timer::{
-    ARCH_TIMER_CTRL_ENABLE, ARCH_TIMER_CTRL_IT_MASK, ARCH_TIMER_CTRL_IT_STAT, TimerError, cntkctl_user_access,
-    virt_timer_intid,
-};
 
-/// The virtual timer: its counter rate in Hz and its INTID.
+pub use crate::arch::timer::TimerError;
+
+/// What the machine has: the counter's rate in Hz, and the number of the
+/// timer's interrupt.
 #[derive(Debug, Clone, Copy)]
-pub struct ArchTimer {
+pub struct Timer {
     pub rate: u64,
-    pub intid: u32,
+    pub irq: u32,
 }
 
-/// Finds the virtual timer's INTID in the boot device tree, reads the
-/// counter rate from `CNTFRQ_EL0` (Linux `arch_timer_of_init`), and prepares
-/// this CPU's timer as [`init_secondary`] does.
-pub fn init(fdt: &BootFdt) -> Result<ArchTimer, TimerError> {
-    let intid = virt_timer_intid(fdt)?;
-    let rate = arch::read_cntfrq();
-    if rate == 0 {
-        return Err(TimerError::ZeroRate);
-    }
-    init_secondary();
-    Ok(ArchTimer { rate, intid })
+/// Finds the counter and the timer, and prepares this CPU's timer as
+/// [`init_secondary`] does.
+pub fn init(fdt: &BootFdt) -> Result<Timer, TimerError> {
+    let irq = arch::timer::init(fdt)?;
+    Ok(Timer { rate: arch::counter_rate(), irq })
 }
 
-/// Prepares the timer of this CPU: masks it, so an old deadline cannot
-/// fire, and closes the timers to EL0 (`arch_timer_starting_cpu`,
-/// `arm_arch_timer.c:823`, with `arch_counter_set_user_access`).
+/// Prepares the timer of this CPU: it does not fire before the next
+/// [`set_next_event`], and user mode cannot touch it.
 pub fn init_secondary() {
-    mask();
-    arch::write_cntkctl(cntkctl_user_access(arch::read_cntkctl()));
+    arch::timer::init_secondary()
 }
 
 /// Masks this CPU's timer until the next [`set_next_event`].
 pub(crate) fn mask() {
-    arch::write_cntv_ctl(ARCH_TIMER_CTRL_IT_MASK);
+    arch::timer::mask()
 }
 
-/// The virtual counter (`__arch_counter_get_cntvct`).
+/// The counter. It goes on whatever the CPUs do, and is the same on all of
+/// them.
 pub fn read_counter() -> u64 {
-    arch::read_cntvct()
+    arch::read_counter()
 }
 
-/// Makes the timer fire when the counter reaches `deadline`, and unmasks
-/// it (`set_next_event`, `arm_arch_timer.c:612-629`, given an absolute
-/// deadline instead of a delta).
+/// Makes the timer fire when the counter reaches `deadline`.
 pub fn set_next_event(deadline: u64) {
-    arch::write_cntv_cval(deadline);
-    arch::write_cntv_ctl(ARCH_TIMER_CTRL_ENABLE);
+    arch::timer::set_next_event(deadline)
 }
 
-/// In the timer's interrupt handler: if the timer has fired, masks it
-/// (keeping it enabled) and returns `true`; otherwise `false`, the
-/// interrupt was not ours (`timer_handler`, `arm_arch_timer.c:560-574`).
+/// In the timer's interrupt handler: whether the timer has fired. Then it
+/// does not fire again before the next [`set_next_event`].
 pub fn ack() -> bool {
-    let ctl = arch::read_cntv_ctl();
-    if ctl & ARCH_TIMER_CTRL_IT_STAT == 0 {
-        return false;
-    }
-    arch::write_cntv_ctl(ctl | ARCH_TIMER_CTRL_IT_MASK);
-    true
+    arch::timer::ack()
 }

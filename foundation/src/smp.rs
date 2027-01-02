@@ -313,12 +313,12 @@ pub fn stop_other_cpus() -> CpuMask {
     for cpu in others.iter() {
         send_ipi(cpu, Ipi::Stop);
     }
-    let (start, second) = (arch::read_cntvct(), arch::read_cntfrq());
+    let (start, second) = (arch::read_counter(), arch::counter_rate());
     loop {
         // Acquire: all that a stopped CPU wrote is there, too.
         let running = |&cpu: &usize| !STOPPED.of(cpu).load(Acquire);
         let left = others.iter().filter(running).fold(CpuMask::EMPTY, CpuMask::with);
-        if left.is_empty() || arch::read_cntvct().wrapping_sub(start) >= second {
+        if left.is_empty() || arch::read_counter().wrapping_sub(start) >= second {
             return left;
         }
         spin_loop();
