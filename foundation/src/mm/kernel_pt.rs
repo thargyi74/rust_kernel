@@ -12,7 +12,7 @@ use klib::arch::native::Pte;
 use klib::mm::addr::{PhysAddr, VirtAddr};
 use klib::mm::layout::LinearMap;
 use klib::mm::map::{MapError, Mapping};
-use klib::mm::pgtable::{ENTRIES, Table, TableMemory, map, translate, unmap};
+use klib::mm::pgtable::{ENTRIES, PteFormat, Table, TableMemory, map, translate, unmap};
 
 /// Serialises every change to, and every walk of, the kernel's tables
 /// (Linux: `init_mm.page_table_lock`). Never taken in interrupt context.

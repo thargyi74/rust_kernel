@@ -13,6 +13,10 @@
 //! and the second would let the kernel touch user memory. After saving, every
 //! register is cleared, so that no value of a program is left for the kernel to
 //! use by mistake or by speculation.
+//!
+//! `clac` is no valid instruction on a CPU without SMAP. `Platform::check`
+//! refuses such a CPU. If an exception came there before the check, the machine
+//! would reset without a report.
 
 use super::cpu::MSR_GS_BASE;
 use core::arch::{asm, global_asm};
@@ -51,7 +55,7 @@ const _: () = assert!(size_of::<PtRegs>() == 168 && offset_of!(PtRegs, orig_rax)
 
 impl PtRegs {
     /// Whether the CPU was in user mode (`user_mode`, `ptrace.h`).
-    pub(crate) fn from_user(&self) -> bool {
+    pub(crate) fn user_mode(&self) -> bool {
         self.cs & 3 == 3
     }
 }
@@ -115,6 +119,7 @@ global_asm!(
     //
     ".text",
     ".balign {STUB_SIZE}",
+    ".global exception_entries",
     "exception_entries:",
     ".set exception_vector, 0",
     ".rept {NR_EXCEPTIONS}",

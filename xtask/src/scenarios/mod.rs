@@ -46,6 +46,10 @@ pub fn scenarios(arch: Arch) -> &'static [Scenario] {
     }
 }
 
+/// What QEMU writes when an x86-64 CPU cannot report a fault and resets
+/// (`-d cpu_reset`). A scenario that forbids it gets that option.
+pub const TRIPLE_FAULT: &str = "Triple fault";
+
 /// 5,000 letters and a new line: more than the terminal keeps of one line.
 /// `ttytest` step 4 knows the rule for the letters.
 const LONG_LINE: [u8; 5001] = {

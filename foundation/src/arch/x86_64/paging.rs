@@ -93,7 +93,8 @@ pub(crate) fn device_ranges() -> [Option<PhysRange>; MAX_DEVICES] {
 pub(crate) fn devices_mapped(_vas: [Option<VirtAddr>; MAX_DEVICES]) {}
 
 /// Most tables the boot mappings may use. 512 MiB of RAM need about 15, and
-/// each further GiB needs one.
+/// each further GiB needs one. So a machine with more than about 110 GiB does not
+/// start (`OutOfTables`).
 const MAX_TABLES: usize = 128;
 
 /// Page tables in pages taken from the boot memblock, used through the early

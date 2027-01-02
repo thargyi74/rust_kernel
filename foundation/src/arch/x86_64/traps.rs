@@ -76,7 +76,7 @@ extern "C" fn exception_handler(regs: &PtRegs, vector: u64) {
     // Before anything else can fault.
     let address = read_cr2();
     let vector = vector as u8;
-    if regs.from_user() {
+    if regs.user_mode() {
         panic!("x86-64: a fault in user mode comes with Task 13");
     }
     fatal_enter();
@@ -111,7 +111,7 @@ fn page_fault(address: u64, regs: &PtRegs) -> ! {
     } else {
         let _ = writeln!(Console, "BUG: unable to handle page fault for address: {address:016x}");
     }
-    let report = PfReport { error: PfError(regs.orig_rax), from_user: regs.from_user() };
+    let report = PfReport { error: PfError(regs.orig_rax), from_user: regs.user_mode() };
     let _ = writeln!(Console, "{report}");
     die("Oops", regs)
 }

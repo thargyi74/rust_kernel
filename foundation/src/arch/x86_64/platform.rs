@@ -103,6 +103,7 @@ static COPIES: CopiesOnce = CopiesOnce {
 
 impl CopiesOnce {
     /// The room for the copies, for the first caller only.
+    #[expect(clippy::mut_from_ref, reason = "the flag lets one caller through, ever")]
     fn take(&'static self) -> Option<&'static mut Copies> {
         if self.taken.swap(true, Relaxed) {
             return None;

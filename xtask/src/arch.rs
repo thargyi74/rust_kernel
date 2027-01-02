@@ -26,6 +26,9 @@ pub struct Boot<'a> {
     pub rtc: Option<&'a str>,
     /// Whether the guest runs on the PC's own CPU (x86-64 only).
     pub kvm: bool,
+    /// Whether QEMU writes to stderr when the CPU resets, and why. With `kvm` it
+    /// cannot tell.
+    pub log_resets: bool,
 }
 
 impl Arch {
@@ -94,6 +97,9 @@ impl Arch {
         if !boot.cmdline.is_empty() {
             cmd.args(["-append", boot.cmdline]);
         }
+        if boot.log_resets {
+            cmd.args(["-d", "cpu_reset"]);
+        }
         if let Some(date) = boot.rtc {
             cmd.arg("-rtc").arg(format!("base={date}"));
         }
@@ -113,7 +119,7 @@ mod tests {
     #[test]
     fn qemu_command_lines() {
         let image = Path::new("/t/Image");
-        let boot = Boot { image, machine: "virt", cpu: None, cpus: 4, cmdline: "", rtc: None, kvm: false };
+        let boot = Boot { image, machine: "virt", cpu: None, cpus: 4, cmdline: "", rtc: None, kvm: false, log_resets: false };
         assert_eq!(
             words(&Arch::Aarch64.qemu(&boot)),
             "qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 512M -smp 4 -nographic -no-reboot -accel tcg \
@@ -127,11 +133,12 @@ mod tests {
             cmdline: "a b",
             rtc: Some("2026-01-02"),
             kvm: true,
+            log_resets: true,
         };
         assert_eq!(
             words(&Arch::X86_64.qemu(&boot)),
             "qemu-system-x86_64 -machine q35 -cpu qemu64 -m 512M -smp 1 -nographic -no-reboot -accel kvm \
-             -kernel /t/Image -append a b -rtc base=2026-01-02"
+             -kernel /t/Image -append a b -d cpu_reset -rtc base=2026-01-02"
         );
     }
 }

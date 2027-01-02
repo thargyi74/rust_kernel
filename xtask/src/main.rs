@@ -359,7 +359,7 @@ fn run_interactive(arch: Arch, args: RunArgs, kvm: bool) -> Result<(), String> {
     }
     let image = build_image(arch, &[], archive)?;
     let machine = if args.el2 { "virt,virtualization=on" } else { arch.machine() };
-    let boot = Boot { image: &image, machine, cpu: None, cpus: args.cpus, cmdline, rtc: None, kvm };
+    let boot = Boot { image: &image, machine, cpu: None, cpus: args.cpus, cmdline, rtc: None, kvm, log_resets: false };
     println!("xtask: starting QEMU (quit with Ctrl-A then X)");
     run(qemu(arch, &boot), "QEMU")
 }
@@ -462,7 +462,7 @@ fn measure(arch: Arch, cpus: u32, kvm: bool) -> Result<(), String> {
     let image = build_image(arch, &["measure".to_string()], Archive::Default)?;
     for (cmdline, done) in MEASURED {
         println!("xtask: measure: {cpus} CPUs, {cmdline}");
-        let boot = Boot { image: &image, machine: arch.machine(), cpu: None, cpus, cmdline, rtc: None, kvm };
+        let boot = Boot { image: &image, machine: arch.machine(), cpu: None, cpus, cmdline, rtc: None, kvm, log_resets: false };
         let out = qemu::run_with_timeout(qemu(arch, &boot), MEASURE_LIMIT)
             .map_err(|e| format!("measure: cannot start QEMU: {e}"))?;
         if out.exit != Exit::Exited(Some(0)) || !out.output.contains(done) {
@@ -479,7 +479,9 @@ fn measure(arch: Arch, cpus: u32, kvm: bool) -> Result<(), String> {
 /// Boots `image` once and checks what it prints.
 fn boot_scenario(arch: Arch, s: &Scenario, image: &Path, kvm: bool) -> Result<(), String> {
     let Scenario { machine, cpu, cpus, cmdline, .. } = *s;
-    let qemu = qemu(arch, &Boot { image, machine, cpu, cpus, cmdline, rtc: Some(RTC_BASE), kvm });
+    let log_resets = s.expect.must_not_contain.contains(&scenarios::TRIPLE_FAULT);
+    let boot = Boot { image, machine, cpu, cpus, cmdline, rtc: Some(RTC_BASE), kvm, log_resets };
+    let qemu = qemu(arch, &boot);
     let out = if s.script.is_empty() {
         qemu::run_with_timeout(qemu, s.timeout)
     } else {

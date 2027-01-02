@@ -2,9 +2,10 @@
 //! The scenarios of x86-64. Linux counterpart: none.
 //!
 //! When the CPU cannot report a fault, it resets, and QEMU ends with exit code
-//! 0, as after a power-off. So every scenario must see its last line.
+//! 0, as after a power-off. So every scenario must see its last line, or forbid
+//! [`TRIPLE_FAULT`].
 
-use super::Scenario;
+use super::{Scenario, TRIPLE_FAULT};
 use crate::bootlog::Expect;
 use crate::initramfs::Archive;
 use std::time::Duration;
@@ -145,7 +146,8 @@ pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         // The console is broken, so the report of the breakpoint faults itself.
         // The second entry must power off and print nothing. Without the guard
-        // the faults would recurse until the stack ran out.
+        // the faults would recurse until the stack ran out. Its last line comes
+        // before the faults, so QEMU has to say that there was no reset.
         name: "nested-fault",
         features: &["test-nested-fault"],
         archive: Archive::Default,
@@ -161,7 +163,7 @@ pub const SCENARIOS: &[Scenario] = &[
             ],
             must_contain_anywhere: &[],
             once: &[],
-            must_not_contain: &["Oops", "Kernel panic", "reboot: Power down", "System halted instead"],
+            must_not_contain: &[TRIPLE_FAULT, "Oops", "Kernel panic", "reboot: Power down", "System halted instead"],
             must_not_contain_after: None,
         },
         allowed_unknown: None,
