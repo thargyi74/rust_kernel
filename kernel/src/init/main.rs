@@ -204,10 +204,10 @@ pub fn rest_init() -> ! {
 }
 
 /// PID 1 (`kernel_init`, `init/main.c:1554-1628`): it starts the other CPUs,
-/// unpacks the root file system, runs the self-tests that need tasks, then it execs the `rdinit=`
-/// program, or `/init` (Linux tries `/sbin/init` and others), and returns,
-/// so that `ret_from_fork` drops into it at EL0. `init` runs the user
-/// programs, and powers off with `reboot`.
+/// unpacks the root file system, runs the self-tests that need tasks, then it
+/// execs the `rdinit=` program, or `/init` (Linux tries `/sbin/init` and
+/// others), and returns, so that `ret_from_fork` drops into it in user mode.
+/// `init` runs the user programs, and powers off with `reboot`.
 fn kernel_init(_: usize) {
     #[cfg(feature = "test-sched-locked")]
     {

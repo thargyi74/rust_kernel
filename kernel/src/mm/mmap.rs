@@ -243,7 +243,7 @@ impl AddressSpace {
         Ok(AddressSpace::counted(pt, self.vmas.clone(), self.brk_start, self.brk))
     }
 
-    /// Loads this space's table into `TTBR0` (Linux `switch_mm`).
+    /// Makes this CPU use this space's table (Linux `switch_mm`).
     pub fn activate(&self) {
         self.pt.activate()
     }

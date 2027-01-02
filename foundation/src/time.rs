@@ -7,8 +7,9 @@
 
 use crate::arch;
 use crate::platform::Platform;
+use core::fmt;
 
-pub use crate::arch::timer::TimerError;
+pub use crate::arch::timer::{NAME, TimerError};
 
 /// What the machine has: the counter's rate in Hz, and the number of the
 /// timer's interrupt.
@@ -23,6 +24,12 @@ pub struct Timer {
 pub fn init(platform: &Platform) -> Result<Timer, TimerError> {
     let irq = arch::timer::init(platform)?;
     Ok(Timer { rate: arch::counter_rate(), irq })
+}
+
+/// Hands the architecture's boot line about the counter and the timer to `out`.
+/// Call it after [`init`].
+pub fn describe(out: &mut dyn FnMut(fmt::Arguments<'_>)) {
+    arch::timer::describe(out)
 }
 
 /// Prepares the timer of this CPU: it does not fire before the next

@@ -15,10 +15,15 @@
 
 use crate::platform::Platform;
 use core::arch::asm;
+use core::fmt;
 pub use klib::drivers::clocksource::arm_arch_timer::TimerError;
 use klib::drivers::clocksource::arm_arch_timer::{
-    ARCH_TIMER_CTRL_ENABLE, ARCH_TIMER_CTRL_IT_MASK, ARCH_TIMER_CTRL_IT_STAT, cntkctl_user_access, virt_timer_intid,
+    ARCH_TIMER_CTRL_ENABLE, ARCH_TIMER_CTRL_IT_MASK, ARCH_TIMER_CTRL_IT_STAT, Rate, cntkctl_user_access,
+    virt_timer_intid,
 };
+
+/// What the kernel's messages call the timer.
+pub const NAME: &str = "arch_timer";
 
 /// Finds the virtual timer's INTID in the boot device tree, checks the
 /// counter rate in `CNTFRQ_EL0` (Linux `arch_timer_of_init`), and prepares
@@ -30,6 +35,11 @@ pub(crate) fn init(platform: &Platform) -> Result<u32, TimerError> {
     }
     init_secondary();
     Ok(intid)
+}
+
+/// Hands the boot line about the timer to `out` (Linux `arch_timer_banner`).
+pub(crate) fn describe(out: &mut dyn FnMut(fmt::Arguments<'_>)) {
+    out(format_args!("{NAME}: cp15 timer running at {} (virt).", Rate(counter_rate())));
 }
 
 /// Prepares the timer of this CPU: masks it, so an old deadline cannot

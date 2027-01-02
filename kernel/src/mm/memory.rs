@@ -48,7 +48,7 @@ pub fn init_user_reserve(asked: Option<usize>) {
 /// handled. `false` for anything else: no task or no address space yet
 /// (the boot self-tests), no area, an access the area refuses, no memory.
 ///
-/// It runs from the exception code, for EL0 and for user copies, so the
+/// It runs from the exception code, for user mode and for user copies, so the
 /// lock of the task's space is never held across a user copy.
 pub fn handle_mm_fault(addr: u64, access: FaultAccess) -> bool {
     let Some(task) = try_current() else { return false };

@@ -10,6 +10,7 @@ use crate::kernel::sched::core::current;
 use crate::kernel::sched::loadavg::avenrun;
 use crate::kernel::task::Pid;
 use crate::time::timekeeping::ktime_get;
+use foundation::arch::NAME;
 use foundation::mm::{nr_free_pages, totalram_pages};
 use foundation::uaccess::{UserPtr, copy_to_user};
 use klib::mm::addr::PAGE_SIZE;
@@ -25,7 +26,7 @@ const NEW_UTS_LEN: usize = 65;
 /// `struct new_utsname`: the system, the host name, the release, the version,
 /// the machine and the domain. A program may read the release as "what can
 /// this kernel do", so it is the Linux we follow.
-const UTS_NAME: [&str; 6] = ["Linux", "(none)", "7.3.0", "#1 rust_kernel", "aarch64", "(none)"];
+const UTS_NAME: [&str; 6] = ["Linux", "(none)", "7.3.0", "#1 rust_kernel", NAME, "(none)"];
 
 /// `uname(name)` (`newuname`, `sys.c:1351-1366`).
 pub fn sys_uname(name: u64) -> i64 {

@@ -38,7 +38,7 @@ pub fn locking_selftest() {
     assert_eq!(locks_held(), 0, "spinlock self-test: the count of held locks is wrong");
 
     // lock_irqsave masks IRQs and the unlock restores the saved state, also
-    // when nested. Safe to unmask here: the GIC distributor is still off
+    // when nested. Safe to unmask here: the interrupt controller is still off
     // from reset, so no interrupt can arrive yet.
     local_irq_enable();
     {

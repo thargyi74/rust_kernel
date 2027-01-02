@@ -23,8 +23,7 @@ use foundation::irq::{enable_irq, request_irq, wait_for_interrupt};
 use foundation::per_cpu;
 use foundation::platform::Platform;
 use foundation::smp::{PerCpu, this_cpu};
-use foundation::time::{ack, read_counter, set_next_event};
-use klib::drivers::clocksource::arm_arch_timer::Rate;
+use foundation::time::{NAME, ack, read_counter, set_next_event};
 use klib::time::{HZ, advance, tick_period};
 
 /// Ticks since the tick started (Linux `jiffies_64`).
@@ -52,20 +51,20 @@ const SELFTEST_JIFFIES: u64 = 25;
 /// If the machine has no usable timer, the counter is slower than
 /// `HZ`, or the timer's interrupt cannot be set up.
 pub fn time_init(platform: &Platform) {
-    let timer = foundation::time::init(platform).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
-    pr_info!("arch_timer: cp15 timer running at {} (virt).", Rate(timer.rate));
+    let timer = foundation::time::init(platform).unwrap_or_else(|e| panic!("{}: {:?}", NAME, e));
+    foundation::time::describe(&mut |line| pr_info!("{}", line));
     let Some(period) = tick_period(timer.rate) else {
-        panic!("arch_timer: rate {} Hz is below HZ={}", timer.rate, HZ);
+        panic!("{}: rate {} Hz is below HZ={}", NAME, timer.rate, HZ);
     };
     PERIOD.store(period, Relaxed);
     RATE.store(timer.rate, Relaxed);
     TIMER_IRQ.store(timer.irq, Relaxed);
-    request_irq(timer.irq, tick_handle_periodic).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
+    request_irq(timer.irq, tick_handle_periodic).unwrap_or_else(|e| panic!("{}: {:?}", NAME, e));
     start_tick();
 }
 
 /// Starts the tick of another CPU than the boot CPU, on that CPU, with
-/// interrupts masked (Linux `arch_timer_starting_cpu` → `tick_setup_device`).
+/// interrupts masked (Linux `tick_setup_device`).
 ///
 /// # Panics
 ///
@@ -80,7 +79,7 @@ fn start_tick() {
     let next = read_counter() + PERIOD.load(Relaxed);
     NEXT.this().store(next, Relaxed);
     set_next_event(next);
-    enable_irq(TIMER_IRQ.load(Relaxed)).unwrap_or_else(|e| panic!("arch_timer: {:?}", e));
+    enable_irq(TIMER_IRQ.load(Relaxed)).unwrap_or_else(|e| panic!("{}: {:?}", NAME, e));
 }
 
 /// The counter in nanoseconds (Linux `sched_clock`,
@@ -112,7 +111,7 @@ fn do_timer(ticks: u64) {
 
 /// The timer's interrupt handler (`timer_handler` → `tick_handle_periodic`,
 /// `tick-common.c:108-147`). It moves the deadline on before `handle_irq`
-/// writes the EOI, which also lowers the level-triggered line. It runs in
+/// ends the interrupt: on ARM64 the timer's line must be low by then. It runs in
 /// interrupt context: no lock, no allocation. Last, `run_local_timers`,
 /// `account_process_tick` and `sched_tick` (Linux calls all three from
 /// `update_process_times`). The jiffies, the load and the sleepers are the work
@@ -139,8 +138,8 @@ fn tick_handle_periodic() {
 /// that this took at least 24 tick periods of the counter: fewer means the
 /// timer fires again before its deadline (an interrupt storm).
 ///
-/// The periodic tick always wakes `wfi`, so a tick that arrives between
-/// the check and `wfi` costs at most one more tick.
+/// The periodic tick always ends `wait_for_interrupt`, so a tick that arrives
+/// between the check and the wait costs at most one more tick.
 pub fn tick_selftest() {
     let start = read_counter();
     let j0 = jiffies();

@@ -39,7 +39,7 @@ const IDLE_TLS: u64 = 0x1111;
 const A_TLS: u64 = 0x2222;
 
 /// Switches from the boot thread to a new thread A and back, twice, and
-/// checks that each thread keeps its own `TPIDR_EL0`. Then drops A while it
+/// checks that each thread keeps its own user thread pointer. Then drops A while it
 /// is stopped, which frees its stack. Needs `task::init_idle`.
 pub fn context_switch_selftest() {
     let flags = local_irq_save();

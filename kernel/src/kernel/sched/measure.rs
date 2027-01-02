@@ -30,7 +30,7 @@ enum Kind {
     /// page table, so with a flush of the TLB, or with the same one.
     SwitchTable = 1,
     Switch = 2,
-    /// The page table's part of it: `TTBR0`, the flush and the barriers.
+    /// The page table's part of it: the load, the flush and the barriers.
     Table = 3,
     /// From a wake-up until the task runs, on the CPU of the waker or on
     /// another one, which had nothing to do or was busy.

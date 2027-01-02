@@ -77,7 +77,7 @@ fn exec_file(file: &'static [u8], path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -
     let mm = Arc::new(SpinLock::new(mm));
     let me = current();
     let old = {
-        // Under the task's `mm` lock, so `TTBR0` and `me.mm` agree for
+        // Under the task's `mm` lock, so the CPU's table and `me.mm` agree for
         // anyone who looks (the lock order is the slot, the space, then the
         // loaded table).
         let mut slot = me.mm.lock();
