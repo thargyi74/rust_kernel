@@ -36,8 +36,8 @@ use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use klib::arch::aarch64::fpsimd::FpState;
-use klib::arch::aarch64::signal::user_pstate;
+use klib::arch::native::fp::FpState;
+use klib::arch::native::signal::user_pstate;
 
 /// Where a thread's kernel stack is.
 enum Stack {
@@ -92,7 +92,7 @@ impl Thread {
             stack,
             context: UnsafeCell::new(context),
             tls: AtomicU64::new(0),
-            fp: UnsafeCell::new(FpState::ZERO),
+            fp: UnsafeCell::new(FpState::INITIAL),
             user: AtomicBool::new(false),
             on_cpu: AtomicBool::new(runs),
         }
@@ -391,7 +391,7 @@ pub fn start_thread(pc: u64, sp: u64) {
     // kernel thread's frame is read only by `ret_to_user`, after its
     // function returns.
     unsafe { arch::start_thread(frame, pc, sp) };
-    set_fp_state(&FpState::ZERO);
+    set_fp_state(&FpState::INITIAL);
     current().user.store(true, Relaxed);
 }
 
@@ -461,7 +461,7 @@ pub fn set_user_regs(r: &UserRegs) {
 /// `fpsimd_preserve_current_state`, `fpsimd.c:1698-1706`). A kernel thread
 /// has none: it gets what the last user task left.
 pub fn fp_state() -> FpState {
-    let mut s = FpState::ZERO;
+    let mut s = FpState::INITIAL;
     // SAFETY: `s` is a local `FpState`, aligned and borrowed by nobody else.
     unsafe { arch::fpsimd_save_state(&mut s) };
     s

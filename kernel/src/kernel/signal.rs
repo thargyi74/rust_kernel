@@ -20,7 +20,8 @@ use alloc::vec::Vec;
 use foundation::task::{UserRegs, fp_state, interrupted_syscall, set_fp_state, set_user_regs, user_regs};
 use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user_u64};
 use foundation::user::UserFault;
-use klib::arch::aarch64::signal::{FRAME_SIZE, SigContext, build_frame, frame_address, parse_frame};
+use klib::arch::native::signal::{FRAME_SIZE, SigContext, build_frame, frame_address, parse_frame};
+use klib::arch::native::syscall::NR_RESTART_SYSCALL;
 use klib::process::{INIT_PID, ProcessTree, Report, signal_status};
 use klib::signal::{
     DefaultAction, ERESTARTNOHAND, Forced, Restart, SigAction, SigFields, SigInfo, SigSet, SignalState, Taken, Wake,
@@ -32,7 +33,6 @@ use klib::uapi::signal::{
     SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR, SI_KERNEL, SI_TKILL, SI_USER, SIG_IGN, SIGBUS, SIGCHLD, SIGCONT, SIGILL,
     SIGKILL, SIGPIPE, SIGSEGV, SIGTRAP, TRAP_BRKPT,
 };
-use klib::uapi::unistd::NR_RESTART_SYSCALL;
 
 /// The size of a signal set, which every `rt_` call must give.
 pub const SIGSET_SIZE: u64 = 8;

@@ -8,7 +8,7 @@
 //! The frame lies in user memory, so a program can forge every byte of it.
 //! `parse_frame` checks all of it before the caller changes any register.
 
-use super::fpsimd::FpState;
+use super::fp::FpState;
 use crate::signal::{SigFields, SigInfo, SigSet};
 
 /// `struct rt_sigframe`: `siginfo`, then `ucontext`.
@@ -207,7 +207,7 @@ fn parse_records(mut area: &[u8]) -> Result<FpState, FrameError> {
 }
 
 fn parse_fp(record: &[u8]) -> FpState {
-    let mut fp = FpState::ZERO;
+    let mut fp = FpState::INITIAL;
     fp.vregs = core::array::from_fn(|i| u128::from_le_bytes(get(record, VREGS + 16 * i)));
     fp.fpsr = get_u32(record, FPSR);
     fp.fpcr = get_u32(record, FPCR);
@@ -242,7 +242,7 @@ mod tests {
 
     /// A context in which every field has its own value.
     fn context() -> SigContext {
-        let mut fp = FpState::ZERO;
+        let mut fp = FpState::INITIAL;
         fp.vregs = core::array::from_fn(|i| (0x500 + i as u128) << 64 | (0x600 + i as u128));
         fp.fpsr = 0x0800_0010;
         fp.fpcr = 0x0300_0000;

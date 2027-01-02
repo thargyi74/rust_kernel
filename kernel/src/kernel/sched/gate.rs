@@ -37,11 +37,11 @@ use foundation::mm::user_pt::user_table_loaded;
 use foundation::per_cpu;
 use foundation::smp::{PerCpu, this_cpu};
 use foundation::sync::{SpinLock, locks_held};
+use klib::arch::native::syscall::{NR_MUNMAP, NR_READ};
 use klib::cpumask::CpuMask;
 use klib::mm::addr::PAGE_SIZE;
 use klib::process::INIT_PID;
 use klib::uapi::errno::{EFAULT, EINVAL};
-use klib::uapi::unistd::{NR_MUNMAP, NR_READ};
 
 /// The system call with which `vforksmp` runs a round. Linux has no such
 /// number ("gate" in ASCII), and neither has a kernel without the feature.

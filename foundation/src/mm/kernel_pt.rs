@@ -8,10 +8,11 @@ use crate::arch;
 use crate::mm::{KernelRoots, alloc_pages, kernel_roots};
 use crate::sync::SpinLock;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use klib::arch::aarch64::pgtable::{ENTRIES, Table, TableMemory, map, table_addr, translate, unmap};
+use klib::arch::native::Pte;
 use klib::mm::addr::{PhysAddr, VirtAddr};
 use klib::mm::layout::LinearMap;
 use klib::mm::map::{MapError, Mapping};
+use klib::mm::pgtable::{ENTRIES, PteFormat, Table, TableMemory, map, translate, unmap};
 
 /// Serialises every change to, and every walk of, the kernel's tables
 /// (Linux: `init_mm.page_table_lock`). Never taken in interrupt context.
@@ -90,9 +91,9 @@ fn with_tables<R>(f: impl FnOnce(&mut LinearTables, KernelRoots) -> R) -> R {
 
 /// Maps `m` into the kernel's `TTBR1` table. The new entries are visible
 /// when this returns. On an error, pages before the failing one may stay
-/// mapped (see `klib::arch::aarch64::pgtable::map`).
+/// mapped (see `klib::mm::pgtable::map`).
 pub(crate) fn map_kernel(m: &Mapping) -> Result<(), MapError> {
-    with_tables(|t, roots| map(t, roots.high, m))?;
+    with_tables(|t, roots| map::<Pte>(t, roots.high, m))?;
     arch::pte_barrier();
     Ok(())
 }
@@ -100,9 +101,9 @@ pub(crate) fn map_kernel(m: &Mapping) -> Result<(), MapError> {
 /// Takes `[va, va + size)` out of the kernel's `TTBR1` table and flushes
 /// the TLB for it, so that when this returns, no access reaches the old
 /// pages and they may be freed. Every page must be mapped by a page entry
-/// (`klib::arch::aarch64::pgtable::unmap`).
+/// (`klib::mm::pgtable::unmap`).
 pub(crate) fn unmap_kernel(va: VirtAddr, size: u64) -> Result<(), MapError> {
-    with_tables(|t, roots| unmap(t, roots.high, va, size))?;
+    with_tables(|t, roots| unmap::<Pte>(t, roots.high, va, size))?;
     arch::flush_tlb_kernel_range(va.as_u64(), size);
     Ok(())
 }
@@ -112,7 +113,7 @@ pub(crate) fn unmap_kernel(va: VirtAddr, size: u64) -> Result<(), MapError> {
 pub fn kernel_translate(va: VirtAddr) -> Option<PhysAddr> {
     with_tables(|t, roots| {
         let root = if va.as_u64() >> 63 == 1 { roots.high } else { roots.low };
-        translate(t, root, va).map(|(pa, _)| pa)
+        translate::<Pte>(t, root, va).map(|(pa, _)| pa)
     })
 }
 
@@ -122,7 +123,7 @@ pub fn kernel_translate(va: VirtAddr) -> Option<PhysAddr> {
 /// `L1` table, which `paging_init` always makes.
 pub(crate) fn kernel_slot_entry() -> u64 {
     with_tables(|t, roots| {
-        let Some(l1) = table_addr(t.table(roots.low)[0]) else {
+        let Some(l1) = Pte::table_addr(t.table(roots.low)[0]) else {
             panic!("kernel low table: L0[0] is not a table");
         };
         t.table(l1)[1]

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The flags of `openat` and its relatives, with arm64's values, and the
-//! commands of `fcntl`. Linux
-//! counterparts: `include/uapi/asm-generic/fcntl.h:18-66` and
-//! `arch/arm64/include/uapi/asm/fcntl.h:23-26`, which replaces four of
-//! them, and `include/uapi/linux/fcntl.h`.
+//! The flags of `openat` and its relatives, and the commands of `fcntl`.
+//! Four flags have their own value on some architectures
+//! (`klib::arch::native::uapi`). Linux counterparts:
+//! `include/uapi/asm-generic/fcntl.h:18-66` and
+//! `include/uapi/linux/fcntl.h`.
+
+pub use crate::arch::native::uapi::{O_DIRECT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
 
 /// The access mode: the two low bits.
 pub const O_ACCMODE: i32 = 3;
@@ -22,14 +24,6 @@ pub const O_TRUNC: i32 = 0x200;
 pub const O_APPEND: i32 = 0x400;
 /// Return `-EAGAIN` instead of waiting.
 pub const O_NONBLOCK: i32 = 0x800;
-/// Must be a directory. The generic value is `1 << 16`.
-pub const O_DIRECTORY: i32 = 0x4000;
-/// Don't follow a link. The generic value is `1 << 17`.
-pub const O_NOFOLLOW: i32 = 0x8000;
-/// The generic value is `1 << 14`.
-pub const O_DIRECT: i32 = 0x1_0000;
-/// The generic value is `1 << 15`.
-pub const O_LARGEFILE: i32 = 0x2_0000;
 /// Close the fd on `execve`.
 pub const O_CLOEXEC: i32 = 0x8_0000;
 

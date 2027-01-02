@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! What a program can ask about a file. Linux counterpart: `fs/stat.c`. The
-//! bytes of `struct stat` are `klib::uapi::stat`.
+//! bytes of `struct stat` are `klib::arch::native::uapi`.
 
 use crate::fs::file::fget;
 use crate::fs::file_table::File;
 use crate::fs::namei::{cwd, getname, lookup, start_dir};
 use foundation::uaccess::{UserPtr, copy_to_user};
+use klib::arch::native::uapi::stat_bytes;
 use klib::uapi::errno::{EBADF, EFAULT, EINVAL, ENOENT};
 use klib::uapi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW};
 use klib::uapi::stat::{S_IFIFO, Stat};
@@ -26,7 +27,7 @@ pub fn sys_fstat(fd: u32, statbuf: u64) -> i64 {
 /// Writes the answer to user memory, in one piece (`cp_new_stat`).
 fn finish(stat: Result<Stat, i64>, statbuf: u64) -> i64 {
     match stat {
-        Ok(stat) if copy_to_user(UserPtr(statbuf), &stat.to_bytes()).is_ok() => 0,
+        Ok(stat) if copy_to_user(UserPtr(statbuf), &stat_bytes(&stat)).is_ok() => 0,
         Ok(_) => -EFAULT,
         Err(e) => e,
     }

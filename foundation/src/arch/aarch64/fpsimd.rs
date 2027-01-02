@@ -10,7 +10,7 @@
 
 use core::arch::global_asm;
 use core::mem::{offset_of, size_of};
-use klib::arch::aarch64::fpsimd::FpState;
+use klib::arch::aarch64::fp::FpState;
 
 // The assembly stores `V0`-`V31` from offset 0 on, 16 bytes each.
 const _: () = assert!(offset_of!(FpState, vregs) == 0);

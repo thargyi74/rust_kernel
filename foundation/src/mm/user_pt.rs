@@ -29,13 +29,11 @@ use core::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use klib::arch::aarch64::pgtable::{
-    ENTRIES, Table, TableMemory, map, page_addr, table_addr, table_descriptor, translate, user_executable,
-    with_page_addr,
-};
+use klib::arch::native::Pte;
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, VirtAddr};
 use klib::mm::layout::{LinearMap, TASK_SIZE};
 use klib::mm::map::{Access, Attrs, MapError, Mapping, MemType};
+use klib::mm::pgtable::{ENTRIES, PteFormat, Table, TableMemory, map, translate};
 
 /// What one entry of a level-2 table covers: 2 MiB.
 const L2_ENTRY_SIZE: u64 = PAGE_SIZE * ENTRIES as u64;
@@ -148,9 +146,9 @@ impl UserPageTable {
             free_page_at(l0);
             return Err(UserMapError::NoMemory);
         };
-        t.table_mut(l1)[0] = table_descriptor(l2);
+        t.table_mut(l1)[0] = Pte::table(l2);
         t.table_mut(l1)[1] = kernel_slot_entry();
-        t.table_mut(l0)[0] = table_descriptor(l1);
+        t.table_mut(l0)[0] = Pte::table(l1);
         Ok(UserPageTable { l0, l1, l2 })
     }
 
@@ -173,7 +171,7 @@ impl UserPageTable {
         let attrs = Attrs { access, mem: MemType::Normal };
         // `va < TASK_SIZE`, so it is a canonical low address.
         let m = Mapping { va: VirtAddr::new(va).ok_or(UserMapError::OutOfRange)?, pa, size: PAGE_SIZE, attrs };
-        if let Err(e) = map(&mut t, self.l0, &m) {
+        if let Err(e) = map::<Pte>(&mut t, self.l0, &m) {
             // The page entry was not written, so the page is still ours. A
             // level-3 table made before the failure stays, owned by `l2`.
             free_page_at(pa);
@@ -195,12 +193,12 @@ impl UserPageTable {
         let mut va = start & !(PAGE_SIZE - 1);
         while va < end {
             // User space is `L1` slot 0, so `va / 2 MiB` is the `L2` index.
-            let Some(l3) = table_addr(t.table(self.l2)[(va / L2_ENTRY_SIZE) as usize]) else {
+            let Some(l3) = Pte::table_addr(t.table(self.l2)[(va / L2_ENTRY_SIZE) as usize]) else {
                 va = (va & !(L2_ENTRY_SIZE - 1)) + L2_ENTRY_SIZE;
                 continue;
             };
             let entry = &mut t.table_mut(l3)[(va / PAGE_SIZE) as usize % ENTRIES];
-            if let Some(pa) = page_addr(*entry) {
+            if let Some(pa) = Pte::page_addr(*entry) {
                 *entry = 0;
                 // Before the page is freed: until then the program could
                 // still reach it through the TLB, and the next owner's data
@@ -217,7 +215,7 @@ impl UserPageTable {
         if va >= TASK_SIZE {
             return None;
         }
-        translate(&UserTables::new(), self.l0, VirtAddr::new(va)?)
+        translate::<Pte>(&UserTables::new(), self.l0, VirtAddr::new(va)?)
     }
 
     /// Whether a page is mapped at `va`.
@@ -228,13 +226,13 @@ impl UserPageTable {
     /// The level-3 tables under `l2`, with their `L2` index.
     /// (No heap: the leak checks count pages.)
     fn l3_tables<'a>(&'a self, t: &'a UserTables) -> impl Iterator<Item = (usize, PhysAddr)> + 'a {
-        (0..ENTRIES).filter_map(move |i| table_addr(t.table(self.l2)[i]).map(|pa| (i, pa)))
+        (0..ENTRIES).filter_map(move |i| Pte::table_addr(t.table(self.l2)[i]).map(|pa| (i, pa)))
     }
 
     /// How many pages the table maps.
     pub fn mapped_pages(&self) -> usize {
         let t = UserTables::new();
-        self.l3_tables(&t).map(|(_, l3)| t.table(l3).iter().filter(|&&d| page_addr(d).is_some()).count()).sum()
+        self.l3_tables(&t).map(|(_, l3)| t.table(l3).iter().filter(|&&d| Pte::page_addr(d).is_some()).count()).sum()
     }
 
     /// How many pages the table owns: the mapped ones, and its tables. A
@@ -277,7 +275,7 @@ impl UserPageTable {
             // calls this before it loads the new table for the first time,
             // and the self-tests have no program.
             unsafe { dst.copy_from_nonoverlapping(bytes[off..].as_ptr(), len) };
-            if user_executable(desc) {
+            if Pte::user_executable(desc) {
                 arch::sync_icache(dst as u64, len as u64);
             }
         })
@@ -299,22 +297,22 @@ impl UserPageTable {
         let copy = UserPageTable::new()?;
         let mut t = UserTables::new();
         for i in 0..ENTRIES {
-            let Some(l3) = table_addr(t.table(self.l2)[i]) else { continue };
+            let Some(l3) = Pte::table_addr(t.table(self.l2)[i]) else { continue };
             let new_l3 = zeroed_page(&t).ok_or(UserMapError::NoMemory)?;
             // Linked in at once, so a failure below frees it with `copy`.
-            t.table_mut(copy.l2)[i] = table_descriptor(new_l3);
+            t.table_mut(copy.l2)[i] = Pte::table(new_l3);
             for j in 0..ENTRIES {
                 let desc = t.table(l3)[j];
-                let Some(pa) = page_addr(desc) else { continue };
+                let Some(pa) = Pte::page_addr(desc) else { continue };
                 let new_pa = zeroed_page(&t).ok_or(UserMapError::NoMemory)?;
                 // SAFETY: two different whole pages in the linear map: `pa`
                 // is this table's (we hold `&self`), `new_pa` was just
                 // allocated.
                 unsafe { t.ptr(new_pa).copy_from_nonoverlapping(t.ptr(pa), PAGE_SIZE as usize) };
-                if user_executable(desc) {
+                if Pte::user_executable(desc) {
                     arch::sync_icache(t.ptr(new_pa) as u64, PAGE_SIZE);
                 }
-                t.table_mut(new_l3)[j] = with_page_addr(desc, new_pa);
+                t.table_mut(new_l3)[j] = Pte::with_page_addr(desc, new_pa);
             }
         }
         // `copy` was never loaded; this only orders the stores.
@@ -347,9 +345,9 @@ impl UserPageTable {
     fn free_all(&mut self) {
         let t = UserTables::new();
         for i in 0..ENTRIES {
-            let Some(l3) = table_addr(t.table(self.l2)[i]) else { continue };
+            let Some(l3) = Pte::table_addr(t.table(self.l2)[i]) else { continue };
             for &desc in t.table(l3).iter() {
-                if let Some(pa) = page_addr(desc) {
+                if let Some(pa) = Pte::page_addr(desc) {
                     free_page_at(pa);
                 }
             }

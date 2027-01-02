@@ -16,6 +16,6 @@ pub struct FpState {
 }
 
 impl FpState {
-    /// What a program starts with after `exec`.
-    pub const ZERO: FpState = FpState { vregs: [0; 32], fpsr: 0, fpcr: 0, pad: [0; 2] };
+    /// What a program starts with after `exec`: all zero.
+    pub const INITIAL: FpState = FpState { vregs: [0; 32], fpsr: 0, fpcr: 0, pad: [0; 2] };
 }

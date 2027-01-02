@@ -1,19 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! A system call's number and registers, unpacked into a typed call.
-//! Linux counterpart: the `SYSCALL_DEFINEx` wrappers
-//! (`arch/arm64/include/asm/syscall_wrapper.h:49-70`), which cast each
-//! 64-bit register to the C type of its argument, and the table lookup in
-//! `invoke_syscall` (`arch/arm64/kernel/syscall.c:38-55`).
-
-use crate::uapi::unistd::{
-    NR_BRK, NR_CHDIR, NR_CLOCK_GETRES, NR_CLOCK_GETTIME, NR_CLOCK_NANOSLEEP, NR_CLONE, NR_CLOSE, NR_DUP3, NR_EXECVE,
-    NR_EXIT, NR_EXIT_GROUP, NR_FCNTL, NR_FSTAT, NR_GETCPU, NR_GETCWD, NR_GETDENTS64, NR_GETEGID, NR_GETEUID, NR_GETGID,
-    NR_GETPGID, NR_GETPID, NR_GETPPID, NR_GETSID, NR_GETTIMEOFDAY, NR_GETUID, NR_IOCTL, NR_KILL, NR_LSEEK, NR_MKDIRAT,
-    NR_MMAP, NR_MUNMAP, NR_NANOSLEEP, NR_NEWFSTATAT, NR_OPENAT, NR_PIPE2, NR_PPOLL, NR_READ, NR_READV, NR_REBOOT,
-    NR_RESTART_SYSCALL, NR_RT_SIGACTION, NR_RT_SIGPROCMASK, NR_RT_SIGRETURN, NR_RT_SIGSUSPEND, NR_SCHED_GETAFFINITY,
-    NR_SCHED_SETAFFINITY, NR_SCHED_YIELD, NR_SENDFILE, NR_SETPGID, NR_SETSID, NR_SET_TID_ADDRESS, NR_SYNC,
-    NR_SYSINFO, NR_TKILL, NR_UMASK, NR_UNAME, NR_UNLINKAT, NR_WAIT4, NR_WRITE, NR_WRITEV,
-};
+//! A system call's name and registers, unpacked into a typed call. Which
+//! number is which call is the architecture's own
+//! (`klib::arch::native::syscall`). Linux counterpart: the `SYSCALL_DEFINEx`
+//! wrappers (`arch/arm64/include/asm/syscall_wrapper.h:49-70`), which cast
+//! each 64-bit register to the C type of its argument.
 
 /// A system call, with each argument in its C type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,365 +166,156 @@ pub enum Syscall {
     Unknown { nr: u64 },
 }
 
-/// The call that `nr` (from `x8`) names, with its arguments (from
-/// `x0`–`x5`) cast as `SYSCALL_DEFINEx` casts them: `unsigned int` → `u32`
-/// and `int` → `i32` keep the low 32 bits, `umode_t` → `u16` the low 16,
-/// and `size_t` and pointers stay 64-bit.
-pub fn decode(nr: u64, args: [u64; 6]) -> Syscall {
-    match nr {
-        NR_GETCWD => Syscall::Getcwd { buf: args[0], size: args[1] },
-        NR_CHDIR => Syscall::Chdir { filename: args[0] },
-        NR_GETDENTS64 => Syscall::Getdents64 { fd: args[0] as u32, dirent: args[1], count: args[2] as u32 },
-        NR_NEWFSTATAT => {
-            Syscall::Newfstatat { dfd: args[0] as i32, filename: args[1], statbuf: args[2], flag: args[3] as i32 }
-        }
-        NR_FSTAT => Syscall::Fstat { fd: args[0] as u32, statbuf: args[1] },
-        NR_DUP3 => Syscall::Dup3 { oldfd: args[0] as u32, newfd: args[1] as u32, flags: args[2] as i32 },
-        NR_MKDIRAT => Syscall::Mkdirat { dfd: args[0] as i32, pathname: args[1], mode: args[2] as u16 },
-        NR_UNLINKAT => Syscall::Unlinkat { dfd: args[0] as i32, pathname: args[1], flag: args[2] as i32 },
-        NR_OPENAT => {
-            Syscall::Openat { dfd: args[0] as i32, filename: args[1], flags: args[2] as i32, mode: args[3] as u16 }
-        }
-        NR_CLOSE => Syscall::Close { fd: args[0] as u32 },
-        NR_PIPE2 => Syscall::Pipe2 { fildes: args[0], flags: args[1] as i32 },
-        NR_READ => Syscall::Read { fd: args[0] as u32, buf: args[1], count: args[2] },
-        NR_WRITE => Syscall::Write { fd: args[0] as u32, buf: args[1], count: args[2] },
-        NR_EXIT => Syscall::Exit { code: args[0] as i32 },
-        NR_EXIT_GROUP => Syscall::ExitGroup { code: args[0] as i32 },
-        NR_BRK => Syscall::Brk { brk: args[0] },
-        NR_MUNMAP => Syscall::Munmap { addr: args[0], len: args[1] },
-        NR_MMAP => Syscall::Mmap {
-            addr: args[0],
-            len: args[1],
-            prot: args[2] as i32,
-            flags: args[3] as i32,
-            fd: args[4] as i32,
-            off: args[5],
-        },
-        NR_CLONE => Syscall::Clone { flags: args[0], newsp: args[1], parent_tid: args[2], tls: args[3], child_tid: args[4] },
-        NR_EXECVE => Syscall::Execve { filename: args[0], argv: args[1], envp: args[2] },
-        NR_WAIT4 => Syscall::Wait4 { pid: args[0] as i32, wstatus: args[1], options: args[2] as i32, rusage: args[3] },
-        NR_SCHED_SETAFFINITY => Syscall::SchedSetaffinity { pid: args[0] as i32, len: args[1] as u32, mask: args[2] },
-        NR_SCHED_GETAFFINITY => Syscall::SchedGetaffinity { pid: args[0] as i32, len: args[1] as u32, mask: args[2] },
-        NR_SCHED_YIELD => Syscall::SchedYield,
-        NR_KILL => Syscall::Kill { pid: args[0] as i32, sig: args[1] as i32 },
-        NR_TKILL => Syscall::Tkill { pid: args[0] as i32, sig: args[1] as i32 },
-        NR_RT_SIGACTION => {
-            Syscall::RtSigaction { sig: args[0] as i32, act: args[1], oact: args[2], size: args[3] }
-        }
-        NR_RT_SIGPROCMASK => {
-            Syscall::RtSigprocmask { how: args[0] as i32, nset: args[1], oset: args[2], size: args[3] }
-        }
-        NR_RT_SIGSUSPEND => Syscall::RtSigsuspend { unewset: args[0], size: args[1] },
-        NR_RT_SIGRETURN => Syscall::RtSigreturn,
-        NR_REBOOT => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
-        NR_FCNTL => Syscall::Fcntl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
-        NR_IOCTL => Syscall::Ioctl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
-        NR_LSEEK => Syscall::Lseek { fd: args[0] as u32, offset: args[1] as i64, whence: args[2] as u32 },
-        NR_READV => Syscall::Readv { fd: args[0] as u32, vec: args[1], vlen: args[2] },
-        NR_SENDFILE => {
-            Syscall::Sendfile { out_fd: args[0] as u32, in_fd: args[1] as u32, offset: args[2], count: args[3] }
-        }
-        NR_WRITEV => Syscall::Writev { fd: args[0] as u32, vec: args[1], vlen: args[2] },
-        NR_PPOLL => {
-            Syscall::Ppoll { ufds: args[0], nfds: args[1] as u32, tsp: args[2], sigmask: args[3], size: args[4] }
-        }
-        NR_NANOSLEEP => Syscall::Nanosleep { rqtp: args[0], rmtp: args[1] },
-        NR_CLOCK_GETTIME => Syscall::ClockGettime { clock: args[0] as i32, tp: args[1] },
-        NR_CLOCK_GETRES => Syscall::ClockGetres { clock: args[0] as i32, tp: args[1] },
-        NR_CLOCK_NANOSLEEP => {
-            Syscall::ClockNanosleep { clock: args[0] as i32, flags: args[1] as i32, rqtp: args[2], rmtp: args[3] }
-        }
-        NR_RESTART_SYSCALL => Syscall::RestartSyscall,
-        NR_GETTIMEOFDAY => Syscall::Gettimeofday { tv: args[0], tz: args[1] },
-        NR_SYNC => Syscall::Sync,
-        NR_SET_TID_ADDRESS => Syscall::SetTidAddress { tidptr: args[0] },
-        NR_SETPGID => Syscall::Setpgid { pid: args[0] as i32, pgid: args[1] as i32 },
-        NR_GETPGID => Syscall::Getpgid { pid: args[0] as i32 },
-        NR_GETSID => Syscall::Getsid { pid: args[0] as i32 },
-        NR_SETSID => Syscall::Setsid,
-        NR_UNAME => Syscall::Uname { name: args[0] },
-        NR_SYSINFO => Syscall::Sysinfo { info: args[0] },
-        NR_UMASK => Syscall::Umask { mask: args[0] as i32 },
-        NR_GETUID | NR_GETEUID | NR_GETGID | NR_GETEGID => Syscall::Getuid,
-        NR_GETCPU => Syscall::Getcpu { cpu: args[0], node: args[1] },
-        NR_GETPID => Syscall::Getpid,
-        NR_GETPPID => Syscall::Getppid,
-        nr => Syscall::Unknown { nr },
-    }
+/// A system call that we have, without its arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    Getcwd,
+    Chdir,
+    Getdents64,
+    Newfstatat,
+    Fstat,
+    Dup3,
+    Mkdirat,
+    Unlinkat,
+    Openat,
+    Close,
+    Pipe2,
+    Read,
+    Write,
+    Exit,
+    ExitGroup,
+    Brk,
+    Munmap,
+    Mmap,
+    Clone,
+    Execve,
+    Wait4,
+    SchedSetaffinity,
+    SchedGetaffinity,
+    SchedYield,
+    Kill,
+    Tkill,
+    RtSigaction,
+    RtSigprocmask,
+    RtSigsuspend,
+    RtSigreturn,
+    Reboot,
+    Fcntl,
+    Ioctl,
+    Lseek,
+    Readv,
+    Sendfile,
+    Writev,
+    Ppoll,
+    Nanosleep,
+    ClockGettime,
+    ClockGetres,
+    ClockNanosleep,
+    RestartSyscall,
+    Gettimeofday,
+    Sync,
+    SetTidAddress,
+    Setpgid,
+    Getpgid,
+    Getsid,
+    Setsid,
+    Uname,
+    Sysinfo,
+    Umask,
+    Getuid,
+    Getcpu,
+    Getpid,
+    Getppid,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_unknown_numbers() {
-        assert_eq!(decode(u64::MAX, [0; 6]), Syscall::Unknown { nr: u64::MAX });
-        assert_eq!(decode(283, [0; 6]), Syscall::Unknown { nr: 283 }); // membarrier
-    }
-
-    #[test]
-    fn decode_file_calls() {
-        // Garbage in the high half of every register; the low half counts
-        // for an `int`, and only 16 bits for a `umode_t`.
-        const HIGH: u64 = 0x1_0000_0000;
-        assert_eq!(
-            decode(63, [HIGH | 3, 0x7f_0000_1000, HIGH | 5, 9, 9, 9]),
-            Syscall::Read { fd: 3, buf: 0x7f_0000_1000, count: HIGH | 5 }
-        );
-        assert_eq!(
-            decode(56, [u64::MAX - 99, 0x7f_0000_1000, HIGH | 0x8_0041, 0x1_01ed, 9, 9]),
-            Syscall::Openat { dfd: -100, filename: 0x7f_0000_1000, flags: 0x8_0041, mode: 0o755 }
-        );
-        assert_eq!(decode(57, [HIGH | 3, 9, 9, 9, 9, 9]), Syscall::Close { fd: 3 });
-        assert_eq!(
-            decode(24, [HIGH | 3, HIGH | 0xffff_ffff, HIGH | 0x8_0000, 9, 9, 9]),
-            Syscall::Dup3 { oldfd: 3, newfd: u32::MAX, flags: 0x8_0000 }
-        );
-        assert_eq!(
-            decode(59, [0x7f_0000_1000, HIGH | 0x800, 9, 9, 9, 9]),
-            Syscall::Pipe2 { fildes: 0x7f_0000_1000, flags: 0x800 }
-        );
-        assert_eq!(
-            decode(35, [HIGH | 0xffff_ff9c, 0x7f_0000_1000, HIGH | 0x200, 9, 9, 9]),
-            Syscall::Unlinkat { dfd: -100, pathname: 0x7f_0000_1000, flag: 0x200 }
-        );
-        assert_eq!(
-            decode(34, [HIGH | 0xffff_ff9c, 0x7f_0000_1000, HIGH | 0x1_01ff, 9, 9, 9]),
-            Syscall::Mkdirat { dfd: -100, pathname: 0x7f_0000_1000, mode: 0o777 }
-        );
-    }
-
-    #[test]
-    fn decode_directory_and_stat_calls() {
-        const HIGH: u64 = 0x1_0000_0000;
-        assert_eq!(
-            decode(17, [0x7f_0000_1000, HIGH | 3, 9, 9, 9, 9]),
-            Syscall::Getcwd { buf: 0x7f_0000_1000, size: HIGH | 3 }
-        );
-        assert_eq!(decode(49, [0x7f_0000_1000, 9, 9, 9, 9, 9]), Syscall::Chdir { filename: 0x7f_0000_1000 });
-        assert_eq!(
-            decode(61, [HIGH | 3, 0x7f_0000_1000, HIGH | 100, 9, 9, 9]),
-            Syscall::Getdents64 { fd: 3, dirent: 0x7f_0000_1000, count: 100 }
-        );
-        assert_eq!(
-            decode(79, [HIGH | 0xffff_ff9c, 0x7f_0000_1000, 0x7f_0000_2000, HIGH | 0x1000, 9, 9]),
-            Syscall::Newfstatat { dfd: -100, filename: 0x7f_0000_1000, statbuf: 0x7f_0000_2000, flag: 0x1000 }
-        );
-        assert_eq!(
-            decode(80, [HIGH | 3, 0x7f_0000_1000, 9, 9, 9, 9]),
-            Syscall::Fstat { fd: 3, statbuf: 0x7f_0000_1000 }
-        );
-    }
-
-    #[test]
-    fn decode_seek_and_copies() {
-        const HIGH: u64 = 0x1_0000_0000;
-        assert_eq!(decode(62, [HIGH | 3, u64::MAX, HIGH | 1, 9, 9, 9]), Syscall::Lseek { fd: 3, offset: -1, whence: 1 });
-        assert_eq!(
-            decode(65, [HIGH | 3, 0x7f_0000_1000, HIGH | 2, 9, 9, 9]),
-            Syscall::Readv { fd: 3, vec: 0x7f_0000_1000, vlen: HIGH | 2 }
-        );
-        assert_eq!(
-            decode(71, [HIGH | 4, HIGH | 3, 0x7f_0000_1000, HIGH | 2, 9, 9]),
-            Syscall::Sendfile { out_fd: 4, in_fd: 3, offset: 0x7f_0000_1000, count: HIGH | 2 }
-        );
-    }
-
-    #[test]
-    fn decode_small_calls() {
-        const HIGH: u64 = 0x1_0000_0000;
-        assert_eq!(
-            decode(25, [HIGH | 3, HIGH | 1030, HIGH | 10, 9, 9, 9]),
-            Syscall::Fcntl { fd: 3, cmd: 1030, arg: HIGH | 10 }
-        );
-        assert_eq!(
-            decode(66, [HIGH | 3, 0x7f_0000_1000, HIGH | 2, 9, 9, 9]),
-            Syscall::Writev { fd: 3, vec: 0x7f_0000_1000, vlen: HIGH | 2 }
-        );
-        assert_eq!(decode(81, [5; 6]), Syscall::Sync);
-        assert_eq!(decode(96, [0x7f_0000_1000; 6]), Syscall::SetTidAddress { tidptr: 0x7f_0000_1000 });
-        assert_eq!(decode(160, [0x7f_0000_1000; 6]), Syscall::Uname { name: 0x7f_0000_1000 });
-        assert_eq!(decode(166, [HIGH | 0o22; 6]), Syscall::Umask { mask: 0o22 });
-        assert_eq!(decode(179, [0x7f_0000_1000; 6]), Syscall::Sysinfo { info: 0x7f_0000_1000 });
-        for nr in 174..=177 {
-            assert_eq!(decode(nr, [5; 6]), Syscall::Getuid, "{nr}");
-        }
-    }
-
-    #[test]
-    fn decode_unpacks_like_c() {
-        assert_eq!(decode(64, [1, 0x40_0100, 5, 0, 0, 0]), Syscall::Write { fd: 1, buf: 0x40_0100, count: 5 });
-        assert_eq!(decode(64, [0x1_0000_0001, 0, 0, 0, 0, 0]), Syscall::Write { fd: 1, buf: 0, count: 0 });
-        assert_eq!(decode(93, [0x12a, 0, 0, 0, 0, 0]), Syscall::Exit { code: 0x12a });
-        assert_eq!(decode(93, [u64::MAX, 0, 0, 0, 0, 0]), Syscall::Exit { code: -1 });
-        assert_eq!(decode(94, [3, 0, 0, 0, 0, 0]), Syscall::ExitGroup { code: 3 });
-    }
-
-    #[test]
-    fn decode_memory_calls() {
-        assert_eq!(decode(214, [0x1_0000_0001, 9, 9, 9, 9, 9]), Syscall::Brk { brk: 0x1_0000_0001 });
-        assert_eq!(
-            decode(215, [0x1000_0000, 0x1_0000_1000, 9, 9, 9, 9]),
-            Syscall::Munmap { addr: 0x1000_0000, len: 0x1_0000_1000 }
-        );
-        // `-1` as an `int`: the high half may be zeros.
-        assert_eq!(
-            decode(222, [0x1000_0000, 0x1_0000_1000, 0x7_0000_0003, 0x22, 0xffff_ffff, 0x1_0000_0000]),
-            Syscall::Mmap { addr: 0x1000_0000, len: 0x1_0000_1000, prot: 3, flags: 0x22, fd: -1, off: 0x1_0000_0000 }
-        );
-    }
-
-    #[test]
-    fn decode_clone_backwards_order() {
-        // arm64 has CLONE_BACKWARDS: (flags, newsp, parent_tid, tls, child_tid).
-        assert_eq!(
-            decode(220, [17, 0x7000, 0x10, 0x20, 0x30, 99]),
-            Syscall::Clone { flags: 17, newsp: 0x7000, parent_tid: 0x10, tls: 0x20, child_tid: 0x30 }
-        );
-    }
-
-    #[test]
-    fn decode_wait4_casts() {
-        assert_eq!(
-            decode(260, [u64::MAX, 0x3fff_fff0, 1, 0, 7, 7]),
-            Syscall::Wait4 { pid: -1, wstatus: 0x3fff_fff0, options: 1, rusage: 0 }
-        );
-        // `pid_t` and `int` keep the low 32 bits.
-        assert_eq!(
-            decode(260, [0x1_0000_000a, 0, 0x1_4000_0000, 0x10, 0, 0]),
-            Syscall::Wait4 { pid: 10, wstatus: 0, options: 0x4000_0000, rusage: 0x10 }
-        );
-        assert_eq!(decode(260, [0x8000_0000, 0, 0, 0, 0, 0]), Syscall::Wait4 { pid: i32::MIN, wstatus: 0, options: 0, rusage: 0 });
-    }
-
-    #[test]
-    fn decode_execve() {
-        assert_eq!(
-            decode(221, [0x40_1000, 0x3fff_ff00, 0, 9, 9, 9]),
-            Syscall::Execve { filename: 0x40_1000, argv: 0x3fff_ff00, envp: 0 }
-        );
-    }
-
-    #[test]
-    fn decode_sched_yield() {
-        assert_eq!(decode(124, [7; 6]), Syscall::SchedYield);
-    }
-
-    #[test]
-    fn decode_affinity_calls() {
-        // `pid_t` and `unsigned int` keep the low 32 bits; the pointers stay.
-        const HIGH: u64 = 0x1_0000_0000;
-        assert_eq!(
-            decode(122, [HIGH | 5, HIGH | 8, 0x7f_0000_1000, 9, 9, 9]),
-            Syscall::SchedSetaffinity { pid: 5, len: 8, mask: 0x7f_0000_1000 }
-        );
-        assert_eq!(
-            decode(123, [0xffff_ffff, HIGH | 128, 0x7f_0000_1000, 9, 9, 9]),
-            Syscall::SchedGetaffinity { pid: -1, len: 128, mask: 0x7f_0000_1000 }
-        );
-        assert_eq!(
-            decode(168, [0x7f_0000_1000, 0x7f_0000_2000, 9, 9, 9, 9]),
-            Syscall::Getcpu { cpu: 0x7f_0000_1000, node: 0x7f_0000_2000 }
-        );
-    }
-
-    #[test]
-    fn decode_signal_calls() {
-        // `pid_t` and `int` keep the low 32 bits: 0x1_0000_0109 is 265, not 9.
-        const HIGH: u64 = 0x1_0000_0000;
-        assert_eq!(decode(129, [HIGH | 5, HIGH | 265, 9, 9, 9, 9]), Syscall::Kill { pid: 5, sig: 265 });
-        assert_eq!(decode(129, [u64::MAX, 0xffff_ffff, 9, 9, 9, 9]), Syscall::Kill { pid: -1, sig: -1 });
-        assert_eq!(decode(130, [HIGH | 5, 15, 9, 9, 9, 9]), Syscall::Tkill { pid: 5, sig: 15 });
-        assert_eq!(
-            decode(134, [HIGH | 17, 0x7f_0000_1000, 0x7f_0000_2000, HIGH | 8, 9, 9]),
-            Syscall::RtSigaction { sig: 17, act: 0x7f_0000_1000, oact: 0x7f_0000_2000, size: HIGH | 8 }
-        );
-        assert_eq!(
-            decode(135, [HIGH | 2, 0x7f_0000_1000, 0, 8, 9, 9]),
-            Syscall::RtSigprocmask { how: 2, nset: 0x7f_0000_1000, oset: 0, size: 8 }
-        );
-        assert_eq!(decode(139, [5; 6]), Syscall::RtSigreturn);
-        assert_eq!(
-            decode(133, [0x7f_0000_1000, HIGH | 8, 9, 9, 9, 9]),
-            Syscall::RtSigsuspend { unewset: 0x7f_0000_1000, size: HIGH | 8 }
-        );
-    }
-
-    #[test]
-    fn decode_ioctl() {
-        // musl passes the request as an `int`: the high half says nothing.
-        assert_eq!(
-            decode(29, [0x1_0000_0000, 0xffff_ffff_0000_5401, 0x7f_0000_1000, 9, 9, 9]),
-            Syscall::Ioctl { fd: 0, cmd: 0x5401, arg: 0x7f_0000_1000 }
-        );
-    }
-
-    #[test]
-    fn decode_groups_and_sessions() {
-        let junk = 0xdead_beef_0000_0000;
-        assert_eq!(decode(154, [junk | 7, junk | 0xffff_ffff, 9, 9, 9, 9]), Syscall::Setpgid { pid: 7, pgid: -1 });
-        assert_eq!(decode(155, [junk | 7, 9, 9, 9, 9, 9]), Syscall::Getpgid { pid: 7 });
-        assert_eq!(decode(156, [junk | 0xffff_ffff, 9, 9, 9, 9, 9]), Syscall::Getsid { pid: -1 });
-        assert_eq!(decode(157, [9; 6]), Syscall::Setsid);
-    }
-
-    #[test]
-    fn decode_waiting_calls() {
-        assert_eq!(
-            decode(73, [0x7f_0000_1000, 0x1_0000_0002, 0x7f_0000_2000, 0x7f_0000_3000, 0x1_0000_0008, 9]),
-            Syscall::Ppoll {
-                ufds: 0x7f_0000_1000,
-                nfds: 2,
-                tsp: 0x7f_0000_2000,
-                sigmask: 0x7f_0000_3000,
-                size: 0x1_0000_0008
+impl Call {
+    /// The call with its arguments cast as `SYSCALL_DEFINEx` casts them:
+    /// `unsigned int` → `u32` and `int` → `i32` keep the low 32 bits,
+    /// `umode_t` → `u16` the low 16, and `size_t` and pointers stay 64-bit.
+    ///
+    /// `args` are in the order of the generic table. `clone` is the one call
+    /// whose order differs between architectures: here it is `(flags, newsp,
+    /// parent_tid, tls, child_tid)`, as with `CLONE_BACKWARDS`.
+    pub fn with_args(self, args: [u64; 6]) -> Syscall {
+        match self {
+            Call::Getcwd => Syscall::Getcwd { buf: args[0], size: args[1] },
+            Call::Chdir => Syscall::Chdir { filename: args[0] },
+            Call::Getdents64 => Syscall::Getdents64 { fd: args[0] as u32, dirent: args[1], count: args[2] as u32 },
+            Call::Newfstatat => {
+                Syscall::Newfstatat { dfd: args[0] as i32, filename: args[1], statbuf: args[2], flag: args[3] as i32 }
             }
-        );
-        assert_eq!(
-            decode(101, [0x7f_0000_1000, 0x7f_0000_2000, 9, 9, 9, 9]),
-            Syscall::Nanosleep { rqtp: 0x7f_0000_1000, rmtp: 0x7f_0000_2000 }
-        );
-    }
-
-    #[test]
-    fn decode_clock_calls() {
-        const HIGH: u64 = 0x1_0000_0000;
-        assert_eq!(
-            decode(113, [HIGH | 1, 0x7f_0000_1000, 9, 9, 9, 9]),
-            Syscall::ClockGettime { clock: 1, tp: 0x7f_0000_1000 }
-        );
-        assert_eq!(decode(114, [HIGH | 0xffff_ffff, 0, 9, 9, 9, 9]), Syscall::ClockGetres { clock: -1, tp: 0 });
-        assert_eq!(
-            decode(169, [0x7f_0000_1000, HIGH, 9, 9, 9, 9]),
-            Syscall::Gettimeofday { tv: 0x7f_0000_1000, tz: HIGH }
-        );
-        assert_eq!(
-            decode(115, [HIGH, HIGH | 1, 0x7f_0000_1000, HIGH, 9, 9]),
-            Syscall::ClockNanosleep { clock: 0, flags: 1, rqtp: 0x7f_0000_1000, rmtp: HIGH }
-        );
-        assert_eq!(decode(128, [9; 6]), Syscall::RestartSyscall);
-    }
-
-    #[test]
-    fn decode_reboot() {
-        // `reboot(LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, CMD_POWER_OFF, 0)`:
-        // 0xfee1dead does not fit an `int`, so `magic1` is negative.
-        assert_eq!(
-            decode(142, [0xfee1_dead, 672_274_793, 0x4321_fedc, 0, 9, 9]),
-            Syscall::Reboot { magic1: 0xfee1_dead_u32 as i32, magic2: 672_274_793, cmd: 0x4321_fedc, arg: 0 }
-        );
-        // `int` and `unsigned int` keep the low 32 bits; the pointer stays 64-bit.
-        assert_eq!(
-            decode(142, [0xffff_ffff_fee1_dead, 0x1_0000_0005, 0x7_0000_0001, 0x1_0000_0000, 0, 0]),
-            Syscall::Reboot { magic1: 0xfee1_dead_u32 as i32, magic2: 5, cmd: 1, arg: 0x1_0000_0000 }
-        );
-    }
-
-    #[test]
-    fn decode_getpid_getppid() {
-        assert_eq!(decode(172, [5; 6]), Syscall::Getpid);
-        assert_eq!(decode(173, [5; 6]), Syscall::Getppid);
+            Call::Fstat => Syscall::Fstat { fd: args[0] as u32, statbuf: args[1] },
+            Call::Dup3 => Syscall::Dup3 { oldfd: args[0] as u32, newfd: args[1] as u32, flags: args[2] as i32 },
+            Call::Mkdirat => Syscall::Mkdirat { dfd: args[0] as i32, pathname: args[1], mode: args[2] as u16 },
+            Call::Unlinkat => Syscall::Unlinkat { dfd: args[0] as i32, pathname: args[1], flag: args[2] as i32 },
+            Call::Openat => {
+                Syscall::Openat { dfd: args[0] as i32, filename: args[1], flags: args[2] as i32, mode: args[3] as u16 }
+            }
+            Call::Close => Syscall::Close { fd: args[0] as u32 },
+            Call::Pipe2 => Syscall::Pipe2 { fildes: args[0], flags: args[1] as i32 },
+            Call::Read => Syscall::Read { fd: args[0] as u32, buf: args[1], count: args[2] },
+            Call::Write => Syscall::Write { fd: args[0] as u32, buf: args[1], count: args[2] },
+            Call::Exit => Syscall::Exit { code: args[0] as i32 },
+            Call::ExitGroup => Syscall::ExitGroup { code: args[0] as i32 },
+            Call::Brk => Syscall::Brk { brk: args[0] },
+            Call::Munmap => Syscall::Munmap { addr: args[0], len: args[1] },
+            Call::Mmap => Syscall::Mmap {
+                addr: args[0],
+                len: args[1],
+                prot: args[2] as i32,
+                flags: args[3] as i32,
+                fd: args[4] as i32,
+                off: args[5],
+            },
+            Call::Clone => Syscall::Clone { flags: args[0], newsp: args[1], parent_tid: args[2], tls: args[3], child_tid: args[4] },
+            Call::Execve => Syscall::Execve { filename: args[0], argv: args[1], envp: args[2] },
+            Call::Wait4 => Syscall::Wait4 { pid: args[0] as i32, wstatus: args[1], options: args[2] as i32, rusage: args[3] },
+            Call::SchedSetaffinity => Syscall::SchedSetaffinity { pid: args[0] as i32, len: args[1] as u32, mask: args[2] },
+            Call::SchedGetaffinity => Syscall::SchedGetaffinity { pid: args[0] as i32, len: args[1] as u32, mask: args[2] },
+            Call::SchedYield => Syscall::SchedYield,
+            Call::Kill => Syscall::Kill { pid: args[0] as i32, sig: args[1] as i32 },
+            Call::Tkill => Syscall::Tkill { pid: args[0] as i32, sig: args[1] as i32 },
+            Call::RtSigaction => {
+                Syscall::RtSigaction { sig: args[0] as i32, act: args[1], oact: args[2], size: args[3] }
+            }
+            Call::RtSigprocmask => {
+                Syscall::RtSigprocmask { how: args[0] as i32, nset: args[1], oset: args[2], size: args[3] }
+            }
+            Call::RtSigsuspend => Syscall::RtSigsuspend { unewset: args[0], size: args[1] },
+            Call::RtSigreturn => Syscall::RtSigreturn,
+            Call::Reboot => Syscall::Reboot { magic1: args[0] as i32, magic2: args[1] as i32, cmd: args[2] as u32, arg: args[3] },
+            Call::Fcntl => Syscall::Fcntl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
+            Call::Ioctl => Syscall::Ioctl { fd: args[0] as u32, cmd: args[1] as u32, arg: args[2] },
+            Call::Lseek => Syscall::Lseek { fd: args[0] as u32, offset: args[1] as i64, whence: args[2] as u32 },
+            Call::Readv => Syscall::Readv { fd: args[0] as u32, vec: args[1], vlen: args[2] },
+            Call::Sendfile => {
+                Syscall::Sendfile { out_fd: args[0] as u32, in_fd: args[1] as u32, offset: args[2], count: args[3] }
+            }
+            Call::Writev => Syscall::Writev { fd: args[0] as u32, vec: args[1], vlen: args[2] },
+            Call::Ppoll => {
+                Syscall::Ppoll { ufds: args[0], nfds: args[1] as u32, tsp: args[2], sigmask: args[3], size: args[4] }
+            }
+            Call::Nanosleep => Syscall::Nanosleep { rqtp: args[0], rmtp: args[1] },
+            Call::ClockGettime => Syscall::ClockGettime { clock: args[0] as i32, tp: args[1] },
+            Call::ClockGetres => Syscall::ClockGetres { clock: args[0] as i32, tp: args[1] },
+            Call::ClockNanosleep => {
+                Syscall::ClockNanosleep { clock: args[0] as i32, flags: args[1] as i32, rqtp: args[2], rmtp: args[3] }
+            }
+            Call::RestartSyscall => Syscall::RestartSyscall,
+            Call::Gettimeofday => Syscall::Gettimeofday { tv: args[0], tz: args[1] },
+            Call::Sync => Syscall::Sync,
+            Call::SetTidAddress => Syscall::SetTidAddress { tidptr: args[0] },
+            Call::Setpgid => Syscall::Setpgid { pid: args[0] as i32, pgid: args[1] as i32 },
+            Call::Getpgid => Syscall::Getpgid { pid: args[0] as i32 },
+            Call::Getsid => Syscall::Getsid { pid: args[0] as i32 },
+            Call::Setsid => Syscall::Setsid,
+            Call::Uname => Syscall::Uname { name: args[0] },
+            Call::Sysinfo => Syscall::Sysinfo { info: args[0] },
+            Call::Umask => Syscall::Umask { mask: args[0] as i32 },
+            Call::Getuid => Syscall::Getuid,
+            Call::Getcpu => Syscall::Getcpu { cpu: args[0], node: args[1] },
+            Call::Getpid => Syscall::Getpid,
+            Call::Getppid => Syscall::Getppid,
+        }
     }
 }

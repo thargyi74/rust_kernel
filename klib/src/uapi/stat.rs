@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! What user space sees of a file: the type bits of a mode, the bytes of
-//! `struct stat`, and the records of `getdents64`. Linux counterparts:
-//! `include/uapi/linux/stat.h:9-16`, `include/uapi/asm-generic/stat.h:24-50`
-//! and `include/linux/dirent.h:5-11`.
+//! What user space sees of a file: the type bits of a mode, what a `struct
+//! stat` holds, and the records of `getdents64`. The bytes of `struct stat`
+//! are the architecture's own (`klib::arch::native::uapi`). Linux
+//! counterparts: `include/uapi/linux/stat.h:9-16` and
+//! `include/linux/dirent.h:5-11`.
 
 /// All the type bits.
 pub const S_IFMT: u32 = 0o170_000;
@@ -13,11 +14,6 @@ pub const S_IFBLK: u32 = 0o060_000;
 pub const S_IFDIR: u32 = 0o040_000;
 pub const S_IFCHR: u32 = 0o020_000;
 pub const S_IFIFO: u32 = 0o010_000;
-
-/// The size of `struct stat`.
-pub const STAT_SIZE: usize = 128;
-/// `st_blksize`: the best size for one read or write.
-const BLKSIZE: u32 = 4096;
 
 /// What `newfstatat` and `fstat` tell about a file. The owner and the group
 /// are always 0, and so are all times (M6 plan, Decision 17).
@@ -31,26 +27,6 @@ pub struct Stat {
     /// The device number of a device file, as [`encode_dev`] gives it.
     pub rdev: u64,
     pub size: i64,
-}
-
-impl Stat {
-    /// The bytes of `struct stat` on arm64 (`cp_new_stat`,
-    /// `fs/stat.c:466-506`). Everything without a value here is 0, the
-    /// padding too.
-    pub fn to_bytes(&self) -> [u8; STAT_SIZE] {
-        let mut b = [0; STAT_SIZE];
-        b[0..8].copy_from_slice(&self.dev.to_le_bytes());
-        b[8..16].copy_from_slice(&self.ino.to_le_bytes());
-        b[16..20].copy_from_slice(&self.mode.to_le_bytes());
-        b[20..24].copy_from_slice(&self.nlink.to_le_bytes());
-        b[32..40].copy_from_slice(&self.rdev.to_le_bytes());
-        b[48..56].copy_from_slice(&self.size.to_le_bytes());
-        b[56..60].copy_from_slice(&BLKSIZE.to_le_bytes());
-        // `st_blocks` counts 512-byte blocks.
-        let blocks = self.size / 512 + i64::from(self.size % 512 != 0);
-        b[64..72].copy_from_slice(&blocks.to_le_bytes());
-        b
-    }
 }
 
 /// A device number as user space sees it (`new_encode_dev`,
@@ -92,31 +68,6 @@ pub fn dirent64(ino: u64, off: i64, kind: u8, name: &[u8], out: &mut [u8; DIRENT
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stat_layout() {
-        let stat = Stat { dev: 0x11, ino: 0x22, mode: 0o100_644, nlink: 3, rdev: 0x501, size: 12_289 };
-        let b = stat.to_bytes();
-        let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-        assert_eq!((u64_at(0), u64_at(8)), (0x11, 0x22));
-        assert_eq!((u32_at(16), u32_at(20)), (0o100_644, 3));
-        assert_eq!((u64_at(32), u64_at(48)), (0x501, 12_289));
-        assert_eq!((u32_at(56), u64_at(64)), (4096, 25));
-        // Owner, padding, times and the unused end.
-        assert!(b[24..32].iter().chain(&b[40..48]).chain(&b[60..64]).chain(&b[72..]).all(|&x| x == 0));
-    }
-
-    #[test]
-    fn blocks_round_up() {
-        let blocks = |size| {
-            let b = Stat { dev: 0, ino: 0, mode: 0, nlink: 0, rdev: 0, size }.to_bytes();
-            i64::from_le_bytes(b[64..72].try_into().unwrap())
-        };
-        assert_eq!([0, 1, 512, 513, 12_288].map(blocks), [0, 1, 1, 2, 24]);
-        // No overflow, whatever the size.
-        assert_eq!(blocks(i64::MAX), i64::MAX / 512 + 1);
-    }
 
     #[test]
     fn device_numbers() {

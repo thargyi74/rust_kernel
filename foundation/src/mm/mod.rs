@@ -11,7 +11,7 @@ use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
 use klib::mm::buddy::{BuddyAllocator, Frame, PageBlock};
-use klib::mm::layout::{ImageLayout, LinearMap, THREAD_ALIGN, THREAD_SIZE, ioremap_va};
+use klib::mm::layout::{ImageLayout, LinearMap, PAGE_OFFSET, THREAD_ALIGN, THREAD_SIZE, ioremap_va};
 use klib::mm::map::MapError;
 use klib::mm::memblock::{MAX_REGIONS, Memblock, MemblockError};
 
@@ -169,7 +169,7 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
         n_devices += 1;
     }
     let lowest = memblock.memory().iter().map(|r| r.start()).min();
-    let lm = LinearMap::new(lowest.ok_or(PagingError::Map(MapError::ImageOutsideRam))?);
+    let lm = LinearMap::new(PAGE_OFFSET, lowest.ok_or(PagingError::Map(MapError::ImageOutsideRam))?);
     // `enable_paging` borrows the memblock mutably, so copy the RAM list.
     let mut ram = [PhysRange::EMPTY; MAX_REGIONS];
     let n = memblock.memory().len().min(MAX_REGIONS);

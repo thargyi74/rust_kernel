@@ -34,9 +34,9 @@ use crate::pr_info;
 use crate::time::hrtimer::sys_nanosleep;
 use crate::time::posix_timers::{sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_gettimeofday};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use klib::syscall::{Syscall, decode};
+use klib::arch::native::syscall::{decode, syscall_name};
+use klib::syscall::Syscall;
 use klib::uapi::errno::ENOSYS;
-use klib::uapi::syscall_names::syscall_name;
 
 /// A bit for each system-call number that `report_unknown` has named. Plain
 /// loads and stores: if two CPUs are here at once, a bit can get lost, and a

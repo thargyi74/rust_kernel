@@ -3,6 +3,8 @@
 //! mistake. Linux counterpart: `phys_addr_t`, `__pa`/`__va` and the PFN
 //! helpers in `include/linux/pfn.h`.
 
+use crate::arch::native::layout::is_canonical;
+
 /// log2 of the page size (Linux: `PAGE_SHIFT` with 4 KiB pages).
 pub const PAGE_SHIFT: u32 = 12;
 pub const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
@@ -14,7 +16,8 @@ pub const MAX_PHYS: u64 = 1 << 48;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhysAddr(u64);
 
-/// A canonical virtual address: bits 63:48 are all 0 or all 1.
+/// A canonical virtual address: one that the CPU can use
+/// (`klib::arch::native::layout::is_canonical`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VirtAddr(u64);
 
@@ -58,12 +61,9 @@ impl PhysAddr {
 }
 
 impl VirtAddr {
-    /// `None` unless `addr` is canonical for 48-bit virtual addresses.
+    /// `None` unless `addr` is canonical.
     pub fn new(addr: u64) -> Option<Self> {
-        match addr >> 48 {
-            0 | 0xffff => Some(VirtAddr(addr)),
-            _ => None,
-        }
+        is_canonical(addr).then_some(VirtAddr(addr))
     }
 
     pub const fn as_u64(self) -> u64 {

@@ -3,11 +3,13 @@
 //! `paging_init` with `map_mem`/`map_kernel` (`arch/arm64/mm/mmu.c`), and
 //! `early_pgtable_alloc`, which also takes table pages from memblock.
 
-use klib::arch::aarch64::pgtable::{ENTRIES, Table, TableMemory, map};
+use klib::arch::aarch64::Pte;
+use klib::arch::aarch64::layout::{Root, boot_mappings};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
-use klib::mm::layout::{ImageLayout, LinearMap, Root, boot_mappings};
+use klib::mm::layout::{ImageLayout, LinearMap};
 use klib::mm::map::MapError;
 use klib::mm::memblock::Memblock;
+use klib::mm::pgtable::{ENTRIES, Table, TableMemory, map};
 
 unsafe extern "C" {
     // Section boundaries from kernel.ld, all page-aligned.
@@ -96,7 +98,7 @@ impl TableMemory for EarlyTables<'_> {
     }
 }
 
-/// Builds the boot tables (layout B, see `klib::mm::layout`) in pages from
+/// Builds the boot tables (layout B, see `klib::arch::aarch64::layout`) in pages from
 /// `memblock`, then turns the MMU on. Returns the two roots, `(low, high)`.
 ///
 /// The devices are mapped only at their `ioremap` addresses in `TTBR1`, so
@@ -128,7 +130,7 @@ pub(crate) unsafe fn enable_paging(
             Root::Low => low,
             Root::High => high,
         };
-        map(&mut tables, root, &m)
+        map::<Pte>(&mut tables, root, &m)
     })?;
     // SAFETY: the MMU is off (caller). `low` maps the running image (text,
     // with this code; rodata; data; the stack, but not its guard page) and

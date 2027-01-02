@@ -7,5 +7,6 @@ pub mod layout;
 pub mod map;
 pub mod memblock;
 pub mod mmap;
+pub mod pgtable;
 pub mod slab;
 pub mod vma;
