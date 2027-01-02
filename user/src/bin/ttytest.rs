@@ -184,7 +184,7 @@ fn long_line() -> Result<(), u8> {
         check(n > 0 && done + n <= LONGEST + 1, 4)?;
         for (i, &b) in buf[..n].iter().enumerate() {
             let at = done + i;
-            // The same rule as `LONG_LINE` in `xtask/src/scenarios.rs`.
+            // The same rule as `LONG_LINE` in `xtask/src/scenarios/mod.rs`.
             let want = if at == LONGEST { b'\n' } else { b'a' + (at % 26) as u8 };
             check(b == want, 4)?;
         }
@@ -279,7 +279,7 @@ fn nonblocking() -> Result<(), u8> {
 fn poll_the_terminal(normal: &[u8; 36]) -> Result<(), u8> {
     check(sys::tcsets(0, TCSETS, &without(normal, ICANON | ECHO)) == 0, 9)?;
     let mut fds = [PollFd::new(0, POLLIN)];
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     check(ppoll(&mut fds, Some(50)) == 0 && fds[0].revents == 0, 9)?;
     check(sys::ms_since(start) >= 50, 9)?;
     // Output never has to wait.
@@ -302,7 +302,7 @@ extern "C" fn on_child(_: i32, _: u64, _: u64) {
 /// Step 10: a sleep is not too short, and a handler ends it.
 fn sleeping() -> Result<(), u8> {
     let mut rem = [-1; 2];
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     check(nanosleep(0, 30_000_000, &mut rem) == 0, 10)?;
     let limit = if sys::under_load() { SLEEP_LIMIT_LOAD_MS } else { SLEEP_LIMIT_MS };
     check((30..=limit).contains(&sys::ms_since(start)), 10)?;
@@ -339,7 +339,7 @@ fn wait(pid: i32, status: &mut i32) -> i64 {
     if !sys::under_load() {
         return sys::wait4(pid, status, 0);
     }
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     loop {
         let reaped = sys::wait4(pid, status, WNOHANG);
         if reaped != 0 || sys::ms_since(start) > CHILD_LIMIT_MS {
@@ -499,7 +499,7 @@ fn job(program: impl FnOnce() -> bool) -> i32 {
 
 /// What `wait4` says about the child `pid`, or -1 if it says nothing in time.
 fn status_in_time(pid: i32, options: i32) -> i32 {
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     let mut status = -1;
     while pid > 0 && sys::ms_since(start) <= sys::patience(LONG_MS) {
         let reaped = sys::wait4(pid, &mut status, options | WNOHANG);
@@ -536,7 +536,7 @@ fn wait_for_the_front() {
 /// Whether the next line that can be read from `keys` ([`open_keys`]) is `want`,
 /// and comes in time.
 fn line_in_time(keys: u32, want: &[u8]) -> bool {
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     let mut buf = [0; 64];
     while sys::ms_since(start) <= sys::patience(LONG_MS) {
         let n = sys::read(keys, &mut buf);
@@ -658,7 +658,7 @@ fn everything_at_once(me: i32) -> Result<(), u8> {
     let mut asked = 0;
     let mut seen = 0u64;
     let mut good = true;
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     while good && seen.count_ones() < LINES && sys::ms_since(start) <= LINES_LIMIT_MS {
         if seen.count_ones() == asked * BATCH {
             ready(asks[asked as usize]);

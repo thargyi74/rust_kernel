@@ -257,10 +257,10 @@ extern "C" fn outlives_its_parent(parent: u64) -> ! {
     if sys::write(PIPE[1] as u32, b"r") != 1 {
         sys::exit(2);
     }
-    let limit = sys::read_cntfrq() * sys::patience(LIMIT_MS) / 1000;
-    let start = sys::read_cntvct();
+    let limit = sys::counter_rate() * sys::patience(LIMIT_MS) / 1000;
+    let start = sys::counter();
     while sys::getppid() as u64 == parent {
-        if sys::read_cntvct().wrapping_sub(start) > limit {
+        if sys::counter().wrapping_sub(start) > limit {
             sys::exit(3);
         }
         sys::sched_yield();

@@ -229,7 +229,7 @@ impl Lane {
             leader,
             state: State::Runs,
             from: Some(from),
-            heard: sys::read_cntvct(),
+            heard: sys::counter(),
             line: Text::EMPTY,
             place: Text::EMPTY,
             said: Text::EMPTY,
@@ -253,7 +253,7 @@ impl Lane {
                 self.from = None;
                 return;
             }
-            self.heard = sys::read_cntvct();
+            self.heard = sys::counter();
             for &byte in &buf[..n as usize] {
                 if byte == b'\n' {
                     self.take_line();
@@ -311,7 +311,7 @@ impl Lane {
 
 /// Starts all lanes, waits for them, and reports. True if all is good.
 fn run() -> bool {
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     let mut lanes: [Option<Lane>; LANES.len()] = [None; LANES.len()];
     for (i, programs) in LANES.iter().enumerate() {
         lanes[i] = Lane::start(i as u64 + 1, programs, &lanes);
@@ -374,7 +374,7 @@ fn reap(lanes: &mut [Option<Lane>]) -> u64 {
 /// Waits until this program has no child any more, and returns how many it
 /// reaped. `None` if one does not end.
 fn last_orphans(lanes: &mut [Option<Lane>]) -> Option<u64> {
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     let mut orphans = 0;
     loop {
         orphans += reap(lanes);

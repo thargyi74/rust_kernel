@@ -3,6 +3,7 @@
 //! Linux counterpart: `scripts/` and the top-level `Makefile`.
 #![forbid(unsafe_code)]
 
+mod arch;
 mod bootlog;
 mod busybox;
 mod cpio;
@@ -14,16 +15,13 @@ mod script;
 #[cfg(test)]
 mod temp_dir;
 
+use arch::{Arch, Boot};
 use initramfs::Archive;
 use qemu::Exit;
-use scenarios::{SCENARIOS, Scenario};
+use scenarios::{Scenario, scenarios};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
-
-/// Bare-metal target for the kernel crates (see rust-toolchain.toml). The
-/// user programs use it too.
-const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
 /// The user programs in the boot archive (`user/src/bin`): `init`, then
 /// the programs in the order `init` runs them, then `ttytest`, `vforksmp` and
@@ -37,24 +35,7 @@ const INITRAMFS_VAR: &str = "RUST_KERNEL_INITRAMFS";
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
-    let result = match args.first().map(String::as_str) {
-        Some("build") => features_arg(&rest)
-            .and_then(|f| build_image(&f, Archive::Default))
-            .map(|image| {
-                println!("{}", image.display());
-            }),
-        Some("run") => run_args(&rest).and_then(run_interactive),
-        Some("fetch-busybox") => match rest[..] {
-            [] => busybox::fetch(None),
-            ["--file", path] => busybox::fetch(Some(Path::new(path))),
-            _ => Err(usage()),
-        },
-        Some("test") => test(),
-        Some("scenario") => scenario_args(&rest).and_then(|(s, times)| run_scenario(s, times)),
-        Some("measure") => cpus_arg(&rest).and_then(measure),
-        _ => Err(usage()),
-    };
-    match result {
+    match command(args.first().map(String::as_str), &rest) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("xtask: {msg}");
@@ -63,9 +44,59 @@ fn main() -> ExitCode {
     }
 }
 
+fn command(name: Option<&str>, rest: &[&str]) -> Result<(), String> {
+    if name == Some("fetch-busybox") {
+        return match *rest {
+            [] => busybox::fetch(None),
+            ["--file", path] => busybox::fetch(Some(Path::new(path))),
+            _ => Err(usage()),
+        };
+    }
+    let (chosen, rest) = arch_arg(rest)?;
+    let arch = chosen.unwrap_or(Arch::Aarch64);
+    if scenarios(arch).is_empty() {
+        return Err(format!("there is no kernel for {} yet (M8 plan, Part 2)", arch.name()));
+    }
+    match name {
+        Some("build") => {
+            let image = build_image(arch, &features_arg(&rest)?, Archive::Default)?;
+            println!("{}", image.display());
+            Ok(())
+        }
+        Some("run") => run_interactive(arch, run_args(&rest)?),
+        Some("test") if rest.is_empty() => test(tested(chosen)),
+        Some("scenario") => scenario_args(arch, &rest).and_then(|(s, times)| run_scenario(arch, s, times)),
+        Some("measure") => measure(arch, cpus_arg(&rest)?),
+        _ => Err(usage()),
+    }
+}
+
 fn usage() -> String {
-    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test | scenario <name> [--times <n>] | measure [--smp <1-8>]"
+    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test | scenario <name> [--times <n>] | measure [--smp <1-8>]; all but fetch-busybox take --arch aarch64|x86_64"
         .to_string()
+}
+
+/// Takes `--arch <name>` out of the arguments, wherever it is. Returns the
+/// architecture, if there is one, and all other arguments.
+fn arch_arg<'a>(rest: &[&'a str]) -> Result<(Option<Arch>, Vec<&'a str>), String> {
+    let (mut arch, mut others) = (None, Vec::new());
+    let mut rest = rest.iter();
+    while let Some(&arg) = rest.next() {
+        if arg != "--arch" {
+            others.push(arg);
+            continue;
+        }
+        let named = rest.next().and_then(|name| Arch::from_name(name)).ok_or_else(usage)?;
+        if arch.replace(named).is_some() {
+            return Err(usage());
+        }
+    }
+    Ok((arch, others))
+}
+
+/// What `test` tests: the architecture that was asked for, or all of them.
+fn tested(chosen: Option<Arch>) -> Vec<Arch> {
+    chosen.map_or_else(|| Arch::ALL.to_vec(), |arch| vec![arch])
 }
 
 /// Parses `--features a,b` into a list (empty when absent).
@@ -115,15 +146,17 @@ fn cpus_arg(rest: &[&str]) -> Result<u32, String> {
     }
 }
 
-/// Parses `<name> [--times <n>]`: which scenario to boot, and how often.
-fn scenario_args(rest: &[&str]) -> Result<(&'static Scenario, u32), String> {
+/// Parses `<name> [--times <n>]`: which scenario of `arch` to boot, and how
+/// often.
+fn scenario_args(arch: Arch, rest: &[&str]) -> Result<(&'static Scenario, u32), String> {
     let (name, times) = match rest {
         [name] => (name, 1),
         [name, "--times", n] => (name, n.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(usage)?),
         _ => return Err(usage()),
     };
-    let known = || SCENARIOS.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
-    let s = SCENARIOS.iter().find(|s| s.name == *name).ok_or_else(|| format!("no scenario {name}; there are: {}", known()))?;
+    let all = scenarios(arch);
+    let known = || all.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
+    let s = all.iter().find(|s| s.name == *name).ok_or_else(|| format!("no scenario {name}; there are: {}", known()))?;
     Ok((s, times))
 }
 
@@ -137,6 +170,16 @@ fn root() -> PathBuf {
 fn cargo() -> Command {
     let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cmd.current_dir(root());
+    cmd
+}
+
+/// The same for the kernel crates of `arch`, with the flags that they need.
+fn kernel_cargo(arch: Arch) -> Command {
+    let mut cmd = cargo();
+    if !arch.rustflags().is_empty() {
+        let target = arch.target().to_uppercase().replace('-', "_");
+        cmd.env(format!("CARGO_TARGET_{target}_RUSTFLAGS"), arch.rustflags().join(" "));
+    }
     cmd
 }
 
@@ -197,16 +240,16 @@ fn llvm_tool(name: &str) -> Result<PathBuf, String> {
 /// Builds the user programs and writes the boot archive with them in it.
 /// Returns the archive's path (Linux builds `usr/initramfs_data.cpio` the
 /// same way, before the kernel that embeds it).
-fn build_initramfs(archive: Archive) -> Result<PathBuf, String> {
+fn build_initramfs(arch: Arch, archive: Archive) -> Result<PathBuf, String> {
     let (name, busybox) = match archive {
         Archive::Default => ("initramfs.cpio", None),
         Archive::Busybox => ("initramfs-busybox.cpio", Some(busybox::load()?)),
     };
     let mut build = cargo();
-    build.args(["build", "-p", "user", "--bins", "--target", KERNEL_TARGET]);
+    build.args(["build", "-p", "user", "--bins", "--target", arch.target()]);
     run(build, "cargo build -p user")?;
 
-    let out_dir = target_dir()?.join(KERNEL_TARGET).join("debug");
+    let out_dir = target_dir()?.join(arch.target()).join("debug");
     let path = out_dir.join(name);
     initramfs::write_if_changed(&path, &initramfs::archive(&out_dir, busybox.as_deref())?)?;
     Ok(path)
@@ -215,17 +258,17 @@ fn build_initramfs(archive: Archive) -> Result<PathBuf, String> {
 /// Builds the boot archive, then the `vmlinux` ELF for the kernel target
 /// with the archive embedded, and converts it into the raw `Image` that QEMU
 /// boots. Returns the path of `Image`.
-fn build_image(features: &[String], archive: Archive) -> Result<PathBuf, String> {
-    let initramfs = build_initramfs(archive)?;
-    let mut build = cargo();
+fn build_image(arch: Arch, features: &[String], archive: Archive) -> Result<PathBuf, String> {
+    let initramfs = build_initramfs(arch, archive)?;
+    let mut build = kernel_cargo(arch);
     build.env(INITRAMFS_VAR, &initramfs);
-    build.args(["build", "-p", "vmlinux", "--target", KERNEL_TARGET]);
+    build.args(["build", "-p", "vmlinux", "--target", arch.target()]);
     if !features.is_empty() {
         build.args(["--features", &features.join(",")]);
     }
     run(build, "cargo build -p vmlinux")?;
 
-    let out_dir = target_dir()?.join(KERNEL_TARGET).join("debug");
+    let out_dir = target_dir()?.join(arch.target()).join("debug");
     let image = out_dir.join("Image");
     let mut objcopy = Command::new(llvm_tool("llvm-objcopy")?);
     objcopy
@@ -269,48 +312,35 @@ fn json_string_field(json: &str, key: &str) -> Option<String> {
 /// knows what the kernel must print. `timetest` has it as `START`.
 const RTC_BASE: &str = "2026-01-02T03:04:05";
 
-/// The QEMU command line from the plan's Global Constraints, for a machine
-/// with `cpus` CPUs, with `cmdline` as the kernel's boot command line if it
-/// is not empty. The machine's clock starts at `rtc`, or shows the real time.
-fn qemu_command(image: &Path, machine: &str, cpus: u32, cmdline: &str, rtc: Option<&str>) -> Command {
-    let mut cmd = Command::new("qemu-system-aarch64");
-    cmd.current_dir(root())
-        .args(["-machine", machine])
-        .args(["-cpu", "cortex-a72", "-m", "512M", "-smp", &cpus.to_string()])
-        .args(["-nographic", "-no-reboot", "-accel", "tcg"])
-        .arg("-kernel")
-        .arg(image);
-    if !cmdline.is_empty() {
-        cmd.args(["-append", cmdline]);
-    }
-    if let Some(date) = rtc {
-        cmd.arg("-rtc").arg(format!("base={date}"));
-    }
+/// QEMU for `boot`, started in the workspace root.
+fn qemu(arch: Arch, boot: &Boot<'_>) -> Command {
+    let mut cmd = arch.qemu(boot);
+    cmd.current_dir(root());
     cmd
 }
 
 /// Boots the kernel in this terminal. With `busybox` its shell is PID 1, so
 /// end it with `poweroff -f`: if PID 1 exits, the kernel panics.
-fn run_interactive(args: RunArgs) -> Result<(), String> {
+fn run_interactive(arch: Arch, args: RunArgs) -> Result<(), String> {
     let (archive, cmdline) =
         if args.busybox { (Archive::Busybox, "rdinit=/bin/sh") } else { (Archive::Default, "") };
-    let image = build_image(&[], archive)?;
-    let machine = if args.el2 {
-        "virt,virtualization=on"
-    } else {
-        "virt"
-    };
+    if args.el2 && arch != Arch::Aarch64 {
+        return Err(usage());
+    }
+    let image = build_image(arch, &[], archive)?;
+    let machine = if args.el2 { "virt,virtualization=on" } else { arch.machine() };
+    let boot = Boot { image: &image, machine, cpu: None, cpus: args.cpus, cmdline, rtc: None, kvm: false };
     println!("xtask: starting QEMU (quit with Ctrl-A then X)");
-    run(qemu_command(&image, machine, args.cpus, cmdline, None), "qemu-system-aarch64")
+    run(qemu(arch, &boot), "QEMU")
 }
 
 /// The rules about instructions (see `policy`): in the default kernel, atomic
 /// read-modify-write only in `policy::ALLOWED_RMW`, no `dc zva`, exception
 /// returns that mask DAIF first, and FP/SIMD registers only in
 /// `policy::FP_FUNCTIONS`.
-fn check_instructions() -> Result<(), String> {
-    build_image(&[], Archive::Default)?;
-    let vmlinux = target_dir()?.join(KERNEL_TARGET).join("debug").join("vmlinux");
+fn check_instructions(arch: Arch) -> Result<(), String> {
+    build_image(arch, &[], Archive::Default)?;
+    let vmlinux = target_dir()?.join(arch.target()).join("debug").join("vmlinux");
     let mut objdump = Command::new(llvm_tool("llvm-objdump")?);
     objdump.args(["-d", "--no-show-raw-insn", "-C"]).arg(&vmlinux);
     let disasm = capture(objdump, "llvm-objdump")?;
@@ -348,8 +378,8 @@ fn check_instructions() -> Result<(), String> {
     Ok(())
 }
 
-/// The one user file that may use `unsafe`, relative to the root.
-const USER_UNSAFE_FILE: &str = "user/src/sys.rs";
+/// The user files that may use `unsafe`, relative to the root.
+const USER_UNSAFE_FILES: &[&str] = &["user/src/sys.rs", "user/src/sys/aarch64.rs", "user/src/sys/x86_64.rs"];
 
 /// Every `.rs` file under `dir`, as (path relative to the root with `/`
 /// separators, text), sorted by path.
@@ -377,11 +407,11 @@ fn rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
 /// Builds the kernel for scenario `s` and boots it `times` times. The first
 /// run that fails ends it: with several CPUs, one failure in many runs is a
 /// failure.
-fn run_scenario(s: &Scenario, times: u32) -> Result<(), String> {
+fn run_scenario(arch: Arch, s: &Scenario, times: u32) -> Result<(), String> {
     let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
-    let image = build_image(&features, s.archive)?;
+    let image = build_image(arch, &features, s.archive)?;
     for run in 1..=times {
-        boot_scenario(s, &image).map_err(|e| format!("run {run} of {times}: {e}"))?;
+        boot_scenario(arch, s, &image).map_err(|e| format!("run {run} of {times}: {e}"))?;
     }
     println!("xtask: scenario {}: ok{}", s.name, if times == 1 { String::new() } else { format!(" ({times} times)") });
     Ok(())
@@ -398,11 +428,12 @@ const MEASURE_LIMIT: Duration = Duration::from_secs(1200);
 /// Boots a kernel that takes times (`kernel/src/kernel/sched/measure.rs`), first
 /// with single operations and then with `loadtest`, and prints their numbers. It
 /// is no test: a slow machine gives other numbers, and no error.
-fn measure(cpus: u32) -> Result<(), String> {
-    let image = build_image(&["measure".to_string()], Archive::Default)?;
+fn measure(arch: Arch, cpus: u32) -> Result<(), String> {
+    let image = build_image(arch, &["measure".to_string()], Archive::Default)?;
     for (cmdline, done) in MEASURED {
         println!("xtask: measure: {cpus} CPUs, {cmdline}");
-        let out = qemu::run_with_timeout(qemu_command(&image, "virt", cpus, cmdline, None), MEASURE_LIMIT)
+        let boot = Boot { image: &image, machine: arch.machine(), cpu: None, cpus, cmdline, rtc: None, kvm: false };
+        let out = qemu::run_with_timeout(qemu(arch, &boot), MEASURE_LIMIT)
             .map_err(|e| format!("measure: cannot start QEMU: {e}"))?;
         if out.exit != Exit::Exited(Some(0)) || !out.output.contains(done) {
             return Err(format!("measure: {:?}, and no {done:?}?\n--- log ---\n{}", out.exit, out.output));
@@ -416,8 +447,9 @@ fn measure(cpus: u32) -> Result<(), String> {
 }
 
 /// Boots `image` once and checks what it prints.
-fn boot_scenario(s: &Scenario, image: &Path) -> Result<(), String> {
-    let qemu = qemu_command(image, s.machine, s.cpus, s.cmdline, Some(RTC_BASE));
+fn boot_scenario(arch: Arch, s: &Scenario, image: &Path) -> Result<(), String> {
+    let Scenario { machine, cpu, cpus, cmdline, .. } = *s;
+    let qemu = qemu(arch, &Boot { image, machine, cpu, cpus, cmdline, rtc: Some(RTC_BASE), kvm: false });
     let out = if s.script.is_empty() {
         qemu::run_with_timeout(qemu, s.timeout)
     } else {
@@ -452,7 +484,7 @@ fn boot_scenario(s: &Scenario, image: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn test() -> Result<(), String> {
+fn test(archs: Vec<Arch>) -> Result<(), String> {
     // Without busybox a scenario cannot run. Say so now, not after minutes.
     busybox::load()?;
 
@@ -473,30 +505,45 @@ fn test() -> Result<(), String> {
     }
     println!("xtask: policy: no outside crates");
 
-    // `unsafe` in the user crate only in its svc-stub file (Decision 4).
+    // `unsafe` in the user crate only in its system-call files (M3 plan,
+    // Decision 4).
     let user_files = rust_files(&root().join("user/src"))?;
-    let outside = policy::unsafe_outside(&user_files, USER_UNSAFE_FILE);
+    let outside = policy::unsafe_outside(&user_files, USER_UNSAFE_FILES);
     if !outside.is_empty() {
-        return Err(format!("`unsafe` outside {USER_UNSAFE_FILE}: {outside:?}"));
+        return Err(format!("`unsafe` outside {USER_UNSAFE_FILES:?}: {outside:?}"));
     }
-    println!("xtask: policy: unsafe only in {USER_UNSAFE_FILE}");
+    println!("xtask: policy: unsafe only in {}", USER_UNSAFE_FILES.join(", "));
+
+    for arch in archs {
+        if scenarios(arch).is_empty() {
+            println!("xtask: {}: skipped, there is no kernel for it yet", arch.name());
+            continue;
+        }
+        test_arch(arch)?;
+    }
+    println!("xtask: all checks passed");
+    Ok(())
+}
+
+/// The checks of one architecture: lints, instructions, and every scenario.
+fn test_arch(arch: Arch) -> Result<(), String> {
+    println!("xtask: testing {}", arch.name());
 
     // Lints for every kernel crate and the user programs, including
     // clippy::undocumented_unsafe_blocks. The kernel embeds the boot
     // archive, so it is built first.
-    let initramfs = build_initramfs(Archive::Default)?;
-    let mut clippy = cargo();
+    let initramfs = build_initramfs(arch, Archive::Default)?;
+    let mut clippy = kernel_cargo(arch);
     clippy.env(INITRAMFS_VAR, &initramfs);
     clippy.args(["clippy", "-p", "vmlinux", "-p", "foundation", "-p", "kernel", "-p", "klib", "-p", "user"]);
-    clippy.args(["--target", KERNEL_TARGET, "--", "-D", "warnings"]);
+    clippy.args(["--target", arch.target(), "--", "-D", "warnings"]);
     run(clippy, "cargo clippy (kernel crates and user programs)")?;
 
-    check_instructions()?;
+    check_instructions(arch)?;
 
-    for s in SCENARIOS {
-        run_scenario(s, 1)?;
+    for s in scenarios(arch) {
+        run_scenario(arch, s, 1)?;
     }
-    println!("xtask: all checks passed");
     Ok(())
 }
 
@@ -538,12 +585,25 @@ mod tests {
 
     #[test]
     fn scenario_options() {
-        let parse = |rest: &[&str]| scenario_args(rest).map(|(s, times)| (s.name, times));
+        let parse = |rest: &[&str]| scenario_args(Arch::Aarch64, rest).map(|(s, times)| (s.name, times));
         assert_eq!(parse(&["smp"]), Ok(("smp", 1)));
         assert_eq!(parse(&["smp", "--times", "20"]), Ok(("smp", 20)));
         for wrong in [&["no-such"][..], &[], &["smp", "20"], &["smp", "--times"], &["smp", "--times", "0"]] {
             assert!(parse(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn arch_option() {
+        assert_eq!(arch_arg(&["smp", "--arch", "x86_64", "--times", "2"]), Ok((Some(Arch::X86_64), vec!["smp", "--times", "2"])));
+        assert_eq!(arch_arg(&["--arch", "aarch64"]), Ok((Some(Arch::Aarch64), vec![])));
+        assert_eq!(arch_arg(&["smp"]), Ok((None, vec!["smp"])));
+        for wrong in [&["--arch"][..], &["--arch", "arm"], &["--arch", "x86_64", "--arch", "x86_64"]] {
+            assert!(arch_arg(wrong).is_err(), "{wrong:?}");
+        }
+        // Without the option `test` means all, and every other command ARM64.
+        assert_eq!(tested(None), [Arch::Aarch64, Arch::X86_64]);
+        assert_eq!(tested(Some(Arch::X86_64)), [Arch::X86_64]);
     }
 
     #[test]

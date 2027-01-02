@@ -20,7 +20,7 @@ mod sys;
 
 use sys::{
     EFAULT, EINTR, EINVAL, EOPNOTSUPP, Line, SIGCONT, SIGKILL, SIGSTOP, WNOHANG, WUNTRACED, clock_nanosleep, close,
-    getcpu, kill, patience, read, read_cntvct, stopped_by, write,
+    counter, getcpu, kill, patience, read, stopped_by, write,
 };
 
 /// The clocks (`time.h:49-56`).
@@ -159,7 +159,7 @@ fn bad_addresses() -> bool {
 /// Step 2 as well: the CPU time goes on while the program runs, never faster
 /// than the time, and stands still while it sleeps.
 fn cpu_time() -> Option<()> {
-    let start = read_cntvct();
+    let start = counter();
     let (time, used) = (now(MONOTONIC)?, now(PROCESS_CPU)?);
     let used_later = loop {
         let used_later = now(PROCESS_CPU)?;
@@ -332,7 +332,7 @@ fn stop_a_child(stops: &[u64], child: impl FnOnce(u32) -> bool) -> Option<u64> {
         return None;
     }
     let mut status = -1;
-    let mut continued = read_cntvct();
+    let mut continued = counter();
     for &ms in stops {
         sleep_ms(scaled(BEFORE_STOP_MS));
         good = good && kill(pid as i32, SIGSTOP) == 0;
@@ -341,7 +341,7 @@ fn stop_a_child(stops: &[u64], child: impl FnOnce(u32) -> bool) -> Option<u64> {
             break;
         }
         sleep_ms(scaled(ms));
-        continued = read_cntvct();
+        continued = counter();
         kill(pid as i32, SIGCONT);
     }
     if !good {

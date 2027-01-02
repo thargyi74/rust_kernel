@@ -33,8 +33,8 @@ use sys::{
 /// Below `TASK_SIZE`, past the program and far below the stack: no area
 /// holds it.
 const UNMAPPED: u64 = 0x50_0000;
-/// The kernel's load address (`kernel.ld`).
-const KERNEL_IMAGE: u64 = 0x4008_0000;
+/// An address of the kernel.
+const KERNEL_IMAGE: u64 = sys::KERNEL_ADDRESS as u64;
 const MESSAGE: &[u8] = b"/etc/message\0";
 /// How many fds a process can have.
 const FD_SLOTS: i64 = 64;
@@ -635,7 +635,7 @@ fn small_calls() -> Result<(), u8> {
 
     let mut name = [0xffu8; 390];
     check(sys::uname(&mut name) == 0, 25)?;
-    for (i, want) in [&b"Linux"[..], b"(none)", b"7.3.0", b"#1 rust_kernel", b"aarch64", b"(none)"].iter().enumerate() {
+    for (i, want) in [&b"Linux"[..], b"(none)", b"7.3.0", b"#1 rust_kernel", sys::MACHINE, b"(none)"].iter().enumerate() {
         let field = &name[i * 65..][..65];
         check(field.starts_with(want) && field[want.len()..].iter().all(|&b| b == 0), 25)?;
     }
@@ -856,7 +856,7 @@ fn opposite_directions() -> bool {
     }
     let others = usable & (usable - 1);
     let cpus = [usable, if others != 0 { others } else { usable }].map(|mask| mask.trailing_zeros());
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     let mut pids = [0; 2];
     for (pid, (cpu, from, to)) in pids.iter_mut().zip([(cpus[0], 4, 5), (cpus[1], 5, 4)]) {
         *pid = sys::fork();

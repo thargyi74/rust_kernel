@@ -8,7 +8,8 @@
 //! including xtask, and cannot be fooled by a registry crate that happens to
 //! share a name with one of ours.
 //!
-//! "`unsafe` only in `user/src/sys.rs`": see [`unsafe_outside`].
+//! "`unsafe` in the user programs only in `user/src/sys.rs` and the file of each
+//! architecture beside it": see [`unsafe_outside`].
 //!
 //! "MMU-off instructions": code that runs while the MMU is off (the boot
 //! path, the console, the panic path) must not use atomic read-modify-write
@@ -191,13 +192,13 @@ pub fn masks_daif(mnemonic: &str, operands: &str) -> bool {
     mnemonic == "msr" && operands.replace(' ', "").eq_ignore_ascii_case("daifset,#0xf")
 }
 
-/// The paths in `files` (`(path, text)` pairs), other than `allowed`, whose
+/// The paths in `files` (`(path, text)` pairs), other than those `allowed`, whose
 /// text holds the identifier `unsafe` outside `//` comments (doc comments
 /// included). An identifier is a maximal run of `[A-Za-z0-9_]`, so the lint
 /// name `unsafe_code` does not count. This keeps the user crate's `unsafe`
-/// in its one `svc`-stub file, as nolibc keeps its `asm` in
-/// `arch-<arch>.h` (M3 plan, Decision 4).
-pub fn unsafe_outside(files: &[(String, String)], allowed: &str) -> Vec<String> {
+/// in its system-call files, as nolibc keeps its `asm` in `arch-<arch>.h` (M3
+/// plan, Decision 4; M8 plan, Decision 3).
+pub fn unsafe_outside(files: &[(String, String)], allowed: &[&str]) -> Vec<String> {
     let uses_unsafe = |text: &str| {
         text.lines().any(|line| {
             let code = line.split_once("//").map_or(line, |(code, _)| code);
@@ -206,7 +207,7 @@ pub fn unsafe_outside(files: &[(String, String)], allowed: &str) -> Vec<String> 
     };
     files
         .iter()
-        .filter(|(path, text)| path != allowed && uses_unsafe(text))
+        .filter(|(path, text)| !allowed.contains(&path.as_str()) && uses_unsafe(text))
         .map(|(path, _)| path.clone())
         .collect()
 }
@@ -395,6 +396,8 @@ Disassembly of section .text:
         assert_eq!(outside_packages(lock), vec!["klib".to_string()]);
     }
 
+    const SYS: &[&str] = &["user/src/sys.rs", "user/src/sys/aarch64.rs"];
+
     fn files(list: &[(&str, &str)]) -> Vec<(String, String)> {
         list.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect()
     }
@@ -406,8 +409,11 @@ Disassembly of section .text:
             ("user/src/bin/fault.rs", "fn main() -> i32 { 3 }\n"),
             ("user/src/bin/undef.rs", "#[unsafe(no_mangle)]\nfn f() {}\n"),
             ("user/src/sys.rs", "unsafe { asm!(\"svc #0\") }\n"),
+            ("user/src/sys/aarch64.rs", "unsafe { asm!(\"svc #0\") }\n"),
+            ("user/src/sys/other.rs", "unsafe { asm!(\"svc #0\") }\n"),
         ]);
-        assert_eq!(unsafe_outside(&f, "user/src/sys.rs"), vec!["user/src/bin/hello.rs", "user/src/bin/undef.rs"]);
+        let want = vec!["user/src/bin/hello.rs", "user/src/bin/undef.rs", "user/src/sys/other.rs"];
+        assert_eq!(unsafe_outside(&f, SYS), want);
     }
 
     #[test]
@@ -416,7 +422,7 @@ Disassembly of section .text:
             "user/src/bin/hello.rs",
             "#![deny(unsafe_code)]\n#[allow(unsafe_code, dead_code)]\nfn not_unsafe_at_all() {}\n",
         )]);
-        assert!(unsafe_outside(&f, "user/src/sys.rs").is_empty());
+        assert!(unsafe_outside(&f, SYS).is_empty());
     }
 
     #[test]
@@ -425,12 +431,12 @@ Disassembly of section .text:
             "user/src/bin/hello.rs",
             "//! No unsafe here.\n/// unsafe in a doc comment\nlet x = 1; // unsafe after code\n",
         )]);
-        assert!(unsafe_outside(&f, "user/src/sys.rs").is_empty());
+        assert!(unsafe_outside(&f, SYS).is_empty());
     }
 
     #[test]
     fn the_allowed_file_may_use_unsafe() {
         let f = files(&[("user/src/sys.rs", "// SAFETY: fine\nunsafe { asm!(\"udf #0\") }\n")]);
-        assert!(unsafe_outside(&f, "user/src/sys.rs").is_empty());
+        assert!(unsafe_outside(&f, SYS).is_empty());
     }
 }

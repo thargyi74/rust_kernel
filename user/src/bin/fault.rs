@@ -12,9 +12,6 @@
 #[path = "../sys.rs"]
 mod sys;
 
-/// The kernel's load address (`kernel.ld`), mapped for EL1 only.
-const KERNEL_IMAGE: u64 = 0x4008_0000;
-
 /// Recurses with a 1 KiB frame until the stack leaves its area. The
 /// `u64::MAX` exit is never taken, but the compiler cannot prove that, so
 /// the recursion stays real.
@@ -30,8 +27,9 @@ fn recurse(depth: u64) -> u64 {
 fn main(args: &sys::Args) -> i32 {
     match args.arg(1) {
         Some(b"kernel") => {
-            sys::write(1, b"fault: reading kernel memory at 0x40080000\n");
-            core::hint::black_box(sys::read_u64(KERNEL_IMAGE));
+            let addr = sys::KERNEL_ADDRESS as u64;
+            sys::Line::new().push(b"fault: reading kernel memory at 0x").hex(addr).push(b"\n").print();
+            core::hint::black_box(sys::read_u64(addr));
         }
         Some(b"stack") => {
             sys::write(1, b"fault: overflowing the user stack\n");

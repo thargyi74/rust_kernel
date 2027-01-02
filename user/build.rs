@@ -15,7 +15,7 @@ const PIE: &str = "pie";
 fn main() {
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if os != "none" || arch != "aarch64" {
+    if os != "none" || !["aarch64", "x86_64"].contains(&arch.as_str()) {
         return;
     }
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("set by cargo"));

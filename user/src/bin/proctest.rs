@@ -307,7 +307,7 @@ fn is_in(pid: i64, state: &[u8]) -> bool {
 
 /// Whether process `pid` gets into `state` soon.
 fn gets_into(pid: i64, state: &[u8]) -> bool {
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     while !is_in(pid, state) {
         if sys::ms_since(start) > patience(5_000) {
             return false;
@@ -402,7 +402,7 @@ fn time_in(stat: &[u8]) -> Option<u64> {
 /// Step 3: what `/proc` tells about this program itself. The time is the one that
 /// clock 2 shows, however busy the machine is.
 fn own_stat() -> Option<()> {
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     let before = loop {
         let used = now(PROCESS_CPU)?;
         if used >= 300 * NS_PER_MS {
@@ -582,8 +582,7 @@ fn long_arguments(args: &sys::Args) -> bool {
 /// Step 7: no number in the file `name` could be an address of the kernel. Only
 /// field 25 of a `/proc/PID/stat` is that large: it is a limit, and we have none.
 fn no_address(name: &[u8], text: &[u8]) -> bool {
-    const LOWEST: u64 = 0xffff_0000_0000_0000;
-    let small = |digits: &[u8]| sys::number(digits).is_none_or(|n| n < LOWEST);
+    let small = |digits: &[u8]| sys::number(digits).is_none_or(|n| n < sys::LOWEST_KERNEL);
     if name == b"/stat" {
         let Some(fields) = fields(text) else { return false };
         return fields.split(|&b| b == b' ').enumerate().all(|(i, field)| i + 3 == 25 || small(field));

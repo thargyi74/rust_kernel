@@ -29,7 +29,7 @@ use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::R
 use sys::{
     AT_FDCWD, Line, MAP_ANONYMOUS, MAP_PRIVATE, MESSAGE_LEN, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_WRONLY, POLLIN,
     PROT_READ, PROT_WRITE, PollFd, SA_RESTART, SA_SIGINFO, SEEK_CUR, SEEK_SET, SIG_BLOCK, SIG_IGN, SIG_UNBLOCK, SIGKILL,
-    SIGPIPE, SIGTERM, SIGUSR1, close, getcpu, lseek, message_byte, read, read_cntvct, sendfile, write,
+    SIGPIPE, SIGTERM, SIGUSR1, close, counter, getcpu, lseek, message_byte, read, sendfile, write,
 };
 
 /// The two CPUs that most steps use: the first two that this program may.
@@ -382,7 +382,7 @@ fn append<const SIZE: usize>(cpus: Cpus, each: u32) -> bool {
 /// it has seen.
 fn spread(usable: u64) -> bool {
     let busy = || {
-        let start = read_cntvct();
+        let start = counter();
         let mut seen = 0i32;
         while sys::ms_since(start) < BUSY_MS {
             seen |= 1i32 << getcpu();
@@ -497,7 +497,7 @@ extern "C" fn note_sender(_: i32, info: u64, _: u64) {
 /// the child can tell it from one that came later. This program tries until it
 /// has seen such a child.
 fn blocked_signal(cpus: Cpus) -> bool {
-    let start = read_cntvct();
+    let start = counter();
     while pin(cpus[0]) && sys::ms_since(start) < LIMIT_MS {
         match signal_during_fork(cpus) {
             Some(true) => return true,
@@ -543,7 +543,7 @@ fn signal_during_fork(cpus: Cpus) -> Option<bool> {
 }
 
 extern "C" fn arrive(_: i32, _: u64, _: u64) {
-    ARRIVED.store(read_cntvct(), Relaxed);
+    ARRIVED.store(counter(), Relaxed);
     ARRIVED_ON.store(getcpu(), Relaxed);
 }
 
@@ -554,7 +554,7 @@ fn remote_signal(cpus: Cpus, usable: u64) -> Result<(), u8> {
     check(sys::sched_setaffinity(usable) == 0, 7)?;
     let mut line = Line::new();
     line.push(b"smptest: a signal from CPU ").num(cpus[0]).push(b" to a busy CPU ").num(cpus[1]);
-    line.push(b" OK, after ").num(ticks).push(b" ticks at ").num(sys::read_cntfrq()).push(b" Hz\n");
+    line.push(b" OK, after ").num(ticks).push(b" ticks at ").num(sys::counter_rate()).push(b" Hz\n");
     sys::report(line.bytes());
     Ok(())
 }
@@ -566,7 +566,7 @@ fn signal_ticks(cpus: Cpus) -> Option<u64> {
     let receiver = spawn(|| {
         let ready = sys::sigaction(SIGUSR1, sys::handler(arrive), 0, 0) == 0 && pin(cpus[1]);
         let told = write(to, if ready { b"r" } else { b"f" }) == 1;
-        let start = read_cntvct();
+        let start = counter();
         while ready && ARRIVED.load(Relaxed) == 0 && sys::ms_since(start) < LIMIT_MS {
             core::hint::spin_loop();
         }
@@ -575,7 +575,7 @@ fn signal_ticks(cpus: Cpus) -> Option<u64> {
     });
     let (mut ready, mut arrived) = ([0; 1], [0; 8]);
     let runs = receiver > 0 && close(to) == 0 && pin(cpus[0]) && read_whole(from, &mut ready) && ready == *b"r";
-    let sent = read_cntvct();
+    let sent = counter();
     let came = runs && sys::kill(receiver, SIGUSR1) == 0 && read_whole(from, &mut arrived);
     let good = came && status_of(receiver) == 0 && close(from) == 0;
     u64::from_le_bytes(arrived).checked_sub(sent).filter(|_| good)
@@ -661,7 +661,7 @@ fn sendfile_waits(cpus: Cpus, len: usize) -> bool {
         let whole = pin(cpus[1]) && sendfile(to, file, None, len) == len as i64;
         i32::from(!(whole && write(tell, b"d") == 1))
     });
-    let start = read_cntvct();
+    let start = counter();
     let mut good = sender > 0 && close(to) == 0 && close(tell) == 0 && pin(cpus[0]);
     while good && lseek(file, 0, SEEK_CUR) != sent as i64 {
         good = sys::ms_since(start) < sys::patience(LIMIT_MS);
@@ -716,7 +716,7 @@ fn measure() -> Option<()> {
 fn print_times(what: &[u8], ticks: &mut [u64]) {
     ticks.sort_unstable();
     let n = ticks.len();
-    let ns = |i: usize| ticks[i] * 1_000_000_000 / sys::read_cntfrq();
+    let ns = |i: usize| ticks[i] * 1_000_000_000 / sys::counter_rate();
     let mut line = Line::new();
     line.push(b"smptest: ").push(what).push(b": ").num(n as u64).push(b" times, median ").num(ns(n / 2));
     line.push(b" ns, 95% ").num(ns(n * 95 / 100)).push(b" ns, max ").num(ns(n - 1)).push(b" ns\n").print();
@@ -736,9 +736,9 @@ fn round_trips<const N: usize>(what: &[u8], cpus: Cpus) -> Option<()> {
     let mut good = partner > 0 && close(there) == 0 && close(answer) == 0 && pin(cpus[0]);
     let mut ticks = [0; N];
     let mut trip = || {
-        let start = read_cntvct();
+        let start = counter();
         good = good && write(send, b"a") == 1 && read(back, &mut [0]) == 1;
-        read_cntvct() - start
+        counter() - start
     };
     // The first one waits until the partner is ready.
     trip();
@@ -782,9 +782,9 @@ fn first_reads(cpu: u64) -> Option<()> {
     });
     let mut good = other > 0;
     let mut read_all = || {
-        let start = read_cntvct();
+        let start = counter();
         good &= sys::filled(at as u64, PAGES * PAGE, PAGE, 0);
-        read_cntvct() - start
+        counter() - start
     };
     // The first time maps the pages.
     read_all();

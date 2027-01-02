@@ -17,8 +17,8 @@ use sys::{EBADF, EFAULT, ENOSYS, Line};
 /// at EL0.
 const SPIN_MS: u64 = 20;
 
-/// The kernel's load address (`kernel.ld`): no user program may read it.
-const KERNEL_IMAGE: u64 = 0x4008_0000;
+/// An address of the kernel: no user program may read it.
+const KERNEL_IMAGE: u64 = sys::KERNEL_ADDRESS as u64;
 
 /// Below `TASK_SIZE`, past the program and far below the stack, so no area
 /// holds it.

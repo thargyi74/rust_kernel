@@ -287,13 +287,13 @@ fn run(args: &sys::Args) -> Result<(), u8> {
         0
     })
     .ok_or(14)?;
-    let freq = sys::read_cntfrq();
+    let freq = sys::counter_rate();
     let gap = freq / (2 * HZ);
-    let end = sys::read_cntvct() + freq * PREEMPT_SPIN_MS / 1000;
-    let mut last = sys::read_cntvct();
+    let end = sys::counter() + freq * PREEMPT_SPIN_MS / 1000;
+    let mut last = sys::counter();
     let mut preempted = false;
     while last < end {
-        let now = sys::read_cntvct();
+        let now = sys::counter();
         if now - last >= gap {
             preempted = true;
         }

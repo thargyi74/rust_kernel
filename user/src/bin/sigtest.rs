@@ -27,7 +27,7 @@ use sys::{
     NR_GETPID, NR_KILL, O_CLOEXEC, O_NONBLOCK, POLLIN, PROT_READ, PollFd, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER,
     SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_UNBLOCK, SIGCHLD, SIGCONT, SIGHUP, SIGKILL,
     SIGPIPE, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, WAIT_FD, WCONTINUED,
-    WNOHANG, WUNTRACED, handler, kill, sigaction, sigbit, stopped_by,
+    WNOHANG, WUNTRACED, frame, handler, kill, sigaction, sigbit, stopped_by,
 };
 
 /// How long a child runs that a signal must end: so long that the test sees
@@ -62,23 +62,13 @@ const FLIP_ROUNDS: u32 = 20;
 /// What [`wait_for`] gives while there is nothing to report.
 const NOTHING: i32 = -1;
 
-// Offsets in the signal frame (`klib/src/arch/aarch64/signal.rs`).
+// Offsets in the `siginfo_t`, where the signal frame starts on ARM64. The rest
+// is in `sys::frame`.
 const SI_CODE: u64 = 8;
 /// `si_pid`, or `si_addr` for a fault.
 const SI_FIELDS: u64 = 16;
 /// `si_status`, for `SIGCHLD`.
 const SI_STATUS: u64 = 24;
-const UCONTEXT: u64 = 128;
-const SIGMASK: u64 = 168;
-const FAULT_ADDRESS: u64 = 304;
-const PC: u64 = 568;
-const PSTATE: u64 = 576;
-const RECORDS: u64 = 592;
-const FRAME_SIZE: u64 = 4688;
-const FPSIMD_MAGIC: u32 = 0x4650_8001;
-const FPSIMD_SIZE: u64 = 0x210;
-const ESR_MAGIC: u32 = 0x4553_5201;
-const ESR_SIZE: u64 = 0x10;
 
 /// How many handlers have started.
 static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -206,7 +196,7 @@ fn pause() {
 fn wait_until_asleep(pid: i32) {
     let mut path = Line::new();
     path.push(b"/proc/").num(pid as u64).push(b"/stat\0");
-    let start = sys::read_cntvct();
+    let start = sys::counter();
     loop {
         let mut stat = [0u8; 64];
         let fd = sys::openat(sys::AT_FDCWD, path.bytes(), sys::O_RDONLY, 0);
@@ -256,7 +246,7 @@ extern "C" fn see_child(_: i32, info: u64, _: u64) {
 extern "C" fn look(sig: i32, info: u64, context: u64) {
     let details = sig == SIGUSR1 && sys::peek_i32(info) == SIGUSR1 && sys::peek_i32(info + SI_CODE) == 0;
     let sender = sys::peek_i32(info + SI_FIELDS) == SENDER.load(Relaxed);
-    SEEN.store(details && sender && context == info + UCONTEXT, Relaxed);
+    SEEN.store(details && sender && context == info + frame::UCONTEXT, Relaxed);
     sys::fp_fill(8);
     count();
 }
@@ -264,30 +254,30 @@ extern "C" fn look(sig: i32, info: u64, context: u64) {
 /// Changes its own frame as `CASE` says. 0-7 make it a bad one.
 extern "C" fn forge(_: i32, frame: u64, _: u64) {
     // The records start with the FP one; the rest is zeros.
-    let second = frame + RECORDS + FPSIMD_SIZE;
+    let second = frame + frame::RECORDS + frame::FPSIMD_SIZE;
     match CASE.load(Relaxed) {
         // EL1h, 32-bit EL0, and interrupts masked.
-        0 => sys::poke_u64(frame + PSTATE, 0x5),
-        1 => sys::poke_u64(frame + PSTATE, 0x10),
-        2 => sys::poke_u64(frame + PSTATE, 0x80),
-        3 => sys::poke_u32(frame + RECORDS + 4, 0x200),
+        0 => sys::poke_u64(frame + frame::PSTATE, 0x5),
+        1 => sys::poke_u64(frame + frame::PSTATE, 0x10),
+        2 => sys::poke_u64(frame + frame::PSTATE, 0x80),
+        3 => sys::poke_u32(frame + frame::RECORDS + 4, 0x200),
         4 => {
-            sys::poke_u32(second, FPSIMD_MAGIC);
-            sys::poke_u32(second + 4, FPSIMD_SIZE as u32);
+            sys::poke_u32(second, frame::FPSIMD_MAGIC);
+            sys::poke_u32(second + 4, frame::FPSIMD_SIZE as u32);
         }
         // Good records up to the last byte, and none that ends the list.
         5 => {
             let mut at = second;
-            while at < frame + FRAME_SIZE {
-                sys::poke_u32(at, ESR_MAGIC);
-                sys::poke_u32(at + 4, ESR_SIZE as u32);
-                at += ESR_SIZE;
+            while at < frame + frame::SIZE {
+                sys::poke_u32(at, frame::ESR_MAGIC);
+                sys::poke_u32(at + 4, frame::ESR_SIZE as u32);
+                at += frame::ESR_SIZE;
             }
         }
         6 => sys::sigreturn_to(frame + 8),
         7 => sys::sigreturn_to(UNMAPPED),
-        8 => sys::poke_u64(frame + PC, exit_42 as *const () as u64),
-        _ => sys::poke_u64(frame + SIGMASK, u64::MAX),
+        8 => sys::poke_u64(frame + frame::PC, exit_42 as *const () as u64),
+        _ => sys::poke_u64(frame + frame::SIGMASK, u64::MAX),
     }
 }
 
@@ -309,7 +299,7 @@ extern "C" fn send_again(_: i32, _: u64, _: u64) {
 extern "C" fn see_fault(sig: i32, info: u64, _: u64) {
     let addr = FAULT.load(Relaxed);
     let code = sys::peek_i32(info + SI_CODE) == FAULT_CODE.load(Relaxed);
-    let good = sys::read_u64(info + SI_FIELDS) == addr && sys::read_u64(info + FAULT_ADDRESS) == addr;
+    let good = sys::read_u64(info + SI_FIELDS) == addr && sys::read_u64(info + frame::FAULT_ADDRESS) == addr;
     sys::exit(i32::from(!(sig == SIGSEGV && code && good)))
 }
 
@@ -576,7 +566,7 @@ fn orphans() -> Result<(), u8> {
             on(SIGCONT, tell_which, 0, 0);
             sys::write(to, &me().to_le_bytes());
             sys::write(tell, b"r");
-            let start = sys::read_cntvct();
+            let start = sys::counter();
             while COUNT.load(Relaxed) < 2 && sys::ms_since(start) < sys::patience(LONG_MS) {
                 sys::sched_yield();
             }

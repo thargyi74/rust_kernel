@@ -187,7 +187,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 source "$HOME/.cargo/env"
 ```
 
-`rust-toolchain.toml` selects stable Rust, Clippy, rustfmt, LLVM tools and the `aarch64-unknown-none-softfloat` target. Rustup installs them on first use in the project.
+`rust-toolchain.toml` selects stable Rust, Clippy, rustfmt, LLVM tools and the targets `aarch64-unknown-none-softfloat` and `x86_64-unknown-none` (for M8; there is no x86-64 kernel yet). Rustup installs them on first use in the project.
 
 ### 3. Get the source
 
@@ -297,7 +297,7 @@ Run these commands in Ubuntu on the Windows PC.
 
 | Command | What it does |
 |---|---|
-| `cargo xtask test` | Runs every check: host unit tests, then each QEMU boot scenario (a hang counts as a failure) |
+| `cargo xtask test` | Runs every check: host unit tests, then each QEMU boot scenario (a hang counts as a failure). `--arch aarch64` tests only ARM64. The other commands take `--arch` too, except `fetch-busybox`, and mean ARM64 without it |
 | `cargo xtask scenario smp --times 20` | Boots one of the scenarios below, here 20 times. The first failure ends it |
 | `cargo xtask run` | Builds the kernel and boots it in QEMU in your terminal (quit with Ctrl-A, then X) |
 | `cargo xtask run --busybox` | Boots into the shell of a real Linux program, Alpine's busybox (end it with `poweroff -f`) |
@@ -408,7 +408,7 @@ The user programs are ELF files built into the kernel (`user/src/bin`):
 - `ttytest`: the terminal. It runs only in the scenarios `tty`, `tty-smp`, `tty-load` and `tty-race`, because somebody must type.
 - `spin`: two copies (`spin 1`, `spin 2`) run at once; each checks that `x19`-`x28` and `TPIDR_EL0` survive preemption.
 
-It also checks that the kernel depends on no outside crates, that `unsafe` appears in the user programs only in `user/src/sys.rs`, and it runs clippy on every kernel crate and the user crate. It disassembles the default kernel, too: no atomic read-modify-write outside an allowlist (`SpinLock`, `Arc`), and no `dc zva`, because neither is reliable with the MMU off; and both exception-return paths must mask all of DAIF first. It prints one `xtask: policy:` line for each of these rules.
+It also checks that the kernel depends on no outside crates, that `unsafe` appears in the user programs only in `user/src/sys.rs` and the file of each architecture in `user/src/sys/`, and it runs clippy on every kernel crate and the user crate. It disassembles the default kernel, too: no atomic read-modify-write outside an allowlist (`SpinLock`, `Arc`), and no `dc zva`, because neither is reliable with the MMU off; and both exception-return paths must mask all of DAIF first. It prints one `xtask: policy:` line for each of these rules.
 
 The busybox shell at work is in the [M6 study note](docs/study/06-busybox.md#what-really-happened-m6-built-and-tested-2026-12-24-to-2026-12-26). This is the output of a real `cargo xtask run`, from the end of M5:
 
@@ -566,9 +566,9 @@ The PIDs, the stack depths, the free-page count and the scheduler times change f
 |---|---|---|---|
 | `xtask` | test host | forbidden (host tool) | `scripts/`, `Makefile` |
 | `klib` | test host + kernel | forbidden | `lib/` and the algorithms of `mm/` that can be tested on the host: device-tree walker, memblock, buddy allocator, the memory layout, slab size classes, tick math, the EEVDF run queue, the process tree, the ELF parser, VMAs and the exec stack, the cpio parser, paths, file-descriptor slots and the pipe ring, system-call decoding, Linux's user-visible numbers (`uapi`). Also pure CPU data formats in `klib/src/arch/<arch>/` (page-table descriptors, MAIR/TCR values, ESR decoding and Linux's fault tables) and device facts (GIC, arch timer) |
-| `foundation` | kernel | **only here** (and `user/src/sys.rs`) | `arch/*` (exception entry, the GIC, the timer, the context switch, user copies); the low-level parts of `mm/` (MMU on, page allocator, `GlobalAlloc` heap, kernel stacks, user page tables); locking (`SpinLock`) |
+| `foundation` | kernel | **only here** (and `user/src/sys.rs`, `user/src/sys/`) | `arch/*` (exception entry, the GIC, the timer, the context switch, user copies); the low-level parts of `mm/` (MMU on, page allocator, `GlobalAlloc` heap, kernel stacks, user page tables); locking (`SpinLock`) |
 | `kernel` | kernel | forbidden | `init/`, `kernel/`, `mm/`, `fs/`, `drivers/`, `usr/` (the embedded user programs) |
 | `vmlinux` | kernel | entry glue only | `vmlinux` (the final linked image) |
-| `user` | EL0 programs (ELF files) | only in `user/src/sys.rs` (the `svc` stubs) | `tools/include/nolibc` |
+| `user` | EL0 programs (ELF files) | only in `user/src/sys.rs` and `user/src/sys/` (the system calls) | `tools/include/nolibc` |
 
 **Path rule:** Linux path `X` corresponds to our `kernel/src/X`. For example, `kernel/sched/core.c` becomes `kernel/src/kernel/sched/core.rs`. CPU-specific code goes in `foundation/src/arch/<arch>/`.
