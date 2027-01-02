@@ -38,8 +38,8 @@ pub fn read_features(cpuid: impl Fn(u32, u32) -> [u32; 4], arch_capabilities: im
     let [max_leaf, b, c, d] = cpuid(0, 0);
     let mut vendor = [0; 12];
     // In this order: `ebx`, `edx`, `ecx`.
-    for (to, from) in vendor.chunks_exact_mut(4).zip([b, d, c]) {
-        to.copy_from_slice(&from.to_le_bytes());
+    for (to, from) in vendor.as_chunks_mut::<4>().0.iter_mut().zip([b, d, c]) {
+        *to = from.to_le_bytes();
     }
     // A CPU answers a leaf that it does not have with the data of another one.
     let leaf = |n: u32, max: u32| if n <= max { cpuid(n, 0) } else { [0; 4] };
