@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Signals: sending them, and acting on them on the way back to user mode.
-//! The rules are in `klib::signal`; here are the locks, the wake-ups and
-//! the user copies. Linux counterpart: `kernel/signal.c`,
-//! `arch_do_signal_or_restart`, `setup_rt_frame` and `rt_sigreturn`
-//! (`arch/arm64/kernel/signal.c:1132-1701`), and `arm64_force_sig_fault` with
-//! `arm64_show_signal` (`arch/arm64/kernel/traps.c:237-269`).
+//! The rules are in `klib::signal`; here are the locks and the wake-ups. The
+//! registers and the signal frame are `foundation::task::UserRegs`, which each
+//! architecture has for itself. Linux counterpart: `kernel/signal.c`, and on
+//! ARM64 `arch_do_signal_or_restart`, `handle_signal` and `rt_sigreturn`
+//! (`arch/arm64/kernel/signal.c:1132-1701`), and `arm64_force_sig_fault`
+//! (`arch/arm64/kernel/traps.c:261-269`).
 
 use crate::kernel::exit::do_exit;
 use crate::kernel::pid::TASKLIST;
@@ -17,10 +18,9 @@ use crate::time::hrtimer::nanosleep_until;
 use crate::{pr_err, pr_info};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use foundation::task::{UserRegs, fp_state, interrupted_syscall, set_fp_state, set_user_regs, user_regs};
+use foundation::task::{HandlerEntry, UserRegs, interrupted_syscall, set_fp_state, set_user_regs, user_regs};
 use foundation::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user_u64};
 use foundation::user::UserFault;
-use klib::arch::native::signal::{FRAME_SIZE, SigContext, build_frame, frame_address, parse_frame};
 use klib::arch::native::syscall::NR_RESTART_SYSCALL;
 use klib::process::{INIT_PID, ProcessTree, Report, signal_status};
 use klib::signal::{
@@ -30,16 +30,12 @@ use klib::signal::{
 use klib::uapi::errno::{EFAULT, EINTR, EINVAL, ESRCH};
 use klib::uapi::signal::{
     BUS_ADRALN, CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ILL_ILLOPC, NSIG, SA_NOCLDSTOP, SA_NOCLDWAIT,
-    SA_SIGINFO, SEGV_ACCERR, SEGV_MAPERR, SI_KERNEL, SI_TKILL, SI_USER, SIG_IGN, SIGBUS, SIGCHLD, SIGCONT, SIGILL,
+    SEGV_ACCERR, SEGV_MAPERR, SI_KERNEL, SI_TKILL, SI_USER, SIG_IGN, SIGBUS, SIGCHLD, SIGCONT, SIGILL,
     SIGKILL, SIGPIPE, SIGSEGV, SIGTRAP, TRAP_BRKPT,
 };
 
 /// The size of a signal set, which every `rt_` call must give.
 pub const SIGSET_SIZE: u64 = 8;
-/// The size of the `svc` instruction, to run it again.
-const SVC_SIZE: u64 = 4;
-/// Where `ucontext` is in the signal frame (after `siginfo_t`).
-const UCONTEXT: u64 = 128;
 
 /// Whether a signal waits that the running task does not block (Linux
 /// `signal_pending`).
@@ -56,7 +52,7 @@ pub fn fatal_signal_pending() -> bool {
 /// Whether the running task leaves a system call whose result is a restart
 /// code.
 pub fn restart_pending() -> bool {
-    interrupted_syscall().is_some() && restart(user_regs().regs[0] as i64, None) != Restart::No
+    interrupted_syscall().is_some() && restart(user_regs().return_value() as i64, None) != Restart::No
 }
 
 /// Sends `info`, a `SIGCHLD` or `SIGPIPE`, to `t`, and wakes it if it sleeps
@@ -191,9 +187,9 @@ fn do_signal_stop(me: &Arc<Task>) {
 /// The signal for a fault of the running program
 /// (`arm64_force_sig_fault`). Returns if the program has a handler for it,
 /// which then starts on the way back to user mode. Otherwise it reports `f`
-/// as `arm64_show_signal` does (with `__show_regs` cut down to pc, lr and
-/// sp) and ends the process, PID 1 too. Linux prints the report only with
-/// `debug.exception-trace=1` (`traps.c:150`); we always do (M3 study note).
+/// in the words of Linux for this architecture and ends the process, PID 1
+/// too. Linux on ARM64 prints the report only with `debug.exception-trace=1`
+/// (`traps.c:150`); we always do (M3 study note).
 ///
 /// If the program did nothing wrong but there was no page left for it, it is
 /// killed by `SIGKILL`, with the kind of line that Linux's
@@ -214,10 +210,7 @@ pub fn force_sig_fault(f: UserFault) {
         Forced::Queued => {}
         Forced::Fatal => {
             // One print, so that no other CPU's line gets into the report.
-            pr_info!(
-                "{}[{}]: unhandled exception: {}\npc : {:016x}\nlr : {:016x}\nsp : {:016x}",
-                comm, pid, f, f.pc, f.lr, f.sp
-            );
+            pr_info!("{}", f.report(&comm, pid));
             do_exit(signal_status(f.signal))
         }
     }
@@ -287,80 +280,37 @@ pub fn do_signal() {
 }
 
 /// If the running task leaves an interrupted system call, changes its
-/// registers `regs`: to run the same call again (`x0` as it was, and `pc`
-/// back on the `svc`), to run `restart_syscall` in its place (with its number
-/// in `x8`, `setup_restart_syscall`), or to return `-EINTR`. `handler_flags`
+/// registers `regs`: to run the same call again, to run `restart_syscall` in
+/// its place, or to return `-EINTR`. `handler_flags`
 /// are those of the handler that starts now, if one does. Returns whether it
 /// changed anything.
 fn finish_syscall(regs: &mut UserRegs, handler_flags: Option<u64>) -> bool {
-    let Some(orig_x0) = interrupted_syscall() else { return false };
-    match restart(regs.regs[0] as i64, handler_flags) {
+    let Some(first) = interrupted_syscall() else { return false };
+    match restart(regs.return_value() as i64, handler_flags) {
         Restart::No => return false,
-        Restart::Again => {
-            regs.regs[0] = orig_x0;
-            regs.pc = regs.pc.wrapping_sub(SVC_SIZE);
-        }
-        Restart::Stored => {
-            regs.regs[0] = orig_x0;
-            regs.regs[8] = NR_RESTART_SYSCALL;
-            regs.pc = regs.pc.wrapping_sub(SVC_SIZE);
-        }
-        Restart::Interrupted => regs.regs[0] = -EINTR as u64,
+        Restart::Again => regs.restart_syscall(first),
+        Restart::Stored => regs.restart_with(first, NR_RESTART_SYSCALL),
+        Restart::Interrupted => regs.set_return_value(-EINTR as u64),
     }
     true
 }
 
 /// Makes `me`, the running task, start the handler `act` of signal `info`
-/// when it returns to user mode (`handle_signal` and `setup_rt_frame`,
-/// `arch/arm64/kernel/signal.c:1481-1621`): its state goes into a frame on
+/// when it returns to user mode (`handle_signal`,
+/// `arch/arm64/kernel/signal.c:1594-1621`): its state goes into a frame on
 /// its own stack, and the handler returns to `act.restorer`, which calls
 /// `rt_sigreturn`. `false` if the frame cannot be written; then the
-/// registers are as before.
+/// registers are as before. No lock is held while it writes.
 fn handle_signal(me: &Task, info: &SigInfo, act: &SigAction) -> bool {
     let mut regs = user_regs();
     finish_syscall(&mut regs, Some(act.flags));
     let mask = me.signal.lock().mask_to_save();
-    let fault_address = match info.fields {
-        SigFields::Fault { addr } => addr,
-        _ => 0,
-    };
-    let context = SigContext {
-        regs: regs.regs,
-        sp: regs.sp,
-        pc: regs.pc,
-        pstate: regs.pstate,
-        fault_address,
-        mask,
-        fp: fp_state(),
-    };
-    let Some(frame) = frame_address(regs.sp) else { return false };
-    let record = frame + FRAME_SIZE as u64;
-    if !write_frame(frame, record, info, &context) {
+    if regs.enter_handler(&HandlerEntry { info, act, mask }).is_err() {
         return false;
     }
-    let with_info = act.flags & SA_SIGINFO != 0;
-    regs.regs[0] = u64::from(info.signo);
-    regs.regs[1] = if with_info { frame } else { 0 };
-    regs.regs[2] = if with_info { frame + UCONTEXT } else { 0 };
-    regs.regs[29] = record;
-    regs.regs[30] = act.restorer;
-    regs.sp = frame;
-    regs.pc = act.handler;
     set_user_regs(&regs);
     me.signal.lock().delivered(info.signo, act);
     true
-}
-
-/// Writes the frame to `frame`, and the old `x29` and `x30` to `record`.
-/// `false` if that is no writable user memory. The check is the user copy's
-/// own; no lock is held.
-fn write_frame(frame: u64, record: u64, info: &SigInfo, context: &SigContext) -> bool {
-    let mut bytes = [0; FRAME_SIZE];
-    build_frame(&mut bytes, info, context);
-    let mut link = [0; 16];
-    link[..8].copy_from_slice(&context.regs[29].to_le_bytes());
-    link[8..].copy_from_slice(&context.regs[30].to_le_bytes());
-    copy_to_user(UserPtr(frame), &bytes).is_ok() && copy_to_user(UserPtr(record), &link).is_ok()
 }
 
 /// `restart_syscall()` (`kernel/signal.c:3245-3254`): goes on with the call that
@@ -401,36 +351,26 @@ pub fn sys_rt_sigsuspend(set: u64, size: u64) -> i64 {
 /// on where a signal interrupted it, with the state from the frame at its
 /// stack pointer. The program can write anything there, so the whole frame
 /// is copied in and checked before anything changes, and `set_user_regs`
-/// keeps the program at EL0 whatever the frame says. A bad frame gives
-/// `SIGSEGV`. Returns the restored `x0`, which the system-call path writes
-/// back.
+/// keeps the program in user mode whatever the frame says. A bad frame gives
+/// `SIGSEGV`. Returns the restored result register, which the system-call path
+/// writes back.
 pub fn sys_rt_sigreturn() -> i64 {
     let now = user_regs();
-    let Some(context) = read_frame(now.sp) else {
+    let Ok(saved) = now.leave_handler() else {
         let (comm, pid) = {
             let me = current();
             (me.comm(), me.pid)
         };
-        pr_info!("{}[{}]: bad frame in rt_sigreturn: pc={:016x} sp={:016x}", comm, pid, now.pc, now.sp);
-        force_sigsegv(segv_code(now.sp), SigFields::Fault { addr: now.sp }, false);
+        pr_info!("{}[{}]: bad frame in rt_sigreturn: pc={:016x} sp={:016x}", comm, pid, now.pc(), now.sp());
+        force_sigsegv(segv_code(now.sp()), SigFields::Fault { addr: now.sp() }, false);
         return 0;
     };
-    set_fp_state(&context.fp);
-    current().signal.lock().set_blocked(context.mask);
+    set_fp_state(&saved.fp);
+    current().signal.lock().set_blocked(saved.mask);
     // The handler has ended the call that stored it (`signal.c:1139`).
     *current().restart.lock() = RestartBlock::Nothing;
-    set_user_regs(&UserRegs { regs: context.regs, sp: context.sp, pc: context.pc, pstate: context.pstate });
-    context.regs[0] as i64
-}
-
-/// The checked frame at `sp`; `None` if there is no good one.
-fn read_frame(sp: u64) -> Option<SigContext> {
-    if !sp.is_multiple_of(16) {
-        return None;
-    }
-    let mut bytes = [0; FRAME_SIZE];
-    copy_from_user(&mut bytes, UserPtr(sp)).ok()?;
-    parse_frame(&bytes).ok()
+    set_user_regs(&saved.regs);
+    saved.regs.return_value() as i64
 }
 
 /// `sig` as a signal number for `kill`: 0 only checks the target. The check

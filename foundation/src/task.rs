@@ -37,7 +37,9 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 use klib::arch::native::fp::FpState;
-use klib::arch::native::signal::user_pstate;
+use klib::signal::{SigAction, SigInfo, SigSet};
+
+pub use crate::arch::UserRegs;
 
 /// Where a thread's kernel stack is.
 enum Stack {
@@ -395,15 +397,25 @@ pub fn start_thread(pc: u64, sp: u64) {
     current().user.store(true, Relaxed);
 }
 
-/// The registers of the running task's program, as they were when it entered
-/// the kernel (the user part of Linux's `struct pt_regs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserRegs {
-    pub regs: [u64; 31],
-    pub sp: u64,
-    pub pc: u64,
-    pub pstate: u64,
+/// What a signal handler needs to start ([`UserRegs::enter_handler`]).
+pub struct HandlerEntry<'a> {
+    pub info: &'a SigInfo,
+    pub act: &'a SigAction,
+    /// The signals that are blocked again after the handler.
+    pub mask: SigSet,
 }
+
+/// What `rt_sigreturn` brings back ([`UserRegs::leave_handler`]).
+pub struct SavedState {
+    pub regs: UserRegs,
+    pub fp: FpState,
+    /// The signals that were blocked.
+    pub mask: SigSet,
+}
+
+/// There is no room for a signal frame, or no good one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadFrame;
 
 /// The running task's user registers: what it goes on with when it returns
 /// to user mode.
@@ -417,14 +429,14 @@ pub fn user_regs() -> UserRegs {
     // when the thread was made or at its last entry from EL0. Nobody else
     // writes it: the EL0 handlers hold it only as a raw pointer while a
     // kernel hook runs. The reference ends with this function.
-    let r = unsafe { &*frame };
-    UserRegs { regs: r.regs, sp: r.sp, pc: r.pc, pstate: r.pstate }
+    unsafe { &*frame }.user_regs()
 }
 
-/// The original `x0` of the system call that the running task is in or
-/// leaves, or `None` if it entered the kernel in another way, or if
-/// [`set_user_regs`] or [`start_thread`] has replaced its registers since
-/// (Linux `in_syscall`, `asm/ptrace.h`).
+/// What [`UserRegs::restart_syscall`] needs to repeat the system call that the
+/// running task is in or leaves (on ARM64 the original `x0`). `None` if it
+/// entered the kernel in another way, or if [`set_user_regs`] or
+/// [`start_thread`] has replaced its registers since (Linux `in_syscall`,
+/// `asm/ptrace.h`).
 ///
 /// # Panics
 ///
@@ -432,14 +444,12 @@ pub fn user_regs() -> UserRegs {
 pub fn interrupted_syscall() -> Option<u64> {
     let frame = current_frame();
     // SAFETY: as in `user_regs`.
-    let r = unsafe { &*frame };
-    (r.syscallno != arch::NO_SYSCALL).then_some(r.orig_x0)
+    unsafe { &*frame }.interrupted_syscall()
 }
 
-/// Replaces the running task's user registers. Of `r.pstate` only the
-/// condition flags count, whatever the caller gives: the task always
-/// returns to 64-bit EL0 with nothing masked. The frame is no system call's
-/// any more, so no call is restarted a second time (Linux
+/// Replaces the running task's user registers. Whatever flags the caller
+/// gives, the task always returns to user mode with interrupts on. The frame
+/// is no system call's any more, so no call is restarted a second time (Linux
 /// `forget_syscall`).
 ///
 /// # Panics
@@ -449,12 +459,7 @@ pub fn set_user_regs(r: &UserRegs) {
     let frame = current_frame();
     // SAFETY: as in `user_regs`, and no other reference to the frame lives:
     // `user_regs` and `interrupted_syscall` return copies.
-    let f = unsafe { &mut *frame };
-    f.regs = r.regs;
-    f.sp = r.sp;
-    f.pc = r.pc;
-    f.pstate = user_pstate(r.pstate);
-    f.syscallno = arch::NO_SYSCALL;
+    unsafe { &mut *frame }.set_user_regs(r);
 }
 
 /// The running task's live FP/SIMD registers (Linux

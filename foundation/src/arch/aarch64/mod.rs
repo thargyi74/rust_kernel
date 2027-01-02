@@ -15,6 +15,7 @@ pub(crate) mod power;
 mod process;
 mod psci;
 pub(crate) mod rtc;
+mod signal;
 mod smp;
 #[cfg(feature = "test-hooks")]
 pub(crate) mod testing;
@@ -37,12 +38,14 @@ pub(crate) use paging::{
     MAX_DEVICES, device_ranges, devices_mapped, enable_paging, image_layout, init_user_root, load_kernel_table,
     load_user_table,
 };
-pub(crate) use entry::{NO_SYSCALL, PtRegs};
+pub(crate) use entry::PtRegs;
 pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
 pub(crate) use process::{fork_thread_context, start_thread, task_pt_regs};
+pub use signal::UserRegs;
 pub use smp::StartError;
 pub(crate) use smp::start_secondary;
 pub(crate) use timer::{counter_rate, read_counter};
+pub(crate) use traps::{FaultDetail, show_user_fault};
 pub(crate) use uaccess::{copy_from_user, copy_to_user};
 
 pub const NAME: &str = "aarch64";

@@ -14,7 +14,7 @@ compile_error!("foundation supports only bare-metal aarch64, and x86_64 from M8 
 /// Name of the CPU architecture this kernel was built for.
 pub const NAME: &str = imp::NAME;
 
-pub use imp::{BootInfo, StartError};
+pub use imp::{BootInfo, StartError, UserRegs};
 
 pub(crate) use imp::{atomics_ready, halt, this_cpu};
 pub(crate) use imp::{
@@ -31,6 +31,7 @@ pub(crate) use imp::{cpu_model, hw_cpu_id, start_secondary};
 pub(crate) use imp::{copy_from_user, copy_to_user};
 pub(crate) use imp::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
 pub(crate) use imp::{fpsimd_load_state, fpsimd_save_state};
-pub(crate) use imp::{NO_SYSCALL, PtRegs, fork_thread_context, start_thread, task_pt_regs};
+pub(crate) use imp::{FaultDetail, show_user_fault};
+pub(crate) use imp::{PtRegs, fork_thread_context, start_thread, task_pt_regs};
 #[cfg(feature = "test-hooks")]
 pub(crate) use imp::testing;

@@ -16,10 +16,10 @@ use crate::console::Console;
 use crate::per_cpu;
 use crate::power;
 use crate::smp::{PerCpu, this_cpu};
+use crate::user::{FaultReport, UserFault};
 use core::arch::asm;
-use core::fmt::Write;
+use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
-use crate::user::{FaultKind, UserFault};
 use klib::arch::aarch64::esr::{
     EC_SYS64, Exception, KernelFault, MemAbortInfo, class_str, decode, fault_info, is_translation_fault,
     is_write_abort, kernel_fault,
@@ -240,13 +240,13 @@ fn el0_svc(regs: *mut PtRegs) {
         let r = unsafe { frame(regs) };
         r.orig_x0 = r.regs[0];
         r.syscallno = r.regs[8];
-        (r.syscallno, [r.regs[0], r.regs[1], r.regs[2], r.regs[3], r.regs[4], r.regs[5]])
+        (r.syscall_nr(), r.syscall_args())
     };
     local_daif_restore_procctx();
     let ret = crate::user::invoke_syscall(nr, args);
     local_daif_mask();
     // SAFETY: as above; the call has returned.
-    unsafe { frame(regs) }.regs[0] = ret as u64;
+    unsafe { frame(regs) }.set_return(ret);
 }
 
 /// A fault that gives the process a signal: hand it, with the registers that
@@ -266,11 +266,63 @@ fn user_fault(
         // `r` lives.
         let r = unsafe { frame(regs) };
         let (addr, access) = abort.unwrap_or((r.pc, None));
-        UserFault { signal, addr, access, pc: r.pc, lr: r.regs[30], sp: r.sp, esr, kind }
+        UserFault { signal, addr, access, pc: r.pc, sp: r.sp, detail: FaultDetail { kind, esr, lr: r.regs[30] } }
     };
     local_daif_restore_procctx();
     crate::user::user_fault(fault);
     local_daif_mask();
+}
+
+/// What ARM64 knows about a user fault. `Display` gives the text after
+/// `unhandled exception: ` (`arm64_show_signal`, `traps.c:252-254`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FaultDetail {
+    kind: FaultKind,
+    esr: u64,
+    /// `x30`.
+    lr: u64,
+}
+
+/// What kind of fault it was, with the names its text needs.
+#[derive(Debug, Clone, Copy)]
+enum FaultKind {
+    /// A data or instruction abort (`do_mem_abort`, `fault.c:984-1001`):
+    /// the exception class and the `fault_info` name.
+    Abort { class: &'static str, name: &'static str },
+    /// An undefined instruction (`do_el0_undef` → `force_signal_inject`,
+    /// `traps.c:409-436`, `:455-474`), reported with no ESR.
+    Undefined,
+    /// A `brk` instruction (`send_user_sigtrap`, `debug-monitors.c:160-172`),
+    /// reported without its ESR.
+    Breakpoint,
+    /// Any other class (`bad_el0_sync`, `traps.c:889-898`).
+    Bad { class: &'static str },
+}
+
+impl fmt::Display for FaultDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `arm64_show_signal` prints the class and ESR only when the ESR it
+        // has is nonzero; `force_signal_inject` passes 0.
+        match self.kind {
+            FaultKind::Abort { class, name } => write!(f, "{class}, ESR 0x{:016x}, {name}", self.esr),
+            FaultKind::Undefined => f.write_str("undefined instruction"),
+            FaultKind::Breakpoint => f.write_str("User debug trap"),
+            FaultKind::Bad { class } => {
+                write!(f, "{class}, ESR 0x{:016x}, Bad EL0 synchronous exception", self.esr)
+            }
+        }
+    }
+}
+
+/// Linux's report of a fault that ends a program (`arm64_show_signal`, with
+/// `__show_regs` cut down to pc, lr and sp).
+pub(crate) fn show_user_fault(f: &mut fmt::Formatter<'_>, r: &FaultReport<'_>) -> fmt::Result {
+    let FaultReport { fault, comm, pid } = r;
+    write!(
+        f,
+        "{comm}[{pid}]: unhandled exception: {fault}\npc : {:016x}\nlr : {:016x}\nsp : {:016x}",
+        fault.pc, fault.detail.lr, fault.sp
+    )
 }
 
 /// The way of a new task to EL0, from `ret_from_fork`

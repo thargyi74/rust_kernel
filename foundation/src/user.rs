@@ -8,6 +8,7 @@
 //! (`kernel/entry/common.c:42-55`). User memory is read and written through
 //! `crate::uaccess`.
 
+use crate::arch::{self, FaultDetail};
 use core::fmt;
 use core::ptr;
 use core::sync::atomic::{
@@ -19,9 +20,9 @@ use klib::uapi::errno::ENOSYS;
 
 /// The kernel functions that the exception code calls.
 pub struct KernelHooks {
-    /// A system call: the number (`x8`) and the six argument registers
-    /// (`x0`–`x5`); the result goes to `x0`. It may rewrite the caller's
-    /// user frame (exec) or never return (exit).
+    /// A system call: the number and the six argument registers (on ARM64
+    /// `x8` and `x0`–`x5`); the result goes back to the program. It may
+    /// rewrite the caller's user frame (exec) or never return (exit).
     pub syscall: fn(u64, [u64; 6]) -> i64,
     /// A translation fault on a user address, from EL0 or from a user
     /// copy: `true` if a page is mapped there now, and the access is tried
@@ -108,53 +109,45 @@ pub(crate) fn finish_switch() {
     }
 }
 
-/// A fault in a user program: the signal it gets, the registers
-/// that Linux's report prints, and (through `Display`) the text after
-/// `unhandled exception: ` (`arm64_show_signal`, `traps.c:252-254`).
+/// A fault in a user program: the signal it gets, where it happened, and
+/// (through `Display`) what the architecture calls it.
 #[derive(Debug, Clone, Copy)]
 pub struct UserFault {
     pub signal: u8,
-    /// The faulting address (`FAR_EL1`) of an abort; `pc` otherwise.
+    /// The address of a bad memory access; `pc` otherwise.
     pub addr: u64,
     /// What a translation fault tried to do: the page fault hook could not
     /// map a page for it. `None` for every other fault.
     pub access: Option<FaultAccess>,
     pub pc: u64,
-    /// `x30`.
-    pub lr: u64,
     pub sp: u64,
-    pub(crate) esr: u64,
-    pub(crate) kind: FaultKind,
+    /// What only the architecture knows.
+    pub(crate) detail: FaultDetail,
 }
 
-/// What kind of fault it was, with the names its text needs (the
-/// architecture code looks them up).
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum FaultKind {
-    /// A data or instruction abort (`do_mem_abort`, `fault.c:984-1001`):
-    /// the exception class and the `fault_info` name.
-    Abort { class: &'static str, name: &'static str },
-    /// An undefined instruction (`do_el0_undef` → `force_signal_inject`,
-    /// `traps.c:409-436`, `:455-474`), reported with no ESR.
-    Undefined,
-    /// A `brk` instruction (`send_user_sigtrap`, `debug-monitors.c:160-172`),
-    /// reported without its ESR.
-    Breakpoint,
-    /// Any other class (`bad_el0_sync`, `traps.c:889-898`).
-    Bad { class: &'static str },
+impl UserFault {
+    /// What the kernel prints when the fault ends the program `comm` with the
+    /// number `pid`. Each architecture has Linux's text for it.
+    pub fn report<'a>(&'a self, comm: &'a dyn fmt::Display, pid: u32) -> FaultReport<'a> {
+        FaultReport { fault: self, comm, pid }
+    }
 }
 
 impl fmt::Display for UserFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `arm64_show_signal` prints the class and ESR only when the ESR it
-        // has is nonzero; `force_signal_inject` passes 0.
-        match self.kind {
-            FaultKind::Abort { class, name } => write!(f, "{class}, ESR 0x{:016x}, {name}", self.esr),
-            FaultKind::Undefined => f.write_str("undefined instruction"),
-            FaultKind::Breakpoint => f.write_str("User debug trap"),
-            FaultKind::Bad { class } => {
-                write!(f, "{class}, ESR 0x{:016x}, Bad EL0 synchronous exception", self.esr)
-            }
-        }
+        fmt::Display::fmt(&self.detail, f)
+    }
+}
+
+/// See [`UserFault::report`].
+pub struct FaultReport<'a> {
+    pub(crate) fault: &'a UserFault,
+    pub(crate) comm: &'a dyn fmt::Display,
+    pub(crate) pid: u32,
+}
+
+impl fmt::Display for FaultReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        arch::show_user_fault(f, self)
     }
 }

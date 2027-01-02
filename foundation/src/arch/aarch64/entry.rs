@@ -45,13 +45,28 @@ impl PtRegs {
     pub(crate) fn user(pc: u64, sp: u64) -> Self {
         PtRegs { regs: [0; 31], sp, pc, pstate: PSR_MODE_EL0T, orig_x0: 0, syscallno: NO_SYSCALL }
     }
+
+    /// The number of the system call (`x8` at the `svc`).
+    pub(super) fn syscall_nr(&self) -> u64 {
+        self.syscallno
+    }
+
+    /// The six arguments of the system call: `x0`–`x5`.
+    pub(super) fn syscall_args(&self) -> [u64; 6] {
+        core::array::from_fn(|i| self.regs[i])
+    }
+
+    /// The result of the system call goes to `x0`.
+    pub(super) fn set_return(&mut self, v: i64) {
+        self.regs[0] = v as u64;
+    }
 }
 
 /// PSTATE for EL0 with `SP_EL0` and nothing masked (`uapi/asm/ptrace.h:32`).
 const PSR_MODE_EL0T: u64 = 0;
 
 /// `syscallno` when the frame is not a system call (`ptrace.h:93`).
-pub(crate) const NO_SYSCALL: u64 = u64::MAX;
+pub(super) const NO_SYSCALL: u64 = u64::MAX;
 
 /// Linux's `THREAD_SHIFT`: every kernel stack, the boot stack too, is
 /// `THREAD_SIZE` long and aligned to twice that, so this bit of a valid
