@@ -189,3 +189,63 @@ The user answered on 2026-12-27: option A for all five questions, with eight req
 8. **Not now:** `rename` and `chmod` come in M10.
 
 The [Grand Plan](../OAKAR-OS-GRAND-PLAN.md) lists a minimal `/proc` under M14. M7 now builds its first part.
+
+## What really happened (built and tested 2026-12-27 to 2026-12-28)
+
+**M7 is done.** The code is in three parts of [the plan](../superpowers/plans/2026-12-27-m7-leftovers.md). The last commit that the test PC ran is `9a43161`: all **37 scenarios** pass, with 476 tests in `klib` and 60 in `xtask`. A full run takes about 19 minutes; the CPU parts of M7 had 34 scenarios and took 9.
+
+- **Full runs:** three in a row on `4be75ee`, and one on `9a43161`. Between the two only tests and documents changed, not the kernel.
+- **Repeats on `9a43161`, 125 of 125 good:** `busybox-ctrl-c` and `busybox-ctrl-c-smp` 30 times each, `boot` 20, `boot-smp`, `tty-smp`, `tty-race` and `busybox-smp` 10, `load` 5. `busybox` ran 10 times on `4be75ee`.
+- **Experiments:** all 13 [patches](../superpowers/experiments/2026-12-27-m7-leftovers/README.md) were noticed by the test beside them (on `c97d241`). Patch 03 did not compile at first and was corrected.
+- **Kernel stack:** at least 35,272 of 65,536 bytes are left, with 1 CPU and with 4. That is 560 less than in the CPU parts.
+
+**What the reviews found.** A fresh Opus reviewer read each part, before the PC compiled it. They found nothing Critical. One finding was about the kernel itself: `getcwd` had no length limit, so a program could choose how much the kernel allocates, and a failed allocation is a panic. Now a path has at most 4,096 bytes. The others were tests that could fail with a right kernel, and a loop that clippy refuses.
+
+**What the PC found: mistakes in tests, none in the kernel.**
+1. Two functions in `smptest` had the same name, so it did not compile.
+2. `fstest` made an unknown system call on purpose, and the busybox scenarios took it for one of busybox.
+3. `boot` needed 117 of its 120 seconds. One step of `proctest` read all of `/proc` too often. It has fewer rounds now, and the limits are about twice the measured time.
+4. `sigtest` step 23: the child could end before its parent asked whether it goes on. Then `wait4` reports only the end, as in Linux (`kernel/exit.c:1509-1564`).
+5. `busybox-ctrl-c` hung sometimes: once after Ctrl-Z (`4be75ee`), and in 2 of 11 runs after Ctrl-\ (`942862c`). See below.
+6. `sigtest` step 13 failed once.
+
+**The hangs of `busybox-ctrl-c`.** Reading our code gave no cause for the second one. So a patch that changes nothing and only watches (15) ran, and its first run hung. It showed that the key had reached the right program, and that this program ignored `SIGQUIT`. It was still busybox's shell, which ignores this signal until just before it starts a program. Linux drops an ignored signal, too. So the script was wrong: it typed the key too early. **What we learned:** a patch that prints the state at the moment of a hang says more than many repeats.
+
+**Not proven:**
+- **The first hang, after Ctrl-Z.** From the source: busybox starts a program with `vfork`, and a child that stops before its exec keeps its parent waiting, in Linux too. This fits, but no run has shown it. The script has no `vfork` at that place any more.
+- **Step 13 of `sigtest`.** If Windows stops QEMU for more than 20 ms, the signal comes before the call that it should interrupt. The test now waits until `/proc` says that the other process sleeps. After that, 20 runs of `boot` were good, and each runs `sigtest` many times. If the step fails again, look for a kernel bug first.
+
+**What this note said about busybox** (requirement 7), with one CPU and with four:
+
+| Statement | Result |
+|---|---|
+| `date`, `mkdir -p`, `rmdir`, `umask`, `ps`, `top`, `free` and `uptime` need the new calls and `/proc`, and nothing else | Right. They work |
+| `socket` stays the only unknown call | Right, but `uptime` asks for it too, not only `poweroff` |
+| The jobs of the first shell are orphaned, so Ctrl-Z does nothing there; in a second shell it works | Right, with `jobs`, `bg` and `fg` |
+| A background program that reads the terminal stops | Right: `cat &` gives `Stopped (tty input)` |
+| What `date`, `free` and `uptime` print **without** the calls; `more` and `/dev/tty`; `fseek`; `cp -r` | Not tested with busybox |
+
+`ps` shows the time 0:00 for every program, because none runs long enough. That the kernel counts the time correctly is shown by `timetest` and `proctest`.
+
+**Where we changed this note's design:** `readv` is one read with a list of pieces, not a loop (the plan's Decision 1). With a loop, a pipe that holds exactly the first piece would make the second read wait, although there are bytes to return.
+
+**Where we differ from Linux on purpose:**
+- **`/dev/console`** (requirement 6) is a terminal like any other for us: a program in the background that reads it gets `SIGTTIN` and stops. Linux lets everybody read it (`drivers/tty/n_tty.c:2096`). Look at this again when Oakar has an init system that gives the shell its own terminal.
+- **A read of the terminal** checks after each sleep whether its group is in front, in one step with taking the line (requirement 2). Linux checks only before the first sleep.
+- **The position in `sendfile`:** we copy at most 4 KiB in one step, and move the position in the same step, under the locks of both files. So two programs that share an open file never copy a byte twice. Linux writes the new position only at the end of the whole call (`fs/read_write.c:1380-1389`). In both, the position moves by what was written. While our `sendfile` waits for a full pipe, it holds no lock.
+- `sendfile` with a count above `i64::MAX` is cut, where Linux gives `-EINVAL`. From `/dev/null` it gives `-EINVAL`.
+- The sender of `SIGCONT` reports the continue, not the program that goes on.
+- No sleep on clock 2 (the CPU time of the process).
+- `/proc/PID/stat` shows no address at all, and `cmdline` is a copy from the exec, at most 4,096 bytes.
+- `tcsetattr` and `tcsetpgrp` look at the address first and at the front group second.
+
+**Small issues that we did not fix (minors):**
+- Patches 01 and 06 apply only with fuzz, and patch 09 leaves an unused import.
+- With one CPU, `proctest` step 4 has 50 rounds and not 200. A rare race there would show later.
+- clippy does not see the code behind the test features.
+- A few long or badly wrapped comment lines (`fstest.rs`, `fork.rs`, `ramfs.rs`).
+
+**For later milestones:**
+- **M10 (storage):** `rename` and `chmod`. Until then `mv` fails.
+- **M11 (users):** who may set the time. `may_see` in `kernel/src/fs/proc/mod.rs` decides who may see a process. It says yes to everybody today; with users, hiding should be the default.
+- **M14 (sessions):** its minimal `/proc` has its first part now.

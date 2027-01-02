@@ -199,7 +199,7 @@ The user answered on 2026-12-26: option A for all six questions, with one more r
 
 ## What really happened (CPU parts, built and tested 2026-12-26 to 2026-12-27)
 
-M7 is not closed yet: the leftovers of M6 (question 6) come next. This section is about the CPUs, Parts 1 to 5 of [the plan](../superpowers/plans/2026-12-26-m7-smp.md).
+The leftovers of M6 (question 6) came after this; they are in [07-leftovers.md](07-leftovers.md), and M7 is closed. This section is about the CPUs, Parts 1 to 5 of [the plan](../superpowers/plans/2026-12-26-m7-smp.md).
 
 Programs now run on 1 to 8 CPUs. On the test PC all **34 scenarios** pass, with 429 tests in `klib` and 59 in `xtask`. A full run takes about 9 minutes; M6 had 18 scenarios. The scenarios for several CPUs were also repeated: `gate` 50 times and later 30 more, `load` 25 times, `boot-smp` and `tty-load` 20 times, `smp` 50 times. None of these runs failed.
 

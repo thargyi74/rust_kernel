@@ -26,13 +26,13 @@ A Linux-like kernel written in pure Rust, built as a learning project. We study 
 | **M4** Processes | Scheduler, `fork`/`exec`/`exit`/`wait`, address spaces, page faults | Done | [study](docs/study/04-processes.md), [plan](docs/superpowers/plans/2026-11-30-m4-processes.md) |
 | **M5** Files | VFS, ramfs, initramfs, file descriptors, pipes, `/dev/console` | Done | [study](docs/study/05-files.md), [plan](docs/superpowers/plans/2026-12-16-m5-files.md) |
 | **M6** Busybox | Signals, a basic TTY, the system calls busybox needs | Done | [study](docs/study/06-busybox.md), [plan](docs/superpowers/plans/2026-12-24-m6-busybox.md) |
-| **M7** Multi-core | Secondary CPUs, per-CPU data, IPIs, per-CPU run queues | In progress: the CPU work is done, what M6 left over comes next | [study](docs/study/07-smp.md), [plan](docs/superpowers/plans/2026-12-26-m7-smp.md) |
+| **M7** Multi-core | Secondary CPUs, per-CPU run queues; clocks, Ctrl-Z, a small `/proc` | Done | CPUs: [study](docs/study/07-smp.md), [plan](docs/superpowers/plans/2026-12-26-m7-smp.md); what M6 left over: [study](docs/study/07-leftovers.md), [plan](docs/superpowers/plans/2026-12-27-m7-leftovers.md) |
 | **M8** x86-64 | Port to x86-64 | Future | |
 | **M9** RISC-V | Port to RISC-V (riscv64) | Future | |
 
 Every milestone has the same steps: study the Linux code, write a plan, build it with tests, then review and close it. The full roadmap, with the Linux files for each milestone, is in [`docs/superpowers/plans/2026-11-25-rust-kernel.md`](docs/superpowers/plans/2026-11-25-rust-kernel.md).
 
-## What works today (M0–M6, and the CPU part of M7)
+## What works today (M0–M7)
 
 Everything here runs on ARM64, on 1 to 8 CPUs, in QEMU.
 
@@ -141,8 +141,6 @@ Known limits of the several CPUs:
 Any other number gives `-ENOSYS`, and the kernel prints its name once. Of the busybox commands that the tests use, only `uptime` and `poweroff` ask for one of them, `socket`, and both work without.
 
 ## What comes next
-
-**M7: multi-core.** Start the other CPUs, and give each one its own data and run queue. M7 is done when `-smp 4` boots all CPUs and the M4–M6 tests pass under load.
 
 **M8: x86-64.** Done when the same scenarios pass on `qemu-system-x86_64`. As an optional extra test, we may try to boot on the x86 model in [Rattle](https://github.com/anthropics/rattle).
 
