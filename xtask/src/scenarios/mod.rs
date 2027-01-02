@@ -5,6 +5,7 @@
 //! the texts of one architecture are in its own file.
 
 mod aarch64;
+mod x86_64;
 
 use crate::arch::Arch;
 use crate::bootlog::Expect;
@@ -38,11 +39,10 @@ pub struct Scenario {
 }
 
 /// The scenarios of `arch`, in the order in which `cargo xtask test` runs them.
-/// x86-64 has none yet: its kernel comes with M8 Part 2.
 pub fn scenarios(arch: Arch) -> &'static [Scenario] {
     match arch {
         Arch::Aarch64 => aarch64::SCENARIOS,
-        Arch::X86_64 => &[],
+        Arch::X86_64 => x86_64::SCENARIOS,
     }
 }
 
@@ -729,6 +729,15 @@ mod tests {
     #[test]
     fn aarch64_has_37_scenarios() {
         assert_eq!(scenarios(Arch::Aarch64).len(), 37);
+    }
+
+    /// A kernel that resets the machine ends QEMU like one that powers it off.
+    /// So each scenario must wait for a line that comes at the end.
+    #[test]
+    fn x86_64_has_9_scenarios() {
+        let all = scenarios(Arch::X86_64);
+        assert_eq!(all.len(), 9);
+        assert!(all.iter().all(|s| s.machine == "q35" && !s.expect.must_contain.is_empty()));
     }
 
     /// No answer that a step waits for may be in a line that is typed, or

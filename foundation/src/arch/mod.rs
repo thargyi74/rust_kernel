@@ -8,8 +8,13 @@ mod aarch64;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use aarch64 as imp;
 
-#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
-compile_error!("foundation supports only bare-metal aarch64, and x86_64 from M8 Part 2 on (build it through `cargo xtask`)");
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod x86_64;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+use x86_64 as imp;
+
+#[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none")))]
+compile_error!("foundation supports only bare-metal aarch64 and x86_64 (build it through `cargo xtask`)");
 
 /// Name of the CPU architecture this kernel was built for.
 pub const NAME: &str = imp::NAME;
@@ -22,9 +27,9 @@ pub(crate) use imp::{
 };
 pub(crate) use imp::{counter_rate, irqchip, platform, power, read_counter, rtc, timer, uart};
 pub(crate) use imp::{
-    MAX_DEVICES, device_ranges, devices_mapped, enable_paging, flush_tlb_kernel_range, flush_tlb_user_range, image_layout,
-    init_user_root, kernel_tables_loaded, load_kernel_table, load_user_table, pte_barrier, sync_icache,
-    table_publish_barrier,
+    MAX_DEVICES, TOP_LEVEL_IS_COPIED, device_ranges, devices_mapped, enable_paging, flush_tlb_kernel_range,
+    flush_tlb_user_range, image_layout, image_to_phys, image_to_virt, init_user_root, kernel_tables_loaded,
+    load_kernel_table, load_user_table, pte_barrier, sync_icache, table_publish_barrier,
 };
 pub(crate) use imp::{call_on_irq_stack, current_sp};
 pub(crate) use imp::{cpu_model, hw_cpu_id, start_secondary};

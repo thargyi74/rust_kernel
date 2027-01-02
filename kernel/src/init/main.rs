@@ -120,6 +120,8 @@ pub fn start_kernel(boot: &BootInfo) -> ! {
     core::hint::black_box(recurse(0));
     #[cfg(feature = "test-unmapped")]
     foundation::testing::read_unmapped();
+    #[cfg(feature = "test-noncanonical")]
+    foundation::testing::read_noncanonical();
     locking_selftest();
     // Linux: `mm_core_init`, called from `start_kernel`.
     mm_core_init(memblock, &mmu);

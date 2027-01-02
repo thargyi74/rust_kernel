@@ -162,6 +162,12 @@ impl Memblock {
     /// `align` is not a power of two, or if the reservation array is full.
     /// Address 0 is a valid result.
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<PhysAddr> {
+        self.alloc_below(size, align, u64::MAX)
+    }
+
+    /// As [`alloc`](Memblock::alloc), for a block that ends at or below
+    /// `limit` (Linux `memblock_phys_alloc_range`).
+    pub fn alloc_below(&mut self, size: u64, align: u64, limit: u64) -> Option<PhysAddr> {
         if size == 0 || !align.is_power_of_two() {
             return None;
         }
@@ -169,7 +175,7 @@ impl Memblock {
         let found = self
             .free_ranges()
             .filter_map(|f| {
-                let cand = PhysAddr::new(f.end().as_u64().checked_sub(size)?).align_down(align);
+                let cand = PhysAddr::new(f.end().as_u64().min(limit).checked_sub(size)?).align_down(align);
                 (cand >= f.start()).then_some(cand)
             })
             .last()?;
@@ -294,6 +300,18 @@ mod tests {
         m.add(r(0x4000_0000, 0x6000_0000)).unwrap();
         assert_eq!(m.alloc(0x1000, 0x1000), Some(PhysAddr::new(0x5fff_f000)));
         assert_eq!(m.alloc(0x10, 0x20_0000), Some(PhysAddr::new(0x5fe0_0000)));
+    }
+
+    #[test]
+    fn alloc_below_keeps_the_limit() {
+        let mut mb = Memblock::new();
+        mb.add(r(0x1000, 0x4000)).unwrap();
+        mb.add(r(0x8000, 0xc000)).unwrap();
+        // Inside a range, exactly at its start, and in the lower range only.
+        assert_eq!(mb.alloc_below(0x1000, 0x1000, 0xa800), Some(PhysAddr::new(0x9000)));
+        assert_eq!(mb.alloc_below(0x1000, 0x1000, 0x8000), Some(PhysAddr::new(0x3000)));
+        assert_eq!(mb.alloc_below(0x1000, 0x1000, 0x1fff), None);
+        assert_eq!(mb.alloc(0x1000, 0x1000), Some(PhysAddr::new(0xb000)));
     }
 
     #[test]

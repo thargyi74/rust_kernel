@@ -54,8 +54,10 @@ fn command(name: Option<&str>, rest: &[&str]) -> Result<(), String> {
     }
     let (chosen, rest) = arch_arg(rest)?;
     let arch = chosen.unwrap_or(Arch::Aarch64);
-    if scenarios(arch).is_empty() {
-        return Err(format!("there is no kernel for {} yet (M8 plan, Part 2)", arch.name()));
+    let (kvm, rest) = kvm_arg(rest)?;
+    // The test machine is a PC, so it can run only x86-64 code by itself.
+    if kvm && (arch != Arch::X86_64 || name == Some("build")) {
+        return Err(usage());
     }
     match name {
         Some("build") => {
@@ -63,16 +65,16 @@ fn command(name: Option<&str>, rest: &[&str]) -> Result<(), String> {
             println!("{}", image.display());
             Ok(())
         }
-        Some("run") => run_interactive(arch, run_args(&rest)?),
-        Some("test") if rest.is_empty() => test(tested(chosen)),
-        Some("scenario") => scenario_args(arch, &rest).and_then(|(s, times)| run_scenario(arch, s, times)),
-        Some("measure") => measure(arch, cpus_arg(&rest)?),
+        Some("run") => run_interactive(arch, run_args(&rest)?, kvm),
+        Some("test") if rest.is_empty() => test(tested(chosen), kvm),
+        Some("scenario") => scenario_args(arch, &rest).and_then(|(s, times)| run_scenario(arch, s, times, kvm)),
+        Some("measure") => measure(arch, cpus_arg(&rest)?, kvm),
         _ => Err(usage()),
     }
 }
 
 fn usage() -> String {
-    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test | scenario <name> [--times <n>] | measure [--smp <1-8>]; all but fetch-busybox take --arch aarch64|x86_64"
+    "usage: cargo xtask build [--features <list>] | run [--el2] [--busybox] [--smp <1-8>] | fetch-busybox [--file <path>] | test | scenario <name> [--times <n>] | measure [--smp <1-8>]; all but fetch-busybox take --arch aarch64|x86_64; with x86_64, run, test, scenario and measure take --kvm"
         .to_string()
 }
 
@@ -92,6 +94,13 @@ fn arch_arg<'a>(rest: &[&'a str]) -> Result<(Option<Arch>, Vec<&'a str>), String
         }
     }
     Ok((arch, others))
+}
+
+/// Takes `--kvm` out of the arguments, wherever it is: QEMU lets the PC's own CPU
+/// run the kernel. Returns whether it was there, and all other arguments.
+fn kvm_arg(rest: Vec<&str>) -> Result<(bool, Vec<&str>), String> {
+    let (found, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|&arg| arg == "--kvm");
+    if found.len() > 1 { Err(usage()) } else { Ok((found.len() == 1, others)) }
 }
 
 /// What `test` tests: the architecture that was asked for, or all of them.
@@ -237,6 +246,14 @@ fn llvm_tool(name: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// The user programs that exist for `arch`. Those for x86-64 come with M8 Part 4.
+fn user_programs(arch: Arch) -> &'static [&'static str] {
+    match arch {
+        Arch::Aarch64 => &USER_PROGRAMS,
+        Arch::X86_64 => &[],
+    }
+}
+
 /// Builds the user programs and writes the boot archive with them in it.
 /// Returns the archive's path (Linux builds `usr/initramfs_data.cpio` the
 /// same way, before the kernel that embeds it).
@@ -245,19 +262,25 @@ fn build_initramfs(arch: Arch, archive: Archive) -> Result<PathBuf, String> {
         Archive::Default => ("initramfs.cpio", None),
         Archive::Busybox => ("initramfs-busybox.cpio", Some(busybox::load()?)),
     };
-    let mut build = cargo();
-    build.args(["build", "-p", "user", "--bins", "--target", arch.target()]);
-    run(build, "cargo build -p user")?;
+    let programs = user_programs(arch);
+    if !programs.is_empty() {
+        let mut build = cargo();
+        build.args(["build", "-p", "user", "--bins", "--target", arch.target()]);
+        run(build, "cargo build -p user")?;
+    }
 
     let out_dir = target_dir()?.join(arch.target()).join("debug");
+    // Without user programs nothing may have been built there yet.
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot make {}: {e}", out_dir.display()))?;
     let path = out_dir.join(name);
-    initramfs::write_if_changed(&path, &initramfs::archive(&out_dir, busybox.as_deref())?)?;
+    initramfs::write_if_changed(&path, &initramfs::archive(&out_dir, programs, busybox.as_deref())?)?;
     Ok(path)
 }
 
 /// Builds the boot archive, then the `vmlinux` ELF for the kernel target
-/// with the archive embedded, and converts it into the raw `Image` that QEMU
-/// boots. Returns the path of `Image`.
+/// with the archive embedded. Returns the path of what QEMU boots: for ARM64 the
+/// raw `Image` made from it, for x86-64 the ELF file itself, because QEMU finds
+/// the entry in its PVH note.
 fn build_image(arch: Arch, features: &[String], archive: Archive) -> Result<PathBuf, String> {
     let initramfs = build_initramfs(arch, archive)?;
     let mut build = kernel_cargo(arch);
@@ -269,12 +292,16 @@ fn build_image(arch: Arch, features: &[String], archive: Archive) -> Result<Path
     run(build, "cargo build -p vmlinux")?;
 
     let out_dir = target_dir()?.join(arch.target()).join("debug");
+    let vmlinux = out_dir.join("vmlinux");
+    if arch == Arch::X86_64 {
+        return Ok(vmlinux);
+    }
     let image = out_dir.join("Image");
     let mut objcopy = Command::new(llvm_tool("llvm-objcopy")?);
     objcopy
         .arg("-O")
         .arg("binary")
-        .arg(out_dir.join("vmlinux"))
+        .arg(vmlinux)
         .arg(&image);
     run(objcopy, "llvm-objcopy")?;
     Ok(image)
@@ -321,15 +348,18 @@ fn qemu(arch: Arch, boot: &Boot<'_>) -> Command {
 
 /// Boots the kernel in this terminal. With `busybox` its shell is PID 1, so
 /// end it with `poweroff -f`: if PID 1 exits, the kernel panics.
-fn run_interactive(arch: Arch, args: RunArgs) -> Result<(), String> {
+fn run_interactive(arch: Arch, args: RunArgs, kvm: bool) -> Result<(), String> {
     let (archive, cmdline) =
         if args.busybox { (Archive::Busybox, "rdinit=/bin/sh") } else { (Archive::Default, "") };
     if args.el2 && arch != Arch::Aarch64 {
         return Err(usage());
     }
+    if args.busybox && arch != Arch::Aarch64 {
+        return Err(format!("there is no busybox for {} yet (M8 plan, Part 4)", arch.name()));
+    }
     let image = build_image(arch, &[], archive)?;
     let machine = if args.el2 { "virt,virtualization=on" } else { arch.machine() };
-    let boot = Boot { image: &image, machine, cpu: None, cpus: args.cpus, cmdline, rtc: None, kvm: false };
+    let boot = Boot { image: &image, machine, cpu: None, cpus: args.cpus, cmdline, rtc: None, kvm };
     println!("xtask: starting QEMU (quit with Ctrl-A then X)");
     run(qemu(arch, &boot), "QEMU")
 }
@@ -337,7 +367,7 @@ fn run_interactive(arch: Arch, args: RunArgs) -> Result<(), String> {
 /// The rules about instructions (see `policy`): in the default kernel, atomic
 /// read-modify-write only in `policy::ALLOWED_RMW`, no `dc zva`, exception
 /// returns that mask DAIF first, and FP/SIMD registers only in
-/// `policy::FP_FUNCTIONS`.
+/// `policy::FP_FUNCTIONS`. They are about ARM64's instructions.
 fn check_instructions(arch: Arch) -> Result<(), String> {
     build_image(arch, &[], Archive::Default)?;
     let vmlinux = target_dir()?.join(arch.target()).join("debug").join("vmlinux");
@@ -407,11 +437,11 @@ fn rust_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
 /// Builds the kernel for scenario `s` and boots it `times` times. The first
 /// run that fails ends it: with several CPUs, one failure in many runs is a
 /// failure.
-fn run_scenario(arch: Arch, s: &Scenario, times: u32) -> Result<(), String> {
+fn run_scenario(arch: Arch, s: &Scenario, times: u32, kvm: bool) -> Result<(), String> {
     let features: Vec<String> = s.features.iter().map(|f| f.to_string()).collect();
     let image = build_image(arch, &features, s.archive)?;
     for run in 1..=times {
-        boot_scenario(arch, s, &image).map_err(|e| format!("run {run} of {times}: {e}"))?;
+        boot_scenario(arch, s, &image, kvm).map_err(|e| format!("run {run} of {times}: {e}"))?;
     }
     println!("xtask: scenario {}: ok{}", s.name, if times == 1 { String::new() } else { format!(" ({times} times)") });
     Ok(())
@@ -428,11 +458,11 @@ const MEASURE_LIMIT: Duration = Duration::from_secs(1200);
 /// Boots a kernel that takes times (`kernel/src/kernel/sched/measure.rs`), first
 /// with single operations and then with `loadtest`, and prints their numbers. It
 /// is no test: a slow machine gives other numbers, and no error.
-fn measure(arch: Arch, cpus: u32) -> Result<(), String> {
+fn measure(arch: Arch, cpus: u32, kvm: bool) -> Result<(), String> {
     let image = build_image(arch, &["measure".to_string()], Archive::Default)?;
     for (cmdline, done) in MEASURED {
         println!("xtask: measure: {cpus} CPUs, {cmdline}");
-        let boot = Boot { image: &image, machine: arch.machine(), cpu: None, cpus, cmdline, rtc: None, kvm: false };
+        let boot = Boot { image: &image, machine: arch.machine(), cpu: None, cpus, cmdline, rtc: None, kvm };
         let out = qemu::run_with_timeout(qemu(arch, &boot), MEASURE_LIMIT)
             .map_err(|e| format!("measure: cannot start QEMU: {e}"))?;
         if out.exit != Exit::Exited(Some(0)) || !out.output.contains(done) {
@@ -447,9 +477,9 @@ fn measure(arch: Arch, cpus: u32) -> Result<(), String> {
 }
 
 /// Boots `image` once and checks what it prints.
-fn boot_scenario(arch: Arch, s: &Scenario, image: &Path) -> Result<(), String> {
+fn boot_scenario(arch: Arch, s: &Scenario, image: &Path, kvm: bool) -> Result<(), String> {
     let Scenario { machine, cpu, cpus, cmdline, .. } = *s;
-    let qemu = qemu(arch, &Boot { image, machine, cpu, cpus, cmdline, rtc: Some(RTC_BASE), kvm: false });
+    let qemu = qemu(arch, &Boot { image, machine, cpu, cpus, cmdline, rtc: Some(RTC_BASE), kvm });
     let out = if s.script.is_empty() {
         qemu::run_with_timeout(qemu, s.timeout)
     } else {
@@ -484,9 +514,11 @@ fn boot_scenario(arch: Arch, s: &Scenario, image: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn test(archs: Vec<Arch>) -> Result<(), String> {
+fn test(archs: Vec<Arch>, kvm: bool) -> Result<(), String> {
     // Without busybox a scenario cannot run. Say so now, not after minutes.
-    busybox::load()?;
+    if archs.contains(&Arch::Aarch64) {
+        busybox::load()?;
+    }
 
     // Plain `cargo test` at the root covers exactly the host crates listed in
     // default-members; it must keep working (Review Focus 5).
@@ -515,18 +547,14 @@ fn test(archs: Vec<Arch>) -> Result<(), String> {
     println!("xtask: policy: unsafe only in {}", USER_UNSAFE_FILES.join(", "));
 
     for arch in archs {
-        if scenarios(arch).is_empty() {
-            println!("xtask: {}: skipped, there is no kernel for it yet", arch.name());
-            continue;
-        }
-        test_arch(arch)?;
+        test_arch(arch, kvm)?;
     }
     println!("xtask: all checks passed");
     Ok(())
 }
 
 /// The checks of one architecture: lints, instructions, and every scenario.
-fn test_arch(arch: Arch) -> Result<(), String> {
+fn test_arch(arch: Arch, kvm: bool) -> Result<(), String> {
     println!("xtask: testing {}", arch.name());
 
     // Lints for every kernel crate and the user programs, including
@@ -535,14 +563,19 @@ fn test_arch(arch: Arch) -> Result<(), String> {
     let initramfs = build_initramfs(arch, Archive::Default)?;
     let mut clippy = kernel_cargo(arch);
     clippy.env(INITRAMFS_VAR, &initramfs);
-    clippy.args(["clippy", "-p", "vmlinux", "-p", "foundation", "-p", "kernel", "-p", "klib", "-p", "user"]);
+    clippy.args(["clippy", "-p", "vmlinux", "-p", "foundation", "-p", "kernel", "-p", "klib"]);
+    if !user_programs(arch).is_empty() {
+        clippy.args(["-p", "user"]);
+    }
     clippy.args(["--target", arch.target(), "--", "-D", "warnings"]);
     run(clippy, "cargo clippy (kernel crates and user programs)")?;
 
-    check_instructions(arch)?;
+    if arch == Arch::Aarch64 {
+        check_instructions(arch)?;
+    }
 
     for s in scenarios(arch) {
-        run_scenario(arch, s, 1)?;
+        run_scenario(arch, s, 1, kvm)?;
     }
     Ok(())
 }
@@ -604,6 +637,17 @@ mod tests {
         // Without the option `test` means all, and every other command ARM64.
         assert_eq!(tested(None), [Arch::Aarch64, Arch::X86_64]);
         assert_eq!(tested(Some(Arch::X86_64)), [Arch::X86_64]);
+    }
+
+    #[test]
+    fn kvm_option() {
+        assert_eq!(kvm_arg(vec!["panic", "--kvm", "--times", "2"]), Ok((true, vec!["panic", "--times", "2"])));
+        assert_eq!(kvm_arg(vec!["panic"]), Ok((false, vec!["panic"])));
+        assert!(kvm_arg(vec!["--kvm", "--kvm"]).is_err());
+        // Not for ARM64, and not where nothing runs. Neither gets as far as a build.
+        for (name, rest) in [("run", &["--kvm"][..]), ("build", &["--kvm", "--arch", "x86_64"])] {
+            assert_eq!(command(Some(name), rest), Err(usage()));
+        }
     }
 
     #[test]

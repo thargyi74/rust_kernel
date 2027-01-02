@@ -4,7 +4,8 @@
 
 use crate::arch;
 
-pub use crate::arch::testing::read_bus_error;
+/// The faults that only this architecture has.
+pub use crate::arch::testing::*;
 
 /// Runs a breakpoint instruction in the kernel.
 pub fn breakpoint() {

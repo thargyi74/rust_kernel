@@ -92,8 +92,20 @@ fn with_tables<R>(f: impl FnOnce(&mut LinearTables, KernelRoots) -> R) -> R {
 /// Maps `m` into the kernel's high half. The new entries are visible
 /// when this returns. On an error, pages before the failing one may stay
 /// mapped (see `klib::mm::pgtable::map`).
+///
+/// # Panics
+///
+/// If the top-level table would need a new entry, and each program's table has
+/// a copy of it: the running programs would not get the entry. `paging_init`
+/// has made all that the kernel needs.
 pub(crate) fn map_kernel(m: &Mapping) -> Result<(), MapError> {
-    with_tables(|t, roots| map::<Pte>(t, roots.high, m))?;
+    with_tables(|t, roots| {
+        if arch::TOP_LEVEL_IS_COPIED {
+            let slot = (m.va.as_u64() >> 39) as usize % ENTRIES;
+            assert!(Pte::is_valid(t.table(roots.high)[slot]), "map_kernel: no top-level entry for {:#x}", m.va.as_u64());
+        }
+        map::<Pte>(t, roots.high, m)
+    })?;
     arch::pte_barrier();
     Ok(())
 }

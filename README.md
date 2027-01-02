@@ -187,7 +187,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 source "$HOME/.cargo/env"
 ```
 
-`rust-toolchain.toml` selects stable Rust, Clippy, rustfmt, LLVM tools and the targets `aarch64-unknown-none-softfloat` and `x86_64-unknown-none` (for M8; there is no x86-64 kernel yet). Rustup installs them on first use in the project.
+`rust-toolchain.toml` selects stable Rust, Clippy, rustfmt, LLVM tools and the targets `aarch64-unknown-none-softfloat` and `x86_64-unknown-none` (M8; the x86-64 kernel is not complete yet). Rustup installs them on first use in the project.
 
 ### 3. Get the source
 
@@ -297,14 +297,15 @@ Run these commands in Ubuntu on the Windows PC.
 
 | Command | What it does |
 |---|---|
-| `cargo xtask test` | Runs every check: host unit tests, then each QEMU boot scenario (a hang counts as a failure). `--arch aarch64` tests only ARM64. The other commands take `--arch` too, except `fetch-busybox`, and mean ARM64 without it |
+| `cargo xtask test` | Runs every check: host unit tests, then each QEMU boot scenario (a hang counts as a failure). Without `--arch` it tests both architectures; `--arch aarch64` or `--arch x86_64` tests one. The other commands take `--arch` too, except `fetch-busybox`, and mean ARM64 without it |
+| `cargo xtask test --arch x86_64 --kvm` | The same checks on the PC's own CPU, which is faster and stricter than QEMU's. Only for x86-64, and only if `/dev/kvm` exists. `scenario`, `run` and `measure` take `--kvm` too |
 | `cargo xtask scenario smp --times 20` | Boots one of the scenarios below, here 20 times. The first failure ends it |
 | `cargo xtask run` | Builds the kernel and boots it in QEMU in your terminal (quit with Ctrl-A, then X) |
 | `cargo xtask run --busybox` | Boots into the shell of a real Linux program, Alpine's busybox (end it with `poweroff -f`) |
 | `cargo xtask run --smp 8` | Boots a machine with 8 CPUs (1 to 8; without the option there are 4). It goes with the other options |
 | `cargo xtask measure --smp 4` | Boots a kernel that measures task switches, wake-ups and locks, and prints the times. It is no test |
 | `cargo xtask fetch-busybox` | Downloads that program once and checks its hash. `--file <path>` takes a copy you have already |
-| `cargo xtask build` | Builds the user programs and the cpio archive, then `target/aarch64-unknown-none-softfloat/debug/Image` (the file QEMU boots) |
+| `cargo xtask build` | Builds the user programs and the cpio archive, then `target/aarch64-unknown-none-softfloat/debug/Image` (the file QEMU boots). For x86-64 that is `target/x86_64-unknown-none/debug/vmlinux` |
 | `cargo test` | Runs only the host unit tests (`xtask`, `klib`) |
 
 ### Busybox
@@ -351,7 +352,7 @@ Use `-sha256` in place of `-sha1` if the name starts with `.SIGN.RSA256.`. The r
 
 Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive with the user programs and the boot files. xtask writes it and passes its path in `RUST_KERNEL_INITRAMFS`, so a plain `cargo build -p vmlinux` stops with an `env!` error.
 
-`cargo xtask test` boots 37 scenarios. In each one, the machine's clock starts at 2026-01-02 03:04:05 UTC; with `cargo xtask run` it shows the real time. All have one CPU, but for `gate`, `load`, `tty-load`, `tty-race` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
+`cargo xtask test` boots 37 scenarios on ARM64 and 9 on x86-64. These are ARM64's; x86-64's come after them. In each one, the machine's clock starts at 2026-01-02 03:04:05 UTC; with `cargo xtask run` it shows the real time. All have one CPU, but for `gate`, `load`, `tty-load`, `tty-race` and those with `smp` in their name. The ordinary kernel runs in `boot`, `el2`, `rdinit`, `tty`, `busybox`, `busybox-ctrl-c`, their `-smp` forms, `load` and `tty-load`. The others are built with a cargo feature `test-<name>` (`smp-8` with `test-smp`, `gate` with `test-smp-gate`, `reserve-smp` with `test-smp-reserve`):
 - `boot`: a normal boot. It runs the memory, kernel-stack, user-page-table, user-copy, interrupt, tick and context-switch self-tests. Then PID 1 unpacks the root file system and runs the path-walk self-test, the exit/wait self-test, the leak self-test (five runs of `forktest`, `fstest`, `pipetest`, `vforktest`, `vforksmp`, `memtest`, `sigtest`, `proctest` and `smptest` must leave the counts of free pages, open files, pipes, scratch files, tasks, address spaces and sleepers unchanged) and the scheduler self-test. Then it execs `/init`, which runs the user programs below, and the boot ends with `reboot: Power down`.
 - `boot-smp`, `tty-smp`, `busybox-smp` and `busybox-ctrl-c-smp`: the same as `boot`, `tty`, `busybox` and `busybox-ctrl-c`, but with 4 CPUs. In `boot-smp`, `smptest` really has several CPUs.
 - `panic`: it must print Linux's panic banner and power off.
@@ -385,6 +386,15 @@ Build the kernel only through `cargo xtask`. The kernel embeds one cpio archive 
 - `tty`: `ttytest` runs as PID 1, and the test types its answers: lines and their editing, raw mode, `ppoll`, Ctrl-C and Ctrl-Z, and programs in the background that use the terminal.
 - `busybox`: M6's exit test. The shell of Alpine's busybox is PID 1. The test types commands, among them `echo`, `ls /`, `cat`, `ps`, `top` and `free`, and checks what they print.
 - `busybox-ctrl-c`: the same shell in a session of its own. Ctrl-C and Ctrl-\\ must end the program that runs, and not the shell. Ctrl-Z must stop it, and `jobs`, `bg` and `fg` must work.
+
+The x86-64 kernel starts, reports faults and powers off. It has no interrupts and no user programs yet, so a normal boot ends with a panic that says what is missing. Its scenarios (QEMU's machine `q35`, one CPU):
+- `panic`, `recursive-panic` and `oom`: as on ARM64.
+- `old-cpu`: a CPU without SMEP and SMAP. The kernel must say what is missing, and stop.
+- `fault`: a breakpoint (`int3`) in the kernel; it must print Linux's `Oops: int3` report.
+- `nested-fault`: as on ARM64.
+- `unmapped`: a read of an unmapped address; it must print `BUG: unable to handle page fault for address` and the two `#PF:` lines.
+- `stack-overflow`: endless recursion runs into the guard page below the boot stack; the double fault must be reported from a stack of its own.
+- `noncanonical`: a read of an address that no x86-64 CPU can use; it must be a `general protection fault`, not a page fault.
 
 The user programs are ELF files built into the kernel (`user/src/bin`):
 - `init`: PID 1. It runs each program below as its child, reaps it and any orphan it adopts, prints how each one ended, then calls `reboot(POWER_OFF)`.

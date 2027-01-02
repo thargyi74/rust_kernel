@@ -43,6 +43,21 @@ pub(crate) fn image_layout() -> ImageLayout {
     }
 }
 
+/// Where the image's byte at the physical address `pa` runs: at the same
+/// address.
+pub(crate) fn image_to_virt(pa: PhysAddr) -> u64 {
+    pa.as_u64()
+}
+
+/// Where in physical memory the image's byte at `va` is.
+pub(crate) fn image_to_phys(va: u64) -> PhysAddr {
+    PhysAddr::new(va)
+}
+
+/// The kernel has a top-level table of its own, in `TTBR1_EL1`. No program's
+/// table has a copy of its entries.
+pub(crate) const TOP_LEVEL_IS_COPIED: bool = false;
+
 /// The console UART, the GIC's two blocks and the clock chip.
 pub(crate) const MAX_DEVICES: usize = 4;
 

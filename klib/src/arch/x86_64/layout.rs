@@ -53,6 +53,11 @@ const REGIONS: [(u64, u64); 4] = [
 
 const _: () = assert!(regions_are_good(&REGIONS, VA_BITS), "two areas of the kernel overlap");
 
+/// The entries of the top-level table for the areas that are empty at first: the
+/// kernel stacks (256) and the devices (402 and 403). `paging_init` makes their
+/// tables, because every program gets a copy of the top level.
+pub const LATE_SLOTS: [usize; 3] = [256, 402, 403];
+
 /// Where the image's byte at the physical address `pa` runs, or `None` if the
 /// image cannot be there.
 pub fn image_va(pa: PhysAddr) -> Option<VirtAddr> {
@@ -164,6 +169,7 @@ mod tests {
         // The entries of the top-level table that they use.
         let slots = REGIONS.map(|(start, size)| ((start >> 39) & 511, ((start + (size - 1)) >> 39) & 511));
         assert_eq!(slots, [(273, 400), (256, 256), (402, 403), (511, 511)]);
+        assert_eq!(LATE_SLOTS, [256, 402, 403]);
     }
 
     #[test]

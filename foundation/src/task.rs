@@ -112,7 +112,7 @@ impl Thread {
         match &self.stack {
             Stack::Boot => {
                 let s = arch::image_layout().stack;
-                (s.start().as_u64(), s.end().as_u64())
+                (arch::image_to_virt(s.start()), arch::image_to_virt(s.end()))
             }
             Stack::Kernel(k) | Stack::Idle(k) => (k.bottom(), k.top()),
         }

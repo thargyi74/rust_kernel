@@ -193,7 +193,7 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     arch::devices_mapped(device_vas);
     *KERNEL_ROOTS.lock() = Some(KernelRoots { low, high, lm });
 
-    let va = lm.phys_to_virt(PhysAddr::new(&raw const CHECK as u64));
+    let va = lm.phys_to_virt(arch::image_to_phys(&raw const CHECK as u64));
     // SAFETY: the MMU is on and the linear map covers all RAM, which holds
     // the image (`boot_mappings` checked it), so `va` is a mapped, aligned
     // alias of `CHECK`. Reading it has no side effects.
@@ -213,12 +213,13 @@ pub fn image_layout() -> ImageLayout {
 /// painted it with `kstack::STACK_PAINT` before the first Rust code ran.
 pub fn boot_stack_unused() -> u64 {
     let stack = arch::image_layout().stack;
-    // SAFETY: the boot stack lies in the image, identity-mapped read-write
-    // in `TTBR0` (and the MMU is off before `paging_init`, where the
-    // address is the memory). The linker aligns it to `THREAD_ALIGN`, so to
-    // 8 bytes. It is the live stack: `painted_bytes` reads it word by word,
-    // volatile, and makes no reference.
-    unsafe { kstack::painted_bytes(stack.start().as_u64() as usize as *const u64, stack.size()) }
+    let bottom = arch::image_to_virt(stack.start());
+    // SAFETY: the boot stack lies in the image, which is mapped read-write at
+    // `bottom`, before and after `paging_init` (on ARM64 the MMU is off before,
+    // and the address is the memory). The linker aligns it to `THREAD_ALIGN`,
+    // so to 8 bytes. It is the live stack: `painted_bytes` reads it word by
+    // word, volatile, and makes no reference.
+    unsafe { kstack::painted_bytes(bottom as usize as *const u64, stack.size()) }
 }
 
 /// The page allocator, once [`init_page_allocator`] has run (Linux: the

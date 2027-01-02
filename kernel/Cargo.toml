@@ -18,6 +18,8 @@ test-fault = ["foundation/test-hooks"]
 # Break the console, then hit a breakpoint: the fault report itself faults.
 test-nested-fault = ["foundation/test-hooks"]
 test-unmapped = ["foundation/test-hooks"]
+# x86-64: read an address that is not canonical.
+test-noncanonical = ["foundation/test-hooks"]
 test-early-lock = []
 test-recursive-panic = []
 test-oom = []

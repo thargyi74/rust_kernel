@@ -26,9 +26,9 @@ pub enum Archive {
     Busybox,
 }
 
-/// The boot archive. The programs' ELF files are `user_dir/<name>`. With the
+/// The boot archive. The ELF files of `programs` are `user_dir/<name>`. With the
 /// program `busybox` it gets the directory `/bin`, too.
-pub fn archive(user_dir: &Path, busybox: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub fn archive(user_dir: &Path, programs: &[&str], busybox: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut w = Writer::new();
     w.dir("dev", 0o755);
     w.char_dev("dev/console", 0o600, 5, 1);
@@ -38,7 +38,7 @@ pub fn archive(user_dir: &Path, busybox: Option<&[u8]>) -> Result<Vec<u8>, Strin
     w.file("etc/message", 0o644, &message());
     w.linked_file(&["etc/link-a", "etc/link-b"], 0o644, b"linked\n");
     w.dir("tmp", 0o1777);
-    for name in crate::USER_PROGRAMS {
+    for name in programs {
         let path = user_dir.join(name);
         let elf = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         w.file(name, 0o755, &elf);
@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn archive_order() {
         let dir = programs("archive_order");
-        let archive = archive(&dir.0, None).unwrap();
+        let archive = archive(&dir.0, &crate::USER_PROGRAMS, None).unwrap();
         let found: Vec<_> = entries(&archive).collect::<Result<_, _>>().unwrap();
         let seen: Vec<(String, u32)> =
             found.iter().map(|e| (String::from_utf8_lossy(e.name).into_owned(), e.mode)).collect();
@@ -124,8 +124,8 @@ mod tests {
     #[test]
     fn busybox_archive_passes_klib_validate() {
         let dir = programs("busybox_archive");
-        let default = archive(&dir.0, None).unwrap();
-        let with = archive(&dir.0, Some(b"program")).unwrap();
+        let default = archive(&dir.0, &crate::USER_PROGRAMS, None).unwrap();
+        let with = archive(&dir.0, &crate::USER_PROGRAMS, Some(b"program")).unwrap();
         let (default, with) = (validate(&default).unwrap(), validate(&with).unwrap());
         // The default files, `bin`, `bin/busybox` and one name per applet.
         let n = default.len();
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn a_missing_program_is_an_error() {
         let dir = TempDir::new("a_missing_program");
-        assert!(archive(&dir.0, None).unwrap_err().contains("init"));
+        assert!(archive(&dir.0, &crate::USER_PROGRAMS, None).unwrap_err().contains("init"));
     }
 
     #[test]

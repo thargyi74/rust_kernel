@@ -35,8 +35,8 @@ pub(crate) use irqflags::{
 };
 use mmu::mmu_enabled;
 pub(crate) use paging::{
-    MAX_DEVICES, device_ranges, devices_mapped, enable_paging, image_layout, init_user_root, load_kernel_table,
-    load_user_table,
+    MAX_DEVICES, TOP_LEVEL_IS_COPIED, device_ranges, devices_mapped, enable_paging, image_layout, image_to_phys,
+    image_to_virt, init_user_root, load_kernel_table, load_user_table,
 };
 pub(crate) use entry::PtRegs;
 pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
