@@ -191,7 +191,9 @@ pub(super) const SCENARIOS: &[Scenario] = &[
         expect: Expect {
             must_contain: &[
                 "Internal error: Oops - BRK: 00000000f2000123 [#1]",
-                "pc : 00000000400",
+                // In the kernel's text, which starts at 0x40080000 and is more
+                // than 1 MiB long: where the function lies in it may change.
+                "pc : 0000000040",
                 "Kernel panic - not syncing: Oops - BRK: Fatal exception",
             ],
             must_contain_anywhere: &[],
