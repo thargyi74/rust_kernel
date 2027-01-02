@@ -8,7 +8,8 @@
 
 use crate::arch::native::layout::LINEAR_SIZE;
 pub use crate::arch::native::layout::{IOREMAP_START, KSTACK_START, PAGE_OFFSET};
-use crate::mm::addr::{PhysAddr, PhysRange, VirtAddr};
+use crate::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange, VirtAddr};
+use crate::mm::map::{Access, Attrs, MapError, Mapping, MemType};
 
 /// User space is `[0, TASK_SIZE)`: the first 1 GiB, which is one entry of a
 /// level-1 table (Linux `TASK_SIZE_64` is `1 << vabits_actual`,
@@ -185,6 +186,130 @@ pub struct ImageLayout {
     pub rodata: PhysRange,
     pub data: PhysRange,
     pub stack: PhysRange,
+}
+
+impl ImageLayout {
+    /// The four parts, from the lowest address up.
+    pub(crate) fn parts(&self) -> [PhysRange; 4] {
+        [self.text, self.rodata, self.data, self.stack]
+    }
+}
+
+// What the boot layouts of all architectures share. Each one's own part is in
+// `klib::arch::<arch>::layout`. Nothing here uses the heap: it runs before
+// there is one.
+
+/// Checks that each part of the image lies inside one RAM range
+/// (`ImageOutsideRam`), and that all RAM fits in the linear map
+/// (`OutOfRange`).
+pub(crate) fn check_image_and_ram(image: &ImageLayout, ram: &[PhysRange], lm: &LinearMap) -> Result<(), MapError> {
+    if !image.parts().iter().all(|p| ram.iter().any(|r| r.contains(p))) {
+        return Err(MapError::ImageOutsideRam);
+    }
+    for r in ram.iter().filter_map(round_in) {
+        if lm.offset(r.start()).is_none() || lm.offset(PhysAddr::new(r.end().as_u64() - 1)).is_none() {
+            return Err(MapError::OutOfRange);
+        }
+    }
+    Ok(())
+}
+
+/// Checks that no device shares a page with another one or with one of
+/// `others`, such as RAM, which Linux's `ioremap` also refuses (`Overlap`),
+/// and that every device ends at or below `IOREMAP_PA_LIMIT` (`OutOfRange`).
+pub(crate) fn check_devices<'a>(
+    devices: &[PhysRange],
+    others: impl Iterator<Item = &'a PhysRange> + Clone,
+) -> Result<(), MapError> {
+    // Each device is rounded again wherever it is compared.
+    for (i, dev) in devices.iter().enumerate() {
+        let dev = round_out(*dev)?;
+        for other in others.clone() {
+            check_apart(&dev, other)?;
+        }
+        for other in devices.iter().skip(i + 1) {
+            check_apart(&dev, &round_out(*other)?)?;
+        }
+        if dev.end().as_u64() > IOREMAP_PA_LIMIT {
+            return Err(MapError::OutOfRange);
+        }
+    }
+    Ok(())
+}
+
+/// The linear map: every RAM range read-write, rounded in to whole pages,
+/// except the alias of the image's `text` and `rodata`, which is read-only.
+pub(crate) fn ram_mappings(
+    image: &ImageLayout,
+    ram: &[PhysRange],
+    lm: &LinearMap,
+    mut emit: impl FnMut(Mapping) -> Result<(), MapError>,
+) -> Result<(), MapError> {
+    let ro = hull(image.text, image.rodata);
+    for r in ram.iter().filter_map(round_in) {
+        let (s, e) = (r.start(), r.end());
+        let pieces = [
+            (s, e.min(ro.start()), Access::ReadWrite),
+            (s.max(ro.start()), e.min(ro.end()), Access::ReadOnly),
+            (s.max(ro.end()), e, Access::ReadWrite),
+        ];
+        for (start, end, access) in pieces.into_iter().filter(|(s, e, _)| s < e) {
+            let size = end.as_u64() - start.as_u64();
+            let attrs = Attrs { access, mem: MemType::Normal };
+            emit(Mapping { va: lm.phys_to_virt(start), pa: start, size, attrs })?;
+        }
+    }
+    Ok(())
+}
+
+/// Each device, read-write, at its [`ioremap_va`], in the order given, rounded
+/// out to whole pages.
+pub(crate) fn device_mappings(
+    devices: &[PhysRange],
+    mut emit: impl FnMut(Mapping) -> Result<(), MapError>,
+) -> Result<(), MapError> {
+    let attrs = Attrs { access: Access::ReadWrite, mem: MemType::Device };
+    for dev in devices {
+        let dev = round_out(*dev)?;
+        if dev.is_empty() {
+            continue;
+        }
+        let va = ioremap_va(dev.start()).ok_or(MapError::OutOfRange)?;
+        emit(Mapping { va, pa: dev.start(), size: dev.size(), attrs })?;
+    }
+    Ok(())
+}
+
+/// `r` widened to whole pages.
+pub(crate) fn round_out(r: PhysRange) -> Result<PhysRange, MapError> {
+    let end = r.end().align_up(PAGE_SIZE).ok_or(MapError::OutOfRange)?;
+    PhysRange::from_bounds(r.start().align_down(PAGE_SIZE), end).ok_or(MapError::OutOfRange)
+}
+
+/// The whole pages inside `r`, or `None` if there are none.
+pub(crate) fn round_in(r: &PhysRange) -> Option<PhysRange> {
+    let start = r.start().align_up(PAGE_SIZE)?;
+    let end = r.end().align_down(PAGE_SIZE);
+    PhysRange::from_bounds(start, end).filter(|r| !r.is_empty())
+}
+
+/// `Overlap` at the first shared byte if `a` and `b` overlap.
+pub(crate) fn check_apart(a: &PhysRange, b: &PhysRange) -> Result<(), MapError> {
+    if a.overlaps(b) {
+        return Err(MapError::Overlap { pa: a.start().max(b.start()).as_u64() });
+    }
+    Ok(())
+}
+
+/// The smallest range holding both, ignoring an empty one.
+pub(crate) fn hull(a: PhysRange, b: PhysRange) -> PhysRange {
+    match (a.is_empty(), b.is_empty()) {
+        (_, true) => a,
+        (true, false) => b,
+        (false, false) => {
+            PhysRange::from_bounds(a.start().min(b.start()), a.end().max(b.end())).unwrap_or(a)
+        }
+    }
 }
 
 #[cfg(test)]

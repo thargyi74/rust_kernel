@@ -7,10 +7,10 @@
 //! Decisions 1 and 2). Linux counterpart: `map_mem` and `map_kernel` in
 //! `arch/arm64/mm/mmu.c`, and `arch/arm64/include/asm/memory.h`.
 
-use crate::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange, VirtAddr};
+use crate::mm::addr::{PhysAddr, PhysRange, VirtAddr};
 use crate::mm::layout::{
-    IOREMAP_PA_LIMIT, ImageLayout, KSTACK_SLOTS, LinearMap, TASK_SIZE, THREAD_ALIGN, high_bits_are_equal, ioremap_va,
-    regions_are_good,
+    IOREMAP_PA_LIMIT, ImageLayout, KSTACK_SLOTS, LinearMap, TASK_SIZE, THREAD_ALIGN, check_apart, check_devices,
+    check_image_and_ram, device_mappings, high_bits_are_equal, ram_mappings, regions_are_good, round_out,
 };
 use crate::mm::map::{Access, Attrs, MapError, Mapping, MemType};
 
@@ -98,10 +98,8 @@ pub fn boot_mappings(
     lm: &LinearMap,
     mut emit: impl FnMut(Root, Mapping) -> Result<(), MapError>,
 ) -> Result<(), MapError> {
-    let parts = [image.text, image.rodata, image.data, image.stack];
-    if !parts.iter().all(|p| ram.iter().any(|r| r.contains(p))) {
-        return Err(MapError::ImageOutsideRam);
-    }
+    check_image_and_ram(image, ram, lm)?;
+    let parts = image.parts();
     let dtb = round_out(dtb)?;
     let slot = PhysRange::from_bounds(PhysAddr::new(KERNEL_SLOT_START), PhysAddr::new(KERNEL_SLOT_END))
         .ok_or(MapError::OutOfRange)?;
@@ -111,25 +109,7 @@ pub fn boot_mappings(
     for p in &parts {
         check_apart(&dtb, p)?;
     }
-    // No heap here (this runs with the MMU off), so each device is rounded
-    // again wherever it is compared.
-    for (i, dev) in devices.iter().enumerate() {
-        let dev = round_out(*dev)?;
-        for other in parts.iter().chain([&dtb]).chain(ram) {
-            check_apart(&dev, other)?;
-        }
-        for other in devices.iter().skip(i + 1) {
-            check_apart(&dev, &round_out(*other)?)?;
-        }
-        if dev.end().as_u64() > IOREMAP_PA_LIMIT {
-            return Err(MapError::OutOfRange);
-        }
-    }
-    for r in ram.iter().filter_map(round_in) {
-        if lm.offset(r.start()).is_none() || lm.offset(PhysAddr::new(r.end().as_u64() - 1)).is_none() {
-            return Err(MapError::OutOfRange);
-        }
-    }
+    check_devices(devices, parts.iter().chain([&dtb]).chain(ram))?;
 
     let normal = |access| Attrs { access, mem: MemType::Normal };
     let low = [
@@ -147,62 +127,8 @@ pub fn boot_mappings(
         emit(Root::Low, Mapping { va, pa: range.start(), size: range.size(), attrs })?;
     }
 
-    let ro = hull(image.text, image.rodata);
-    for r in ram.iter().filter_map(round_in) {
-        let (s, e) = (r.start(), r.end());
-        let pieces = [
-            (s, e.min(ro.start()), Access::ReadWrite),
-            (s.max(ro.start()), e.min(ro.end()), Access::ReadOnly),
-            (s.max(ro.end()), e, Access::ReadWrite),
-        ];
-        for (start, end, access) in pieces.into_iter().filter(|(s, e, _)| s < e) {
-            let size = end.as_u64() - start.as_u64();
-            emit(Root::High, Mapping { va: lm.phys_to_virt(start), pa: start, size, attrs: normal(access) })?;
-        }
-    }
-
-    let device = Attrs { access: Access::ReadWrite, mem: MemType::Device };
-    for dev in devices {
-        let dev = round_out(*dev)?;
-        if dev.is_empty() {
-            continue;
-        }
-        let va = ioremap_va(dev.start()).ok_or(MapError::OutOfRange)?;
-        emit(Root::High, Mapping { va, pa: dev.start(), size: dev.size(), attrs: device })?;
-    }
-    Ok(())
-}
-
-/// `r` widened to whole pages.
-fn round_out(r: PhysRange) -> Result<PhysRange, MapError> {
-    let end = r.end().align_up(PAGE_SIZE).ok_or(MapError::OutOfRange)?;
-    PhysRange::from_bounds(r.start().align_down(PAGE_SIZE), end).ok_or(MapError::OutOfRange)
-}
-
-/// The whole pages inside `r`, or `None` if there are none.
-fn round_in(r: &PhysRange) -> Option<PhysRange> {
-    let start = r.start().align_up(PAGE_SIZE)?;
-    let end = r.end().align_down(PAGE_SIZE);
-    PhysRange::from_bounds(start, end).filter(|r| !r.is_empty())
-}
-
-/// `Overlap` at the first shared byte if `a` and `b` overlap.
-fn check_apart(a: &PhysRange, b: &PhysRange) -> Result<(), MapError> {
-    if a.overlaps(b) {
-        return Err(MapError::Overlap { pa: a.start().max(b.start()).as_u64() });
-    }
-    Ok(())
-}
-
-/// The smallest range holding both, ignoring an empty one.
-fn hull(a: PhysRange, b: PhysRange) -> PhysRange {
-    match (a.is_empty(), b.is_empty()) {
-        (_, true) => a,
-        (true, false) => b,
-        (false, false) => {
-            PhysRange::from_bounds(a.start().min(b.start()), a.end().max(b.end())).unwrap_or(a)
-        }
-    }
+    ram_mappings(image, ram, lm, |m| emit(Root::High, m))?;
+    device_mappings(devices, |m| emit(Root::High, m))
 }
 
 #[cfg(test)]

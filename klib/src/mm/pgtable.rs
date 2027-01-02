@@ -270,243 +270,256 @@ pub(crate) mod testing {
     }
 }
 
+/// The walker's tests. They hold for every format, so each one runs them all.
 #[cfg(test)]
-mod tests {
-    use super::testing::VecTables;
-    use super::*;
-    use crate::arch::aarch64::Pte;
-    use crate::arch::aarch64::layout::PAGE_OFFSET;
+macro_rules! walker_tests {
+    ($name:ident, $format:ty) => {
+        mod $name {
+            use super::testing::VecTables;
+            use super::*;
 
-    const RW: Attrs = Attrs { access: Access::ReadWrite, mem: MemType::Normal };
-    const SZ_2M: u64 = 2 << 20;
+            type Pte = $format;
+            /// Where a linear map may start. On a host only ARM64's rule for canonical
+            /// addresses holds, and this one is good for both.
+            const PAGE_OFFSET: u64 = 0xffff_0000_0000_0000;
 
-    fn identity(pa: u64, size: u64, attrs: Attrs) -> Mapping {
-        Mapping { va: VirtAddr::new(pa).unwrap(), pa: PhysAddr::new(pa), size, attrs }
-    }
+            const RW: Attrs = Attrs { access: Access::ReadWrite, mem: MemType::Normal };
+            const SZ_2M: u64 = 2 << 20;
 
-    fn va(addr: u64) -> VirtAddr {
-        VirtAddr::new(addr).unwrap()
-    }
+            fn identity(pa: u64, size: u64, attrs: Attrs) -> Mapping {
+                Mapping { va: VirtAddr::new(pa).unwrap(), pa: PhysAddr::new(pa), size, attrs }
+            }
 
-    #[test]
-    fn executable_device_memory_is_rejected() {
-        let rx_dev = Attrs { access: Access::ReadExecute, mem: MemType::Device };
-        assert_eq!(
-            Pte::leaf(PhysAddr::new(0x0900_0000), rx_dev, 3),
-            Err(MapError::ExecutableDevice)
-        );
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        assert_eq!(map::<Pte>(&mut t, root, &identity(0x0900_0000, 0x1000, rx_dev)), Err(MapError::ExecutableDevice));
-        assert_eq!(t.tables_used(), 1, "nothing was mapped");
-    }
+            fn va(addr: u64) -> VirtAddr {
+                VirtAddr::new(addr).unwrap()
+            }
 
-    #[test]
-    fn linear_map_in_ttbr1_translates_back() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        let m = Mapping { va: va(PAGE_OFFSET), pa: PhysAddr::new(0x4000_0000), size: 0x2000_0000, attrs: RW };
-        map::<Pte>(&mut t, root, &m).unwrap();
-        assert_eq!(
-            translate::<Pte>(&t, root, va(0xffff_0000_1234_5678)).map(|x| x.0),
-            Some(PhysAddr::new(0x5234_5678))
-        );
-        assert_eq!(t.tables_used(), 3); // root + L1 + L2, with 256 blocks
-        let (_, desc) = translate::<Pte>(&t, root, va(PAGE_OFFSET)).unwrap();
-        assert_eq!(desc, Pte::leaf(PhysAddr::new(0x4000_0000), RW, 2).unwrap(), "a 2 MiB block");
-        assert_eq!(translate::<Pte>(&t, root, va(PAGE_OFFSET + 0x2000_0000)), None);
-    }
+            #[test]
+            fn executable_device_memory_is_rejected() {
+                let rx_dev = Attrs { access: Access::ReadExecute, mem: MemType::Device };
+                assert_eq!(
+                    Pte::leaf(PhysAddr::new(0x0900_0000), rx_dev, 3),
+                    Err(MapError::ExecutableDevice)
+                );
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                assert_eq!(map::<Pte>(&mut t, root, &identity(0x0900_0000, 0x1000, rx_dev)), Err(MapError::ExecutableDevice));
+                assert_eq!(t.tables_used(), 1, "nothing was mapped");
+            }
 
-    #[test]
-    fn unaligned_range_uses_pages() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        map::<Pte>(&mut t, root, &identity(0x4008_0000, 0x3000, RW)).unwrap();
-        let (pa, desc) = translate::<Pte>(&t, root, va(0x4008_2fff)).unwrap();
-        assert_eq!(pa, PhysAddr::new(0x4008_2fff));
-        assert_eq!(desc, Pte::leaf(PhysAddr::new(0x4008_2000), RW, 3).unwrap(), "a 4 KiB page");
-        assert_eq!(translate::<Pte>(&t, root, va(0x4008_3000)), None);
-        assert_eq!(translate::<Pte>(&t, root, va(0x4007_f000)), None);
-        assert_eq!(t.tables_used(), 4); // root + L1 + L2 + L3
-    }
+            #[test]
+            fn linear_map_in_ttbr1_translates_back() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                let m = Mapping { va: va(PAGE_OFFSET), pa: PhysAddr::new(0x4000_0000), size: 0x2000_0000, attrs: RW };
+                map::<Pte>(&mut t, root, &m).unwrap();
+                assert_eq!(
+                    translate::<Pte>(&t, root, va(0xffff_0000_1234_5678)).map(|x| x.0),
+                    Some(PhysAddr::new(0x5234_5678))
+                );
+                assert_eq!(t.tables_used(), 3); // root + L1 + L2, with 256 blocks
+                let (_, desc) = translate::<Pte>(&t, root, va(PAGE_OFFSET)).unwrap();
+                assert_eq!(desc, Pte::leaf(PhysAddr::new(0x4000_0000), RW, 2).unwrap(), "a 2 MiB block");
+                assert_eq!(translate::<Pte>(&t, root, va(PAGE_OFFSET + 0x2000_0000)), None);
+            }
 
-    #[test]
-    fn misaligned_mapping_is_rejected() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        let m = Mapping { va: va(0x4008_0000), pa: PhysAddr::new(0x4008_0800), size: 0x1000, attrs: RW };
-        assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::Misaligned));
-        let m = Mapping { va: va(0x4008_0800), pa: PhysAddr::new(0x4008_0000), ..m };
-        assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::Misaligned));
-        assert_eq!(map::<Pte>(&mut t, root, &identity(0x4008_0000, 0x800, RW)), Err(MapError::Misaligned));
-        assert_eq!(t.tables_used(), 1, "nothing was mapped");
-    }
+            #[test]
+            fn unaligned_range_uses_pages() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                map::<Pte>(&mut t, root, &identity(0x4008_0000, 0x3000, RW)).unwrap();
+                let (pa, desc) = translate::<Pte>(&t, root, va(0x4008_2fff)).unwrap();
+                assert_eq!(pa, PhysAddr::new(0x4008_2fff));
+                assert_eq!(desc, Pte::leaf(PhysAddr::new(0x4008_2000), RW, 3).unwrap(), "a 4 KiB page");
+                assert_eq!(translate::<Pte>(&t, root, va(0x4008_3000)), None);
+                assert_eq!(translate::<Pte>(&t, root, va(0x4007_f000)), None);
+                assert_eq!(t.tables_used(), 4); // root + L1 + L2 + L3
+            }
 
-    #[test]
-    fn remapping_same_entry_is_ok_but_new_pa_is_break_before_make() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        let m = identity(0x4008_0000, 0x1000, RW);
-        map::<Pte>(&mut t, root, &m).unwrap();
-        assert_eq!(map::<Pte>(&mut t, root, &m), Ok(()));
-        let ro = Mapping { attrs: Attrs { access: Access::ReadOnly, ..RW }, ..m };
-        assert_eq!(map::<Pte>(&mut t, root, &ro), Ok(()), "a permission change is safe");
-        let want = Pte::leaf(ro.pa, ro.attrs, 3).unwrap();
-        assert_eq!(translate::<Pte>(&t, root, va(0x4008_0000)).unwrap().1, want, "now read-only");
-        let moved = Mapping { pa: PhysAddr::new(0x4009_0000), ..m };
-        assert_eq!(map::<Pte>(&mut t, root, &moved), Err(MapError::BreakBeforeMake { va: 0x4008_0000 }));
-        assert_eq!(translate::<Pte>(&t, root, va(0x4008_0000)).map(|x| x.0), Some(PhysAddr::new(0x4008_0000)));
-    }
+            #[test]
+            fn misaligned_mapping_is_rejected() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                let m = Mapping { va: va(0x4008_0000), pa: PhysAddr::new(0x4008_0800), size: 0x1000, attrs: RW };
+                assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::Misaligned));
+                let m = Mapping { va: va(0x4008_0800), pa: PhysAddr::new(0x4008_0000), ..m };
+                assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::Misaligned));
+                assert_eq!(map::<Pte>(&mut t, root, &identity(0x4008_0000, 0x800, RW)), Err(MapError::Misaligned));
+                assert_eq!(t.tables_used(), 1, "nothing was mapped");
+            }
 
-    #[test]
-    fn page_inside_existing_block_is_rejected() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        map::<Pte>(&mut t, root, &identity(0x4000_0000, SZ_2M, RW)).unwrap();
-        assert_eq!(
-            map::<Pte>(&mut t, root, &identity(0x4000_3000, 0x1000, RW)),
-            Err(MapError::BreakBeforeMake { va: 0x4000_3000 })
-        );
-    }
+            #[test]
+            fn remapping_same_entry_is_ok_but_new_pa_is_break_before_make() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                let m = identity(0x4008_0000, 0x1000, RW);
+                map::<Pte>(&mut t, root, &m).unwrap();
+                assert_eq!(map::<Pte>(&mut t, root, &m), Ok(()));
+                let ro = Mapping { attrs: Attrs { access: Access::ReadOnly, ..RW }, ..m };
+                assert_eq!(map::<Pte>(&mut t, root, &ro), Ok(()), "a permission change is safe");
+                let want = Pte::leaf(ro.pa, ro.attrs, 3).unwrap();
+                assert_eq!(translate::<Pte>(&t, root, va(0x4008_0000)).unwrap().1, want, "now read-only");
+                let moved = Mapping { pa: PhysAddr::new(0x4009_0000), ..m };
+                assert_eq!(map::<Pte>(&mut t, root, &moved), Err(MapError::BreakBeforeMake { va: 0x4008_0000 }));
+                assert_eq!(translate::<Pte>(&t, root, va(0x4008_0000)).map(|x| x.0), Some(PhysAddr::new(0x4008_0000)));
+            }
 
-    #[test]
-    fn block_over_existing_table_is_rejected() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        map::<Pte>(&mut t, root, &identity(0x4000_0000, 0x1000, RW)).unwrap();
-        assert_eq!(
-            map::<Pte>(&mut t, root, &identity(0x4000_0000, SZ_2M, RW)),
-            Err(MapError::BreakBeforeMake { va: 0x4000_0000 })
-        );
-        assert_eq!(translate::<Pte>(&t, root, va(0x4000_1000)), None, "the page table is still there");
-    }
+            #[test]
+            fn page_inside_existing_block_is_rejected() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                map::<Pte>(&mut t, root, &identity(0x4000_0000, SZ_2M, RW)).unwrap();
+                assert_eq!(
+                    map::<Pte>(&mut t, root, &identity(0x4000_3000, 0x1000, RW)),
+                    Err(MapError::BreakBeforeMake { va: 0x4000_3000 })
+                );
+            }
 
-    #[test]
-    fn running_out_of_tables_is_an_error() {
-        let mut t = VecTables::new(Some(1));
-        let root = t.alloc_table().unwrap();
-        assert_eq!(map::<Pte>(&mut t, root, &identity(0x4000_0000, 0x1000, RW)), Err(MapError::OutOfTables));
-    }
+            #[test]
+            fn block_over_existing_table_is_rejected() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                map::<Pte>(&mut t, root, &identity(0x4000_0000, 0x1000, RW)).unwrap();
+                assert_eq!(
+                    map::<Pte>(&mut t, root, &identity(0x4000_0000, SZ_2M, RW)),
+                    Err(MapError::BreakBeforeMake { va: 0x4000_0000 })
+                );
+                assert_eq!(translate::<Pte>(&t, root, va(0x4000_1000)), None, "the page table is still there");
+            }
 
-    #[test]
-    fn range_leaving_its_canonical_half_is_rejected() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        // Low half: the second page would be at 2^48, which wraps to index 0.
-        let m = Mapping { va: va(0x0000_ffff_ffff_f000), pa: PhysAddr::new(0x4000_0000), size: 0x2000, attrs: RW };
-        assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::OutOfRange));
-        // High half: the end passes u64::MAX.
-        let m = Mapping { va: va(0xffff_ffff_ffff_f000), ..m };
-        assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::OutOfRange));
-        // Physical end past 2^48.
-        let m = Mapping { va: va(0x4000_0000), pa: PhysAddr::new((1 << 48) - 0x1000), ..m };
-        assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::OutOfRange));
-        assert_eq!(t.tables_used(), 1, "nothing was mapped");
-        assert_eq!(translate::<Pte>(&t, root, va(0)), None);
-    }
+            #[test]
+            fn running_out_of_tables_is_an_error() {
+                let mut t = VecTables::new(Some(1));
+                let root = t.alloc_table().unwrap();
+                assert_eq!(map::<Pte>(&mut t, root, &identity(0x4000_0000, 0x1000, RW)), Err(MapError::OutOfTables));
+            }
 
-    /// Hands out one fixed table address, good or bad.
-    struct FixedTables {
-        inner: VecTables,
-        next: u64,
-    }
+            #[test]
+            fn range_leaving_its_canonical_half_is_rejected() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                // Low half: the second page would be at 2^48, which wraps to index 0.
+                let m = Mapping { va: va(0x0000_ffff_ffff_f000), pa: PhysAddr::new(0x4000_0000), size: 0x2000, attrs: RW };
+                assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::OutOfRange));
+                // High half: the end passes u64::MAX.
+                let m = Mapping { va: va(0xffff_ffff_ffff_f000), ..m };
+                assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::OutOfRange));
+                // Physical end past 2^48.
+                let m = Mapping { va: va(0x4000_0000), pa: PhysAddr::new((1 << 48) - 0x1000), ..m };
+                assert_eq!(map::<Pte>(&mut t, root, &m), Err(MapError::OutOfRange));
+                assert_eq!(t.tables_used(), 1, "nothing was mapped");
+                assert_eq!(translate::<Pte>(&t, root, va(0)), None);
+            }
 
-    impl TableMemory for FixedTables {
-        fn alloc_table(&mut self) -> Option<PhysAddr> {
-            Some(PhysAddr::new(self.next))
+            /// Hands out one fixed table address, good or bad.
+            struct FixedTables {
+                inner: VecTables,
+                next: u64,
+            }
+
+            impl TableMemory for FixedTables {
+                fn alloc_table(&mut self) -> Option<PhysAddr> {
+                    Some(PhysAddr::new(self.next))
+                }
+                fn table(&self, pa: PhysAddr) -> &Table {
+                    self.inner.table(pa)
+                }
+                fn table_mut(&mut self, pa: PhysAddr) -> &mut Table {
+                    self.inner.table_mut(pa)
+                }
+            }
+
+            #[test]
+            fn unusable_table_address_is_rejected() {
+                for (next, err) in [(0x1000_0800, MapError::Misaligned), (1 << 48, MapError::OutOfRange)] {
+                    let mut inner = VecTables::new(None);
+                    let root = inner.alloc_table().unwrap();
+                    let mut t = FixedTables { inner, next };
+                    assert_eq!(map::<Pte>(&mut t, root, &identity(0x4000_0000, 0x1000, RW)), Err(err));
+                    assert_eq!(t.inner.table(root)[0], 0, "no descriptor was written");
+                }
+            }
+
+            #[test]
+            fn indices_ignore_the_top_16_bits() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                map::<Pte>(&mut t, root, &identity(0x4000_0000, 0x1000, RW)).unwrap();
+                assert_eq!(
+                    translate::<Pte>(&t, root, va(0xffff_0000_4000_0010)).map(|x| x.0),
+                    Some(PhysAddr::new(0x4000_0010))
+                );
+            }
+
+            /// Maps `n` pages at `va`, one page apart, read-write, from `pa`.
+            fn map_pages(t: &mut VecTables, root: PhysAddr, va_: u64, pa: u64, n: u64) {
+                let m = Mapping { va: va(va_), pa: PhysAddr::new(pa), size: n * PAGE_SIZE, attrs: RW };
+                map::<Pte>(t, root, &m).unwrap();
+            }
+
+            #[test]
+            fn unmap_clears_pages_and_keeps_tables() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                let base = 0xffff_8000_0000_0000;
+                map_pages(&mut t, root, base, 0x4000_0000, 4);
+                let used = t.tables_used();
+                assert_eq!(unmap::<Pte>(&mut t, root, va(base), 4 * PAGE_SIZE), Ok(()));
+                for i in 0..4 {
+                    assert_eq!(translate::<Pte>(&t, root, va(base + i * PAGE_SIZE)), None, "page {i}");
+                }
+                assert_eq!(t.tables_used(), used, "no table is freed or made");
+                // The tables stay, so the pages can be mapped again.
+                map_pages(&mut t, root, base, 0x4001_0000, 4);
+                assert_eq!(t.tables_used(), used);
+                assert_eq!(translate::<Pte>(&t, root, va(base)).map(|x| x.0), Some(PhysAddr::new(0x4001_0000)));
+            }
+
+            #[test]
+            fn unmap_of_a_hole_changes_nothing() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                let base = 0xffff_8000_0000_0000;
+                map_pages(&mut t, root, base, 0x4000_0000, 1);
+                map_pages(&mut t, root, base + 2 * PAGE_SIZE, 0x4000_2000, 1);
+                assert_eq!(
+                    unmap::<Pte>(&mut t, root, va(base), 3 * PAGE_SIZE),
+                    Err(MapError::NotMapped { va: base + PAGE_SIZE })
+                );
+                assert_eq!(translate::<Pte>(&t, root, va(base)).map(|x| x.0), Some(PhysAddr::new(0x4000_0000)));
+                assert!(translate::<Pte>(&t, root, va(base + 2 * PAGE_SIZE)).is_some());
+                // No table at all for the range is the same error.
+                assert_eq!(unmap::<Pte>(&mut t, root, va(0x1000), PAGE_SIZE), Err(MapError::NotMapped { va: 0x1000 }));
+            }
+
+            #[test]
+            fn unmap_inside_a_block_is_refused() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                map::<Pte>(&mut t, root, &identity(0x4000_0000, SZ_2M, RW)).unwrap();
+                assert_eq!(
+                    unmap::<Pte>(&mut t, root, va(0x4000_1000), PAGE_SIZE),
+                    Err(MapError::BreakBeforeMake { va: 0x4000_1000 })
+                );
+                assert!(translate::<Pte>(&t, root, va(0x4000_1000)).is_some());
+            }
+
+            #[test]
+            fn unmap_checks_its_arguments() {
+                let mut t = VecTables::new(None);
+                let root = t.alloc_table().unwrap();
+                map_pages(&mut t, root, 0x4000_0000, 0x4000_0000, 1);
+                assert_eq!(unmap::<Pte>(&mut t, root, va(0x4000_0800), PAGE_SIZE), Err(MapError::Misaligned));
+                assert_eq!(unmap::<Pte>(&mut t, root, va(0x4000_0000), 0x800), Err(MapError::Misaligned));
+                assert_eq!(unmap::<Pte>(&mut t, root, va(0x4000_0000), 0), Ok(()));
+                assert_eq!(unmap::<Pte>(&mut t, root, va(0x0000_ffff_ffff_f000), 2 * PAGE_SIZE), Err(MapError::OutOfRange));
+                assert!(translate::<Pte>(&t, root, va(0x4000_0000)).is_some());
+            }
         }
-        fn table(&self, pa: PhysAddr) -> &Table {
-            self.inner.table(pa)
-        }
-        fn table_mut(&mut self, pa: PhysAddr) -> &mut Table {
-            self.inner.table_mut(pa)
-        }
-    }
-
-    #[test]
-    fn unusable_table_address_is_rejected() {
-        for (next, err) in [(0x1000_0800, MapError::Misaligned), (1 << 48, MapError::OutOfRange)] {
-            let mut inner = VecTables::new(None);
-            let root = inner.alloc_table().unwrap();
-            let mut t = FixedTables { inner, next };
-            assert_eq!(map::<Pte>(&mut t, root, &identity(0x4000_0000, 0x1000, RW)), Err(err));
-            assert_eq!(t.inner.table(root)[0], 0, "no descriptor was written");
-        }
-    }
-
-    #[test]
-    fn indices_ignore_the_top_16_bits() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        map::<Pte>(&mut t, root, &identity(0x4000_0000, 0x1000, RW)).unwrap();
-        assert_eq!(
-            translate::<Pte>(&t, root, va(0xffff_0000_4000_0010)).map(|x| x.0),
-            Some(PhysAddr::new(0x4000_0010))
-        );
-    }
-
-    /// Maps `n` pages at `va`, one page apart, read-write, from `pa`.
-    fn map_pages(t: &mut VecTables, root: PhysAddr, va_: u64, pa: u64, n: u64) {
-        let m = Mapping { va: va(va_), pa: PhysAddr::new(pa), size: n * PAGE_SIZE, attrs: RW };
-        map::<Pte>(t, root, &m).unwrap();
-    }
-
-    #[test]
-    fn unmap_clears_pages_and_keeps_tables() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        let base = 0xffff_8000_0000_0000;
-        map_pages(&mut t, root, base, 0x4000_0000, 4);
-        let used = t.tables_used();
-        assert_eq!(unmap::<Pte>(&mut t, root, va(base), 4 * PAGE_SIZE), Ok(()));
-        for i in 0..4 {
-            assert_eq!(translate::<Pte>(&t, root, va(base + i * PAGE_SIZE)), None, "page {i}");
-        }
-        assert_eq!(t.tables_used(), used, "no table is freed or made");
-        // The tables stay, so the pages can be mapped again.
-        map_pages(&mut t, root, base, 0x4001_0000, 4);
-        assert_eq!(t.tables_used(), used);
-        assert_eq!(translate::<Pte>(&t, root, va(base)).map(|x| x.0), Some(PhysAddr::new(0x4001_0000)));
-    }
-
-    #[test]
-    fn unmap_of_a_hole_changes_nothing() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        let base = 0xffff_8000_0000_0000;
-        map_pages(&mut t, root, base, 0x4000_0000, 1);
-        map_pages(&mut t, root, base + 2 * PAGE_SIZE, 0x4000_2000, 1);
-        assert_eq!(
-            unmap::<Pte>(&mut t, root, va(base), 3 * PAGE_SIZE),
-            Err(MapError::NotMapped { va: base + PAGE_SIZE })
-        );
-        assert_eq!(translate::<Pte>(&t, root, va(base)).map(|x| x.0), Some(PhysAddr::new(0x4000_0000)));
-        assert!(translate::<Pte>(&t, root, va(base + 2 * PAGE_SIZE)).is_some());
-        // No table at all for the range is the same error.
-        assert_eq!(unmap::<Pte>(&mut t, root, va(0x1000), PAGE_SIZE), Err(MapError::NotMapped { va: 0x1000 }));
-    }
-
-    #[test]
-    fn unmap_inside_a_block_is_refused() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        map::<Pte>(&mut t, root, &identity(0x4000_0000, SZ_2M, RW)).unwrap();
-        assert_eq!(
-            unmap::<Pte>(&mut t, root, va(0x4000_1000), PAGE_SIZE),
-            Err(MapError::BreakBeforeMake { va: 0x4000_1000 })
-        );
-        assert!(translate::<Pte>(&t, root, va(0x4000_1000)).is_some());
-    }
-
-    #[test]
-    fn unmap_checks_its_arguments() {
-        let mut t = VecTables::new(None);
-        let root = t.alloc_table().unwrap();
-        map_pages(&mut t, root, 0x4000_0000, 0x4000_0000, 1);
-        assert_eq!(unmap::<Pte>(&mut t, root, va(0x4000_0800), PAGE_SIZE), Err(MapError::Misaligned));
-        assert_eq!(unmap::<Pte>(&mut t, root, va(0x4000_0000), 0x800), Err(MapError::Misaligned));
-        assert_eq!(unmap::<Pte>(&mut t, root, va(0x4000_0000), 0), Ok(()));
-        assert_eq!(unmap::<Pte>(&mut t, root, va(0x0000_ffff_ffff_f000), 2 * PAGE_SIZE), Err(MapError::OutOfRange));
-        assert!(translate::<Pte>(&t, root, va(0x4000_0000)).is_some());
-    }
+    };
 }
+
+#[cfg(test)]
+walker_tests!(aarch64_tests, crate::arch::aarch64::Pte);
+#[cfg(test)]
+walker_tests!(x86_64_tests, crate::arch::x86_64::Pte);
