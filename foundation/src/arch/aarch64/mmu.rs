@@ -14,7 +14,7 @@ const SCTLR_I: u64 = 1 << 12;
 
 /// Whether the MMU is on (`SCTLR_EL1.M`). At EL2 it is not: the kernel only
 /// panics there, and the register, which is for EL1, may hold anything.
-pub(crate) fn mmu_enabled() -> bool {
+pub(super) fn mmu_enabled() -> bool {
     if super::current_el() != 1 {
         return false;
     }
@@ -112,7 +112,7 @@ pub(crate) unsafe fn enable(ttbr0: u64, ttbr1: u64) {
 /// maps the kernel slot (`L1` slot 1) exactly as the kernel's own low
 /// table does, so that the running code and its data stay mapped. The
 /// table must stay alive while it is loaded on this CPU.
-pub(crate) unsafe fn switch_ttbr0(root: u64) {
+pub(super) unsafe fn switch_ttbr0(root: u64) {
     // SAFETY: the caller guarantees the new table maps all the kernel uses
     // in the low half; everything else the kernel touches is in `TTBR1`.
     unsafe {

@@ -20,7 +20,7 @@
 //! will never be released. In M3 no interrupt handler takes a lock, so the
 //! page allocator and the heap keep [`SpinLock::lock`].
 
-use crate::mm::mmu_enabled;
+use crate::arch::atomics_ready;
 use crate::per_cpu;
 use crate::smp::PerCpu;
 use core::cell::UnsafeCell;
@@ -97,7 +97,7 @@ impl<T> SpinLock<T> {
 
     /// Takes a ticket and spins until it is served.
     fn acquire(&self) {
-        assert!(mmu_enabled(), "SpinLock used before the MMU is on");
+        assert!(atomics_ready(), "SpinLock used before the MMU is on");
         let ticket = next(self.tickets.fetch_add(ONE_TICKET, Relaxed));
         // Acquire: with our turn we see all that the last holder wrote. Other
         // lockers may have changed the word since its unlock; they only add
@@ -132,7 +132,7 @@ impl<T> SpinLock<T> {
     ///
     /// If the MMU is off, as [`lock`](Self::lock).
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        assert!(mmu_enabled(), "SpinLock used before the MMU is on");
+        assert!(atomics_ready(), "SpinLock used before the MMU is on");
         let seen = self.tickets.load(Relaxed);
         if next(seen) != owner(seen) {
             return None;

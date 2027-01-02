@@ -29,8 +29,11 @@ pub(crate) use fpsimd::{fpsimd_load_state, fpsimd_save_state};
 pub(crate) use irqflags::{
     irqs_disabled, local_irq_disable, local_irq_enable, local_irq_restore, local_irq_save, wait_for_interrupt,
 };
-pub(crate) use mmu::{mmu_enabled, switch_ttbr0};
-pub(crate) use paging::{enable_paging, image_layout};
+use mmu::mmu_enabled;
+pub(crate) use paging::{
+    MAX_DEVICES, device_ranges, devices_mapped, enable_paging, image_layout, init_user_root, load_kernel_table,
+    load_user_table,
+};
 pub(crate) use entry::{NO_SYSCALL, PtRegs};
 pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
 pub(crate) use process::{fork_thread_context, start_thread, task_pt_regs};
@@ -84,6 +87,18 @@ pub(crate) fn this_cpu() -> usize {
     // time: after a thread switch the answer may be another one.
     unsafe { asm!("mrs {}, tpidr_el1", out(reg) cpu, options(nomem, nostack, preserves_flags)) };
     cpu
+}
+
+/// Whether read-modify-write atomics can be trusted. With the MMU off all
+/// memory is Device memory, where they are unreliable on real hardware.
+pub(crate) fn atomics_ready() -> bool {
+    mmu_enabled()
+}
+
+/// Whether `paging_init` has loaded the kernel's tables. Before that the MMU
+/// is off.
+pub(crate) fn kernel_tables_loaded() -> bool {
+    mmu_enabled()
 }
 
 /// Stops this CPU for good: waits for events forever (Linux: `cpu_park_loop`).
@@ -203,20 +218,26 @@ pub(crate) fn flush_tlb_kernel_range(start: u64, size: u64) {
     unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
-/// Drops the cached translation of the user page at `va`, after its entry
-/// was cleared, on every CPU (Linux `flush_tlb_page`, `asm/tlbflush.h`): after
-/// `vfork`, the parent's CPU may still know a page that the child unmaps.
-/// `vale1is` drops the last level only, so the page's tables must stay. The
-/// ASID in bits 63:48 is 0, the only one we use. When this returns, no access
-/// of any CPU goes through the old entry any more, and the page may be freed.
-pub(crate) fn flush_tlb_user_page(va: u64) {
-    let op = (va >> 12) & ((1 << 44) - 1);
-    // SAFETY: barriers and a TLB invalidate by address: they change no
-    // memory, and the next access walks the tables again. The first `dsb`
-    // makes the cleared entry visible to the walkers, the second waits until
-    // every CPU has done the invalidate, and the `isb` drops what is already
-    // in this CPU's pipeline.
-    unsafe {
-        asm!("dsb ishst", "tlbi vale1is, {}", "dsb ish", "isb", in(reg) op, options(nostack, preserves_flags))
-    };
+/// Drops the cached translations of the user pages in `[start, end)`, both
+/// page-aligned, after their entries were cleared, on every CPU (Linux
+/// `flush_tlb_range`, `asm/tlbflush.h`): after `vfork`, the parent's CPU may
+/// still know a page that the child unmaps. `vale1is` drops the last level
+/// only, so the pages' tables must stay. The ASID in bits 63:48 is 0, the only
+/// one we use. When this returns, no access of any CPU goes through the old
+/// entries any more, and the pages may be freed.
+pub(crate) fn flush_tlb_user_range(start: u64, end: u64) {
+    // SAFETY: a barrier; it changes no memory. It makes the cleared entries
+    // visible to the walkers.
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+    let mut va = start;
+    while va < end {
+        let op = (va >> 12) & ((1 << 44) - 1);
+        // SAFETY: a TLB invalidate by address changes no memory; the next
+        // access walks the tables again.
+        unsafe { asm!("tlbi vale1is, {}", in(reg) op, options(nostack, preserves_flags)) };
+        va += klib::mm::addr::PAGE_SIZE;
+    }
+    // SAFETY: barriers: the `dsb` waits until every CPU has done the
+    // invalidates, and the `isb` drops what is already in this CPU's pipeline.
+    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
 }

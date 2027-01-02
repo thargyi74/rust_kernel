@@ -10,7 +10,7 @@
 
 use crate::arch::{self, irqchip};
 use crate::irq::{IrqError, enable_irq, make_irq_stack, request_irq};
-use crate::mm::{kernel_roots, mmu_enabled};
+use crate::mm::kernel_roots;
 use crate::task::{Thread, set_idle};
 use crate::time;
 use alloc::sync::Arc;
@@ -219,7 +219,7 @@ static STOPPED: PerCpu<AtomicBool> = crate::per_cpu!(AtomicBool::new(false));
 /// sees.
 pub fn claim_panic() {
     let me = this_cpu() as u32 + 1;
-    let owner = if mmu_enabled() {
+    let owner = if arch::atomics_ready() {
         // The claim protects no data, so no ordering is needed.
         match PANIC_CPU.compare_exchange(0, me, Relaxed, Relaxed) {
             Ok(_) => me,

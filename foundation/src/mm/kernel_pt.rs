@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Changes to the kernel's own page tables once the MMU is on: mapping and
-//! unmapping kernel stacks in `TTBR1`. Linux counterpart:
+//! unmapping kernel stacks. Linux counterpart:
 //! `vmap_pages_range` and `vunmap_range` (`mm/vmalloc.c`), with
 //! `flush_tlb_kernel_range` (`arch/arm64/include/asm/tlbflush.h`).
 
@@ -12,7 +12,7 @@ use klib::arch::native::Pte;
 use klib::mm::addr::{PhysAddr, VirtAddr};
 use klib::mm::layout::LinearMap;
 use klib::mm::map::{MapError, Mapping};
-use klib::mm::pgtable::{ENTRIES, PteFormat, Table, TableMemory, map, translate, unmap};
+use klib::mm::pgtable::{ENTRIES, Table, TableMemory, map, translate, unmap};
 
 /// Serialises every change to, and every walk of, the kernel's tables
 /// (Linux: `init_mm.page_table_lock`). Never taken in interrupt context.
@@ -89,7 +89,7 @@ fn with_tables<R>(f: impl FnOnce(&mut LinearTables, KernelRoots) -> R) -> R {
     f(&mut LinearTables { lm: roots.lm }, roots)
 }
 
-/// Maps `m` into the kernel's `TTBR1` table. The new entries are visible
+/// Maps `m` into the kernel's high half. The new entries are visible
 /// when this returns. On an error, pages before the failing one may stay
 /// mapped (see `klib::mm::pgtable::map`).
 pub(crate) fn map_kernel(m: &Mapping) -> Result<(), MapError> {
@@ -98,7 +98,7 @@ pub(crate) fn map_kernel(m: &Mapping) -> Result<(), MapError> {
     Ok(())
 }
 
-/// Takes `[va, va + size)` out of the kernel's `TTBR1` table and flushes
+/// Takes `[va, va + size)` out of the kernel's high half and flushes
 /// the TLB for it, so that when this returns, no access reaches the old
 /// pages and they may be freed. Every page must be mapped by a page entry
 /// (`klib::mm::pgtable::unmap`).
@@ -117,15 +117,7 @@ pub fn kernel_translate(va: VirtAddr) -> Option<PhysAddr> {
     })
 }
 
-/// The kernel's low table's `L1[1]` entry: the kernel slot, which every
-/// process table copies (Linux `pgd_alloc` copying the kernel entries,
-/// `arch/arm64/mm/pgd.c:31`). Panics if the kernel's low table has no
-/// `L1` table, which `paging_init` always makes.
-pub(crate) fn kernel_slot_entry() -> u64 {
-    with_tables(|t, roots| {
-        let Some(l1) = Pte::table_addr(t.table(roots.low)[0]) else {
-            panic!("kernel low table: L0[0] is not a table");
-        };
-        t.table(l1)[1]
-    })
+/// Lets `f` read the kernel's tables, for the architecture's own entries.
+pub(crate) fn read_kernel_tables<R>(f: impl FnOnce(&LinearTables, KernelRoots) -> R) -> R {
+    with_tables(|t, roots| f(t, roots))
 }

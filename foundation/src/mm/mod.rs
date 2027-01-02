@@ -6,7 +6,7 @@
 
 use crate::boot::BootFdt;
 use crate::sync::SpinLock;
-use crate::arch::{self, irqchip, rtc, uart};
+use crate::arch::{self, MAX_DEVICES};
 use crate::console;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -23,6 +23,7 @@ mod kernel_pt;
 pub mod kstack;
 pub mod user_pt;
 
+pub(crate) use kernel_pt::read_kernel_tables;
 pub use kernel_pt::{kernel_translate, nr_kernel_tables};
 
 /// Set once the boot memblock exists. Only a plain load and store, because
@@ -139,32 +140,28 @@ pub(crate) fn kernel_roots() -> KernelRoots {
     }
 }
 
-/// Whether the MMU is on.
-pub fn mmu_enabled() -> bool {
-    arch::mmu_enabled()
-}
-
 /// Builds the kernel page tables in pages from `memblock` and turns the
 /// MMU on (Linux: `paging_init`). Afterwards the image and the device tree
 /// work as before, at the same addresses, and all RAM is also mapped at
-/// `PAGE_OFFSET` (layout B, see `klib::mm::layout`). The console, the GIC (if
-/// `irq::probe` found it) and the clock chip (if `rtc::probe` found one) move
-/// to their `ioremap` addresses in `TTBR1`. Nothing is mapped for EL0: each
-/// process has its own table.
+/// `PAGE_OFFSET` (see `klib::mm::layout`). The console, the interrupt
+/// controller (if `irq::probe` found it) and the clock chip (if `rtc::probe`
+/// found one) move to their `ioremap` addresses. Nothing is mapped for user
+/// mode: each process has its own table.
 pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
-    if arch::mmu_enabled() {
+    if arch::kernel_tables_loaded() {
         return Err(PagingError::AlreadyOn);
     }
     let stack = arch::image_layout().stack;
     if stack.size() != THREAD_SIZE || !stack.start().is_aligned(THREAD_ALIGN) {
         return Err(PagingError::BadBootStack);
     }
-    let port = uart::mmio_range().ok_or(PagingError::NoConsole)?;
-    let gic = irqchip::mmio_ranges();
-    let clock = rtc::mmio_range();
-    let mut devices = [port; 4];
-    let mut n_devices = 1;
-    for device in gic.into_iter().flatten().chain(clock) {
+    if !console::is_up() {
+        return Err(PagingError::NoConsole);
+    }
+    let found = arch::device_ranges();
+    let mut devices = [PhysRange::EMPTY; MAX_DEVICES];
+    let mut n_devices = 0;
+    for device in found.into_iter().flatten() {
         devices[n_devices] = device;
         n_devices += 1;
     }
@@ -178,34 +175,26 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     }
     // Where the devices will be, worked out before the MMU comes on:
     // afterwards nothing can print until the console has moved there.
-    let io = |r: PhysRange| ioremap_va(r.start()).ok_or(PagingError::Map(MapError::OutOfRange));
-    let uart_va = io(port)?;
-    let gic_va = match gic {
-        Some([dist, cpu]) => Some((io(dist)?, io(cpu)?)),
-        None => None,
-    };
-    let clock_va = clock.map(io).transpose()?;
+    let mut device_vas = [None; MAX_DEVICES];
+    for (va, device) in device_vas.iter_mut().zip(found) {
+        if let Some(r) = device {
+            *va = Some(ioremap_va(r.start()).ok_or(PagingError::Map(MapError::OutOfRange))?);
+        }
+    }
     let image = arch::image_layout();
     let dtb = memblock.dtb;
     // SAFETY: the MMU is off (checked above) and M2 runs one CPU. The
     // memblock is the boot memblock: only `BootMemblock::new` makes one.
     // The image layout comes from the linker, `dtb` is where the boot
-    // device tree really lies, and the devices are the console's live
-    // window, and the GIC and the clock chip that `irq::probe` and
-    // `rtc::probe` found in the boot device tree.
+    // device tree really lies, and the devices are those that
+    // `console::init`, `irq::probe` and `rtc::probe` found in it.
     let roots = unsafe {
         arch::enable_paging(&mut memblock.memblock, &image, dtb, &devices[..n_devices], &ram[..n], &lm)
     };
     let (low, high) = roots.map_err(PagingError::Map)?;
-    // The MMU is on, and the devices are only in `TTBR1`: move to them
-    // before anything prints.
-    console::remap(uart_va);
-    if let Some((dist, cpu)) = gic_va {
-        irqchip::mark_mapped(dist, cpu);
-    }
-    if let Some(va) = clock_va {
-        rtc::mark_mapped(va);
-    }
+    // The MMU is on, and the devices are only at their `ioremap` addresses:
+    // move to them before anything prints.
+    arch::devices_mapped(device_vas);
     *KERNEL_ROOTS.lock() = Some(KernelRoots { low, high, lm });
 
     let va = lm.phys_to_virt(PhysAddr::new(&raw const CHECK as u64));

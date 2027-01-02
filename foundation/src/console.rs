@@ -20,7 +20,7 @@
 use crate::arch::{self, uart};
 use crate::boot::BootFdt;
 use crate::irq::{irqs_disabled, local_irq_restore, local_irq_save};
-use crate::mm::{MmuOn, mmu_enabled};
+use crate::mm::MmuOn;
 use crate::smp::{has_panic_claim, panic_on_other_cpu, stop_this_cpu, this_cpu};
 use core::fmt;
 use core::hint::spin_loop;
@@ -83,7 +83,7 @@ impl Turn {
     /// one of a CPU that has looked just before. This CPU is stopped here: by
     /// the interrupt, or by itself if it has interrupts masked.
     fn wait() -> Turn {
-        if !mmu_enabled() {
+        if !arch::atomics_ready() {
             return Turn { owned: false };
         }
         let me = this_cpu() as u32 + 1;
@@ -154,6 +154,11 @@ fn end_line() {
 pub fn init(fdt: &BootFdt) -> Result<(), ConsoleError> {
     UART_BASE.store(uart::probe(fdt)?, Relaxed);
     Ok(())
+}
+
+/// Whether [`init`] has found the console.
+pub(crate) fn is_up() -> bool {
+    UART_BASE.load(Relaxed) != 0
 }
 
 /// From now on the console writes through `va`, where `paging_init` has

@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The boot page tables, built while the MMU is off. Linux counterpart:
-//! `paging_init` with `map_mem`/`map_kernel` (`arch/arm64/mm/mmu.c`), and
+//! The boot page tables, built while the MMU is off, and the two roots: the
+//! kernel's high half is always in `TTBR1`, and `TTBR0` has a program's table
+//! or the kernel's own low one. Linux counterpart: `paging_init` with
+//! `map_mem`/`map_kernel` (`arch/arm64/mm/mmu.c`), and
 //! `early_pgtable_alloc`, which also takes table pages from memblock.
 
+use super::{irqchip, mmu, rtc, uart};
+use crate::mm::{kernel_roots, read_kernel_tables};
 use klib::arch::aarch64::Pte;
 use klib::arch::aarch64::layout::{Root, boot_mappings};
-use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
+use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange, VirtAddr};
 use klib::mm::layout::{ImageLayout, LinearMap};
 use klib::mm::map::MapError;
 use klib::mm::memblock::Memblock;
-use klib::mm::pgtable::{ENTRIES, Table, TableMemory, map};
+use klib::mm::pgtable::{ENTRIES, PteFormat, Table, TableMemory, map};
 
 unsafe extern "C" {
     // Section boundaries from kernel.ld, all page-aligned.
@@ -36,6 +40,31 @@ pub(crate) fn image_layout() -> ImageLayout {
         rodata: range(&raw const __rodata_start, &raw const __rodata_end),
         data: range(&raw const __data_start, &raw const __data_end),
         stack: range(&raw const __stack_bottom, &raw const __stack_top),
+    }
+}
+
+/// The console UART, the GIC's two blocks and the clock chip.
+pub(crate) const MAX_DEVICES: usize = 4;
+
+/// The devices that `paging_init` must map: those that were found before it.
+pub(crate) fn device_ranges() -> [Option<PhysRange>; MAX_DEVICES] {
+    let [dist, cpu] = irqchip::mmio_ranges().map_or([None; 2], |gic| gic.map(Some));
+    [uart::mmio_range(), dist, cpu, rtc::mmio_range()]
+}
+
+/// `paging_init` has mapped the devices of [`device_ranges`], in the same
+/// order, at `vas`. From now on they are used there. Called right after the
+/// MMU comes on, before anything prints.
+pub(crate) fn devices_mapped(vas: [Option<VirtAddr>; MAX_DEVICES]) {
+    let [port, dist, cpu, clock] = vas;
+    if let Some(va) = port {
+        crate::console::remap(va);
+    }
+    if let (Some(dist), Some(cpu)) = (dist, cpu) {
+        irqchip::mark_mapped(dist, cpu);
+    }
+    if let Some(va) = clock {
+        rtc::mark_mapped(va);
     }
 }
 
@@ -137,6 +166,47 @@ pub(crate) unsafe fn enable_paging(
     // the DTB, and `high` maps all RAM and the devices, as
     // `boot_mappings` emitted them, all without error. Nothing runs between
     // here and the caller's switch to the devices' `ioremap` addresses.
-    unsafe { super::mmu::enable(low.as_u64(), high.as_u64()) };
+    unsafe { mmu::enable(low.as_u64(), high.as_u64()) };
     Ok((low, high))
+}
+
+/// The kernel's low table's `L1[1]` entry: the kernel slot, which every
+/// process table copies. Panics if the kernel's low table has no `L1` table,
+/// which [`enable_paging`] always makes.
+fn kernel_slot_entry() -> u64 {
+    read_kernel_tables(|t, roots| {
+        let Some(l1) = Pte::table_addr(t.table(roots.low)[0]) else {
+            panic!("kernel low table: L0[0] is not a table");
+        };
+        t.table(l1)[1]
+    })
+}
+
+/// Puts the kernel's part into a new process table, whose level-0 and first
+/// level-1 tables are `root` and `l1` (Linux `pgd_alloc` copying the kernel
+/// entries, `arch/arm64/mm/pgd.c:31`). On ARM64 it is the kernel slot,
+/// `l1[1]`.
+pub(crate) fn init_user_root(t: &mut impl TableMemory, _root: PhysAddr, l1: PhysAddr) {
+    t.table_mut(l1)[1] = kernel_slot_entry();
+}
+
+/// Loads a process table into this CPU's `TTBR0` (Linux `cpu_switch_mm`).
+///
+/// # Safety
+///
+/// `root` is the level-0 table of a complete process table, whose kernel part
+/// is from [`init_user_root`]. It must stay alive while it is loaded on this
+/// CPU.
+pub(crate) unsafe fn load_user_table(root: PhysAddr) {
+    // SAFETY: `L1[1]` of the table is the kernel's own slot entry, so the
+    // kernel's low mappings are unchanged; the caller vouches for the rest.
+    unsafe { mmu::switch_ttbr0(root.as_u64()) }
+}
+
+/// Loads the kernel's own low table into this CPU's `TTBR0`, in place of a
+/// program's.
+pub(crate) fn load_kernel_table() {
+    // SAFETY: the kernel's own low table, made by `paging_init`, lives as
+    // long as the kernel and maps the kernel slot.
+    unsafe { mmu::switch_ttbr0(kernel_roots().low.as_u64()) }
 }
