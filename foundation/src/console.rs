@@ -3,11 +3,9 @@
 //! (`drivers/tty/serial/serial_core.c`), every `\n` is sent as `\r\n` so a
 //! serial terminal returns to column 0.
 //!
-//! The UART is the device-tree node named by `/chosen` `stdout-path`, as in
-//! Linux's `of_console_check` / earlycon `stdout-path` handling. Until
-//! [`init`] finds it, output is dropped. With the MMU off the console
-//! writes to the UART's physical address; once `paging_init` has turned
-//! the MMU on, it writes through the UART's `ioremap` address in `TTBR1`
+//! The serial port is in `arch/<arch>/uart.rs`. Until [`init`] finds it,
+//! output is dropped. Once `paging_init` has loaded the kernel's tables, the
+//! console writes through the port's `ioremap` address, if it has one
 //! ([`remap`]).
 //!
 //! One message at a time: with several CPUs, each message waits for its
@@ -19,9 +17,8 @@
 //! as Linux's `tty_buffer` stands between `pl011_int` and the line
 //! discipline.
 
-use crate::arch;
+use crate::arch::{self, uart};
 use crate::boot::BootFdt;
-use crate::drivers::pl011;
 use crate::irq::{irqs_disabled, local_irq_restore, local_irq_save};
 use crate::mm::{MmuOn, mmu_enabled};
 use crate::smp::{has_panic_claim, panic_on_other_cpu, stop_this_cpu, this_cpu};
@@ -31,17 +28,15 @@ use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use klib::drivers::serial::pl011::uart_intid;
 use klib::mm::addr::VirtAddr;
 
-/// The address console writes go to; 0 means no console yet. Only plain
+pub use crate::arch::uart::ConsoleError;
+
+/// Where the serial port is, for the functions of `arch::uart`: its address,
+/// or its I/O port on a PC. 0 means no console yet. Only plain
 /// loads and stores: this runs with the MMU off, where read-modify-write
 /// atomics are unreliable on real hardware.
 static UART_BASE: AtomicUsize = AtomicUsize::new(0);
-/// The UART's physical base and the size of its `reg` window, from the
-/// device tree.
-static UART_PHYS: AtomicUsize = AtomicUsize::new(0);
-static UART_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// How many bytes the receive ring holds; a power of two, so that the
 /// counters may wrap.
@@ -148,39 +143,16 @@ pub fn end_message_of_stopped_cpu() {
 fn end_line() {
     let base = UART_BASE.load(Relaxed);
     if base != 0 {
-        pl011::putc(base, b'\r');
-        pl011::putc(base, b'\n');
+        uart::putc(base, b'\r');
+        uart::putc(base, b'\n');
     }
 }
 
-/// Why [`init`] found no console.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConsoleError {
-    /// `/chosen` `stdout-path` is missing or names no node.
-    NoStdoutPath,
-    /// The node is not compatible with `arm,pl011`.
-    NotPl011,
-    /// The node's `reg` is missing, malformed, misaligned or too small.
-    NoReg,
-}
-
-/// Finds the console UART in the boot device tree and starts using it. It
-/// takes a [`BootFdt`] because the UART base becomes raw MMIO writes: a
-/// made-up device tree could aim them at any memory.
+/// Finds the console's serial port and starts using it. It takes a
+/// [`BootFdt`] because what it finds becomes raw device writes: a made-up
+/// device tree could aim them at any memory.
 pub fn init(fdt: &BootFdt) -> Result<(), ConsoleError> {
-    let node = fdt.chosen_stdout().ok_or(ConsoleError::NoStdoutPath)?;
-    if !node.is_compatible("arm,pl011") {
-        return Err(ConsoleError::NotPl011);
-    }
-    let (base, size) = node.reg().ok().and_then(|mut r| r.next()).ok_or(ConsoleError::NoReg)?;
-    let base = usize::try_from(base).map_err(|_| ConsoleError::NoReg)?;
-    let size = usize::try_from(size).map_err(|_| ConsoleError::NoReg)?;
-    if base == 0 || !base.is_multiple_of(4) || size < pl011::REGS_SIZE || base.checked_add(size).is_none() {
-        return Err(ConsoleError::NoReg);
-    }
-    UART_SIZE.store(size, Relaxed);
-    UART_PHYS.store(base, Relaxed);
-    UART_BASE.store(base, Relaxed);
+    UART_BASE.store(uart::probe(fdt)?, Relaxed);
     Ok(())
 }
 
@@ -198,33 +170,26 @@ pub(crate) fn set_base_unchecked(base: usize) {
     UART_BASE.store(base, Relaxed);
 }
 
-/// The console UART's physical MMIO window as `(base, size)`, once [`init`]
-/// succeeded.
-pub fn mmio_range() -> Option<(usize, usize)> {
-    match UART_PHYS.load(Relaxed) {
-        0 => None,
-        base => Some((base, UART_SIZE.load(Relaxed))),
-    }
-}
-
 /// Why [`init_rx`] could not turn the input on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxError {
     /// [`init`] has not found a console.
     NoConsole,
-    /// The UART's node names no interrupt.
+    /// The serial port has no interrupt.
     NoInterrupt,
 }
 
-/// Turns on the console's input, and returns the INTID of its interrupt. The
+/// Turns on the console's input, and returns the number of its interrupt. The
 /// caller installs a handler for it that calls [`rx_interrupt`]. `_mmu` shows
 /// that the UART is mapped.
 pub fn init_rx(fdt: &BootFdt, _mmu: &MmuOn) -> Result<u32, RxError> {
     let base = UART_BASE.load(Relaxed);
-    let node = fdt.chosen_stdout().filter(|_| base != 0).ok_or(RxError::NoConsole)?;
-    let intid = uart_intid(&node).ok_or(RxError::NoInterrupt)?;
-    pl011::enable_rx(base);
-    Ok(intid)
+    if base == 0 {
+        return Err(RxError::NoConsole);
+    }
+    let irq = uart::rx_irq(fdt).ok_or(RxError::NoInterrupt)?;
+    uart::enable_rx(base);
+    Ok(irq)
 }
 
 /// The UART's interrupt (`pl011_int`, `amba-pl011.c:1667-1705`): moves what
@@ -232,7 +197,7 @@ pub fn init_rx(fdt: &BootFdt, _mmu: &MmuOn) -> Result<u32, RxError> {
 /// [`read_bytes`].
 pub fn rx_interrupt() -> bool {
     let base = UART_BASE.load(Relaxed);
-    base != 0 && pl011::ack_rx(base) && receive(base)
+    base != 0 && uart::ack_rx(base) && receive(base)
 }
 
 /// Moves bytes from the UART to the ring until the UART has no more
@@ -247,13 +212,13 @@ fn receive(base: usize) -> bool {
         let head = RX_HEAD.load(Relaxed);
         if head.wrapping_sub(RX_TAIL.load(Acquire)) as usize >= RX_SIZE {
             RX_PAUSED.store(true, Relaxed);
-            pl011::set_rx_interrupts(base, false);
+            uart::set_rx_interrupts(base, false);
             return any;
         }
-        if !pl011::rx_ready(base) {
+        if !uart::rx_ready(base) {
             break;
         }
-        if let Some(byte) = pl011::take(base) {
+        if let Some(byte) = uart::take(base) {
             RX[head as usize % RX_SIZE].store(byte, Relaxed);
             RX_HEAD.store(head.wrapping_add(1), Release);
             any = true;
@@ -261,7 +226,7 @@ fn receive(base: usize) -> bool {
     }
     if RX_PAUSED.load(Relaxed) {
         RX_PAUSED.store(false, Relaxed);
-        pl011::set_rx_interrupts(base, true);
+        uart::set_rx_interrupts(base, true);
     }
     any
 }
@@ -308,9 +273,9 @@ pub fn write_bytes(bytes: &[u8]) {
     let _turn = Turn::wait();
     for &byte in bytes {
         if byte == b'\n' {
-            pl011::putc(base, b'\r');
+            uart::putc(base, b'\r');
         }
-        pl011::putc(base, byte);
+        uart::putc(base, byte);
     }
 }
 

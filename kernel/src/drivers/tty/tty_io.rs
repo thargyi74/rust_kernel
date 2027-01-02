@@ -88,9 +88,9 @@ pub fn nr_tty_waiters() -> usize {
 pub fn tty_init(fdt: &BootFdt, mmu: &MmuOn) {
     let ldisc = NTty::new().unwrap_or_else(|e| panic!("tty_init: {e}"));
     *TTY.lock() = Some(Tty { ldisc, read_wait: WaitQueue::new(), session: None, pgrp: 0 });
-    let intid = console::init_rx(fdt, mmu).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
-    request_irq(intid, uart_interrupt).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
-    enable_irq(intid).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
+    let irq = console::init_rx(fdt, mmu).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
+    request_irq(irq, uart_interrupt).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
+    enable_irq(irq).unwrap_or_else(|e| panic!("tty_init: {e:?}"));
 }
 
 /// The UART's interrupt handler. Interrupt context: no lock, no allocation,

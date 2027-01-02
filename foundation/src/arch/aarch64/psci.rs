@@ -3,7 +3,7 @@
 //! (`psci_sys_poweroff`, `psci_0_2_cpu_on` at `:230`); function IDs from
 //! `include/uapi/linux/psci.h`.
 
-use crate::power::Conduit;
+use super::power::Conduit;
 use core::arch::asm;
 use klib::firmware::psci::{CPU_ON_64, PsciCallError, psci_result};
 
@@ -12,7 +12,7 @@ const PSCI_0_2_FN_SYSTEM_OFF: u64 = 0x8400_0008;
 
 /// Asks the firmware to power the machine off, through the conduit the
 /// device tree named. In QEMU this ends the process with exit status 0.
-pub(crate) fn system_off(conduit: Conduit) -> ! {
+pub(super) fn system_off(conduit: Conduit) -> ! {
     // SAFETY: SYSTEM_OFF takes no arguments besides the function ID in x0 and
     // accesses no kernel memory. x0–x17 may be clobbered (SMCCC), declared by
     // clobber_abi("C"). The device tree said this conduit reaches PSCI.

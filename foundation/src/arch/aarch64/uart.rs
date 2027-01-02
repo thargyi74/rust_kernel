@@ -1,23 +1,79 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! ARM PL011 UART. Linux counterpart: `drivers/tty/serial/amba-pl011.c`
-//! (`pl011_console_putchar`, `pl011_startup`, `pl011_fifo_to_tty`). The
-//! register map is in `klib::drivers::serial::pl011`.
+//! The console's serial port on an ARM64 machine: a PL011. Linux counterpart:
+//! `drivers/tty/serial/amba-pl011.c` (`pl011_console_putchar`,
+//! `pl011_startup`, `pl011_fifo_to_tty`). The register map is in
+//! `klib::drivers::serial::pl011`.
 //!
-//! In every function here `base` comes from `console::init`, which took it
-//! from the boot device tree (a `BootFdt`), from a node compatible with
-//! `arm,pl011`, and checked that it is 4-byte aligned and its `reg` covers
-//! [`REGS_SIZE`] bytes; or it is where `paging_init` mapped that UART.
+//! The UART is the device-tree node named by `/chosen` `stdout-path`, as in
+//! Linux's `of_console_check` / earlycon `stdout-path` handling.
+//!
+//! In every function here `base` comes from `console`, which got it from
+//! [`probe`]. `probe` took it from the boot device tree (a `BootFdt`), from a
+//! node compatible with `arm,pl011`, and checked that it is 4-byte aligned and
+//! its `reg` covers [`REGS_SIZE`] bytes; or it is where `paging_init` mapped
+//! that UART.
 
+use crate::boot::BootFdt;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use klib::drivers::serial::pl011::{
     UART01X_CR_UARTEN, UART01X_DR, UART01X_FR, UART01X_FR_BUSY, UART01X_FR_RXFE, UART01X_FR_TXFF, UART01X_LCRH_FEN,
     UART011_CR, UART011_CR_DTR, UART011_CR_RTS, UART011_CR_RXE, UART011_CR_TXE, UART011_DR_BE, UART011_DR_FE,
     UART011_DR_PE, UART011_ICR, UART011_IMSC, UART011_LCRH, UART011_MIS, UART011_RTIM, UART011_RXIM,
 };
+use klib::drivers::serial::pl011::{REGS_SIZE, uart_intid};
+use klib::mm::addr::{PhysAddr, PhysRange};
 
-pub(crate) use klib::drivers::serial::pl011::REGS_SIZE;
+/// The UART's physical base and the size of its `reg` window, from the
+/// device tree; 0 before [`probe`]. Plain loads and stores: this runs with the
+/// MMU off.
+static PHYS: AtomicUsize = AtomicUsize::new(0);
+static SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// The two receive interrupts.
 const RX_INTERRUPTS: u32 = UART011_RXIM | UART011_RTIM;
+
+/// Why [`probe`] found no console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleError {
+    /// `/chosen` `stdout-path` is missing or names no node.
+    NoStdoutPath,
+    /// The node is not compatible with `arm,pl011`.
+    NotPl011,
+    /// The node's `reg` is missing, malformed, misaligned or too small.
+    NoReg,
+}
+
+/// Finds the console UART in the boot device tree. Returns the `base` for the
+/// other functions. It takes a [`BootFdt`] because the base becomes raw MMIO
+/// writes: a made-up device tree could aim them at any memory.
+pub(crate) fn probe(fdt: &BootFdt) -> Result<usize, ConsoleError> {
+    let node = fdt.chosen_stdout().ok_or(ConsoleError::NoStdoutPath)?;
+    if !node.is_compatible("arm,pl011") {
+        return Err(ConsoleError::NotPl011);
+    }
+    let (base, size) = node.reg().ok().and_then(|mut r| r.next()).ok_or(ConsoleError::NoReg)?;
+    let base = usize::try_from(base).map_err(|_| ConsoleError::NoReg)?;
+    let size = usize::try_from(size).map_err(|_| ConsoleError::NoReg)?;
+    if base == 0 || !base.is_multiple_of(4) || size < REGS_SIZE || base.checked_add(size).is_none() {
+        return Err(ConsoleError::NoReg);
+    }
+    SIZE.store(size, Relaxed);
+    PHYS.store(base, Relaxed);
+    Ok(base)
+}
+
+/// The UART's physical MMIO window, once [`probe`] succeeded.
+pub(crate) fn mmio_range() -> Option<PhysRange> {
+    match PHYS.load(Relaxed) {
+        0 => None,
+        base => PhysRange::new(PhysAddr::new(base as u64), SIZE.load(Relaxed) as u64),
+    }
+}
+
+/// The INTID of the UART's interrupt, or `None` if its node names none.
+pub(crate) fn rx_irq(fdt: &BootFdt) -> Option<u32> {
+    uart_intid(&fdt.chosen_stdout()?)
+}
 
 /// The register at `base + off`, after checking that `off` is one of the
 /// UART's.

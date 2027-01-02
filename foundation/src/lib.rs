@@ -14,7 +14,6 @@ extern crate alloc;
 pub mod arch;
 pub mod boot;
 pub mod console;
-mod drivers;
 pub mod irq;
 pub mod mm;
 pub mod power;

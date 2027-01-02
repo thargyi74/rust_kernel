@@ -10,12 +10,17 @@ pub(crate) mod irqchip;
 mod irqflags;
 mod mmu;
 mod paging;
+pub(crate) mod power;
 mod process;
 mod psci;
+pub(crate) mod rtc;
 mod smp;
+#[cfg(feature = "test-hooks")]
+pub(crate) mod testing;
 pub(crate) mod timer;
 mod traps;
 mod uaccess;
+pub(crate) mod uart;
 
 use core::arch::asm;
 
@@ -29,7 +34,6 @@ pub(crate) use paging::{enable_paging, image_layout};
 pub(crate) use entry::{NO_SYSCALL, PtRegs};
 pub(crate) use process::{CpuContext, cpu_switch_to, kernel_thread_context, read_user_tls, tls_thread_switch, write_user_tls};
 pub(crate) use process::{fork_thread_context, start_thread, task_pt_regs};
-pub(crate) use psci::system_off;
 pub(crate) use smp::start_secondary;
 pub(crate) use timer::{counter_rate, read_counter};
 pub(crate) use uaccess::{copy_from_user, copy_to_user};
@@ -215,13 +219,4 @@ pub(crate) fn flush_tlb_user_page(va: u64) {
     unsafe {
         asm!("dsb ishst", "tlbi vale1is, {}", "dsb ish", "isb", in(reg) op, options(nostack, preserves_flags))
     };
-}
-
-/// A breakpoint with immediate 0x123, for the `fault` scenario.
-#[cfg(feature = "test-hooks")]
-pub(crate) fn breakpoint() {
-    // SAFETY: `brk` raises a synchronous exception, which
-    // `el1h_64_sync_handler` reports as "Oops - BRK" before the panic powers
-    // off; it touches no memory itself.
-    unsafe { asm!("brk #0x123", options(nomem, nostack)) };
 }

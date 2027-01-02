@@ -6,8 +6,8 @@
 
 use crate::boot::BootFdt;
 use crate::sync::SpinLock;
-use crate::arch::{self, irqchip};
-use crate::{console, rtc};
+use crate::arch::{self, irqchip, rtc, uart};
+use crate::console;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use klib::mm::addr::{PAGE_SIZE, PhysAddr, PhysRange};
@@ -159,11 +159,10 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     if stack.size() != THREAD_SIZE || !stack.start().is_aligned(THREAD_ALIGN) {
         return Err(PagingError::BadBootStack);
     }
-    let (base, size) = console::mmio_range().ok_or(PagingError::NoConsole)?;
-    let uart = PhysRange::new(PhysAddr::new(base as u64), size as u64).ok_or(PagingError::NoConsole)?;
+    let port = uart::mmio_range().ok_or(PagingError::NoConsole)?;
     let gic = irqchip::mmio_ranges();
     let clock = rtc::mmio_range();
-    let mut devices = [uart; 4];
+    let mut devices = [port; 4];
     let mut n_devices = 1;
     for device in gic.into_iter().flatten().chain(clock) {
         devices[n_devices] = device;
@@ -180,7 +179,7 @@ pub fn paging_init(memblock: &mut BootMemblock) -> Result<MmuOn, PagingError> {
     // Where the devices will be, worked out before the MMU comes on:
     // afterwards nothing can print until the console has moved there.
     let io = |r: PhysRange| ioremap_va(r.start()).ok_or(PagingError::Map(MapError::OutOfRange));
-    let uart_va = io(uart)?;
+    let uart_va = io(port)?;
     let gic_va = match gic {
         Some([dist, cpu]) => Some((io(dist)?, io(cpu)?)),
         None => None,

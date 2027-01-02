@@ -11,7 +11,6 @@
 use crate::arch::{self, irqchip};
 use crate::irq::{IrqError, enable_irq, make_irq_stack, request_irq};
 use crate::mm::{kernel_roots, mmu_enabled};
-use crate::power;
 use crate::task::{Thread, set_idle};
 use crate::time;
 use alloc::sync::Arc;
@@ -150,7 +149,7 @@ pub fn cpu_up(cpu: usize, hwid: u64, idle: Arc<Thread>, entry: fn() -> !) -> Res
     // full barrier between this store and the firmware call.
     START.of(cpu).store(CpuStart::Starting.to_u32(), Release);
     let ttbr0 = kernel_roots().low.as_u64();
-    let started = match power::conduit() {
+    let started = match arch::power::conduit() {
         // SAFETY:
         // - All other CPUs are `Offline` or `Online`: none is on its way
         //   (checked above).

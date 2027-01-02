@@ -6,7 +6,7 @@
 //! `head.rs`.
 
 use super::mmu;
-use crate::power::Conduit;
+use super::power::Conduit;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use klib::firmware::psci::PsciCallError;
 
